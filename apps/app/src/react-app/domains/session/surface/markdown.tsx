@@ -7,6 +7,9 @@ import {
   renderHighlightedMarkdownHtml,
   renderMarkdownHtml,
 } from "@/components/markdown/markdown-primitive";
+import { useSelectionStableValue } from "@/components/markdown/selection-stability";
+import { useMermaidEnhancer } from "@/components/markdown/mermaid";
+import { MermaidZoomPortals } from "@/components/markdown/mermaid-zoom-viewport";
 
 function MarkdownBlockInner(props: {
   text: string;
@@ -36,7 +39,10 @@ function MarkdownBlockInner(props: {
     };
   }, [props.streaming, props.text]);
 
-  const html = !props.streaming && highlightedHtml?.text === props.text ? highlightedHtml.html : syncHtml;
+  const candidateHtml = !props.streaming && highlightedHtml?.text === props.text ? highlightedHtml.html : syncHtml;
+  const html = useSelectionStableValue(rootRef, candidateHtml);
+  const stableInnerHtml = useMemo(() => ({ __html: html }), [html]);
+  const mermaidDiagrams = useMermaidEnhancer(rootRef, html, !props.streaming);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -46,24 +52,21 @@ function MarkdownBlockInner(props: {
       if (!rootRef.current || rootRef.current !== root) return;
       applyTextHighlights(root, props.highlightQuery ?? "");
     });
-  });
+  }, [html, props.highlightQuery]);
 
   if (!html) return null;
 
   return (
-    <div
-      ref={rootRef}
-      className="markdown-content max-w-none text-foreground"
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    <>
+      <div
+        ref={rootRef}
+        className="markdown-content max-w-none select-text text-foreground"
+        dangerouslySetInnerHTML={stableInnerHtml}
+      />
+      <MermaidZoomPortals diagrams={mermaidDiagrams} />
+    </>
   );
 }
 
-/**
- * Memoize so a message block that has already been rendered — the usual
- * case for every assistant bubble above the currently-streaming one —
- * doesn't re-parse its markdown on every token. Only re-renders when its
- * own text / streaming / highlightQuery props change.
- */
 export const MarkdownBlock = memo(MarkdownBlockInner);
 MarkdownBlock.displayName = "MarkdownBlock";

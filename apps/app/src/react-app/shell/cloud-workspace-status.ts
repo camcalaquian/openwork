@@ -1,4 +1,13 @@
-import type { DenCloudInstance } from "@/app/lib/den";
+import type { DenCloudInstance, DenCloudInstanceUpdateDeferral, DenCloudStartupFailure } from "@/app/lib/den";
+
+export function cloudWorkspaceFailureLogFields(failure: DenCloudStartupFailure) {
+  return {
+    failure_code: failure.code,
+    failure_stage: failure.stage,
+    failure_reference: failure.reference,
+    failure_occurred_at: failure.occurredAt,
+  };
+}
 
 export type CloudWorkspacePillVariant =
   | "ready"
@@ -6,6 +15,8 @@ export type CloudWorkspacePillVariant =
   | "waking"
   | "provisioning"
   | "updating"
+  | "access-required"
+  | "unavailable"
   | "failed";
 
 export type CloudWorkspaceViewModel = {
@@ -20,54 +31,11 @@ export type CloudWorkspaceViewModel = {
   updateAvailable: boolean;
   showUpdate: boolean;
   showRetry: boolean;
-  pollMs: number;
+  pollMs: number | null;
 };
 
 export type CloudWorkspaceMainContentDecision = "takeover" | "error" | "content";
 
-export type CloudWorkspaceBootStageState = "done" | "active" | "pending";
-
-export type CloudWorkspaceBootStage = {
-  id: string;
-  label: string;
-  state: CloudWorkspaceBootStageState;
-};
-
-/**
- * Boot progress is derived from the status we already poll rather than from a
- * timer, so the ladder can never claim more progress than we can prove. Each
- * variant tells us which checkpoint the sandbox is standing on: a provisioning
- * sandbox is still being reserved, while a waking or updating one demonstrably
- * exists already.
- */
-const BOOT_STAGES: Partial<
-  Record<CloudWorkspacePillVariant, { labels: readonly [string, string, string]; activeIndex: number }>
-> = {
-  provisioning: {
-    labels: ["Reserving your computer", "Restoring your files", "Connecting the app"],
-    activeIndex: 0,
-  },
-  waking: {
-    labels: ["Reserving your computer", "Restoring your files", "Connecting the app"],
-    activeIndex: 1,
-  },
-  updating: {
-    labels: ["Saving your session", "Applying the latest image", "Reconnecting the app"],
-    activeIndex: 1,
-  },
-};
-
-export function cloudWorkspaceBootStages(variant: CloudWorkspacePillVariant): CloudWorkspaceBootStage[] {
-  const stages = BOOT_STAGES[variant];
-  if (!stages) return [];
-  return stages.labels.map((label, index) => ({
-    id: `${variant}-${index}`,
-    label,
-    state: index < stages.activeIndex ? "done" : index === stages.activeIndex ? "active" : "pending",
-  }));
-}
-
-/** Past this point "usually under a minute" stops being true, so the copy and the actions change. */
 export const CLOUD_WORKSPACE_SLOW_BOOT_MS = 45_000;
 
 export function cloudWorkspaceBootIsSlow(elapsedMs: number): boolean {
@@ -85,34 +53,50 @@ export function formatCloudWorkspaceElapsed(elapsedMs: number): string {
 export function cloudWorkspaceTakeoverCopy(input: {
   variant: CloudWorkspacePillVariant;
   slow: boolean;
+  connecting?: boolean;
+  checking?: boolean;
 }): { title: string; body: string } {
+  if (input.variant === "access-required") {
+    return {
+      title: "OpenWork Web needs an active plan",
+      body: "Your organization does not have an active OpenWork Web subscription or complimentary access. Get OpenWork Web in Den to start your cloud workspace.",
+    };
+  }
   if (input.variant === "failed") {
     return {
       title: "Workspace needs attention",
       body: "We couldn’t start the sandbox. Retry, or sign out and reconnect.",
     };
   }
-  if (input.slow) {
+  if (input.variant === "unavailable") {
     return {
-      title: "Still working on it…",
-      body: "This is taking longer than usual. Nothing is broken — wait it out, or retry.",
+      title: "Couldn’t check your workspace",
+      body: "OpenWork Cloud didn’t answer. Your sandbox may still be running, so try checking again.",
     };
   }
+  if (input.slow) {
+    return {
+      title: "Your cloud workspace is taking longer than usual",
+      body: "This is taking longer than usual. You can keep waiting or check again.",
+    };
+  }
+  if (input.checking) return { title: "Checking cloud workspace…", body: "" };
+  if (input.connecting) return { title: "Connecting to your workspace…", body: "" };
   if (input.variant === "provisioning") {
     return {
-      title: "Starting your workspace…",
-      body: "Usually under a minute. We’ll open it the moment it’s ready.",
+      title: "Creating your cloud workspace…",
+      body: "",
     };
   }
   if (input.variant === "updating") {
     return {
-      title: "Updating your workspace…",
-      body: "We’re applying the latest OpenWork image. Your files and sessions come along.",
+      title: "Updating your cloud workspace…",
+      body: "",
     };
   }
   return {
-    title: "Waking your workspace…",
-    body: "Your sandbox is coming back online. We’ll open it as soon as it’s ready.",
+    title: "Starting your cloud workspace…",
+    body: "",
   };
 }
 
@@ -130,17 +114,89 @@ export function cloudWorkspaceUpdateAvailable(instance: DenCloudInstance | null)
   return instance.imageVersion === null || instance.imageVersion !== instance.latestVersion;
 }
 
+export const CLOUD_AUTO_UPDATE_HIDDEN_MS = 5 * 60_000;
+export const CLOUD_AUTO_UPDATE_INPUT_IDLE_MS = 10 * 60_000;
+export const CLOUD_AUTO_UPDATE_DEFERRED_RETRY_MS = 5 * 60_000;
+
+export function isUserAway(input: {
+  hiddenSinceMs: number | null;
+  lastInputAtMs: number;
+  nowMs: number;
+  hiddenMs?: number;
+  idleMs?: number;
+}): boolean {
+  const hiddenMs = input.hiddenMs ?? CLOUD_AUTO_UPDATE_HIDDEN_MS;
+  const idleMs = input.idleMs ?? CLOUD_AUTO_UPDATE_INPUT_IDLE_MS;
+  if (input.hiddenSinceMs !== null && input.nowMs - input.hiddenSinceMs >= hiddenMs) return true;
+  return input.nowMs - input.lastInputAtMs >= idleMs;
+}
+
+export function shouldAutoUpdateCloudWorkspace(input: {
+  gatewayMode: boolean;
+  visible: boolean;
+  away: boolean;
+  status: "provisioning" | "waking" | "ready" | "failed" | null;
+  updateAvailable: boolean;
+  updating: boolean;
+  requestFailed: boolean;
+  hasActiveRun: boolean;
+  latestVersion: string | null;
+  lastAttemptedVersion: string | null;
+  nowMs?: number;
+  retryNotBeforeMs?: number | null;
+}): boolean {
+  return input.gatewayMode
+    && input.visible
+    && input.away
+    && input.status === "ready"
+    && input.updateAvailable
+    && !input.updating
+    && !input.requestFailed
+    && !input.hasActiveRun
+    && input.latestVersion !== null
+    && input.latestVersion !== input.lastAttemptedVersion
+    && (input.retryNotBeforeMs == null || (input.nowMs ?? Date.now()) >= input.retryNotBeforeMs);
+}
+
+export function cloudWorkspaceUpdateDeferredLine(deferral: DenCloudInstanceUpdateDeferral): string {
+  return deferral === "busy"
+    ? "Update ready · it applies when your current work finishes"
+    : "Update ready · we couldn’t confirm your workspace is idle yet and will try again";
+}
+
 export function cloudWorkspaceStatusHasReadyContent(variant: CloudWorkspacePillVariant): boolean {
   return variant === "ready" || variant === "stale";
+}
+
+export function shouldSuppressBootOverlayForGateway(input: {
+  gatewayMode: boolean;
+  signedIn: boolean;
+  variant: CloudWorkspacePillVariant;
+}): boolean {
+  return input.gatewayMode && input.signedIn;
+}
+
+export function shouldShowCloudWorkspaceStatusPill(input: {
+  variant: CloudWorkspacePillVariant;
+  hasInstance: boolean;
+  requestFailed: boolean;
+}): boolean {
+  if (!input.hasInstance && !input.requestFailed) return false;
+  return input.variant === "waking"
+    || input.variant === "provisioning"
+    || input.variant === "unavailable"
+    || input.variant === "failed";
 }
 
 export function mapCloudWorkspaceMainContentDecision(input: {
   status: CloudWorkspacePillVariant;
   hasWorkspaces: boolean;
   gatewayMode: boolean;
+  startupPending?: boolean;
 }): CloudWorkspaceMainContentDecision {
   if (!input.gatewayMode) return "content";
-  if (input.status === "failed") return "takeover";
+  if (input.status === "failed" || input.status === "access-required") return "takeover";
+  if (input.startupPending) return "takeover";
   if (!cloudWorkspaceStatusHasReadyContent(input.status)) {
     return input.hasWorkspaces ? "content" : "takeover";
   }
@@ -188,12 +244,42 @@ function baseLines(instance: DenCloudInstance | null, updateAvailable: boolean) 
 export function mapCloudWorkspaceState(input: {
   instance: DenCloudInstance | null;
   updating: boolean;
+  accessRequired: boolean;
   requestFailed?: boolean;
+  updateDeferred?: DenCloudInstanceUpdateDeferral | null;
 }): CloudWorkspaceViewModel {
   const updateAvailable = cloudWorkspaceUpdateAvailable(input.instance);
   const lines = baseLines(input.instance, updateAvailable);
 
-  if (input.requestFailed || input.instance?.status === "failed") {
+  if (input.accessRequired) {
+    return {
+      variant: "access-required",
+      label: "OpenWork Web plan required",
+      tone: "amber",
+      statusLine: "OpenWork Web plan required",
+      ...lines,
+      updateAvailable,
+      showUpdate: false,
+      showRetry: true,
+      pollMs: null,
+    };
+  }
+
+  if (input.requestFailed) {
+    return {
+      variant: "unavailable",
+      label: "Couldn’t check workspace",
+      tone: "amber",
+      statusLine: "Couldn’t check workspace status",
+      ...lines,
+      updateAvailable,
+      showUpdate: false,
+      showRetry: true,
+      pollMs: 5_000,
+    };
+  }
+
+  if (input.instance?.status === "failed") {
     return {
       variant: "failed",
       label: "Workspace needs attention",
@@ -254,7 +340,9 @@ export function mapCloudWorkspaceState(input: {
       variant: "stale",
       label: "Update available",
       tone: "neutral",
-      statusLine: connectedStatusLine(input.instance, true),
+      statusLine: input.updateDeferred
+        ? cloudWorkspaceUpdateDeferredLine(input.updateDeferred)
+        : connectedStatusLine(input.instance, true),
       ...lines,
       updateAvailable,
       showUpdate: true,

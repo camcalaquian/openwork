@@ -12,10 +12,6 @@ export type DenToggleRowProps = {
   onChange: (checked: boolean) => void;
 };
 
-/**
- * A prominent switch row: icon tile, title/description, and a toggle. Used for
- * coarse-grained choices like "Everyone in the organization" access.
- */
 export function DenToggleRow({
   icon: Icon,
   title,
@@ -35,7 +31,7 @@ export function DenToggleRow({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`flex w-full items-center gap-4 rounded-[16px] border px-5 py-4 text-left transition ${
-        checked ? "border-gray-900 bg-gray-50" : "border-gray-200 bg-white hover:border-gray-300"
+        checked ? "border-[var(--dls-border)] bg-[var(--dls-active)]" : "border-[var(--dls-border)] bg-[var(--dls-surface)] hover:bg-[var(--dls-hover)]"
       } ${disabled ? "cursor-not-allowed opacity-60" : ""}`}
     >
       {Icon ? (
@@ -59,7 +55,7 @@ export function DenToggleRow({
           checked ? "justify-end bg-gray-900" : "justify-start bg-gray-200"
         }`}
       >
-        <span className="h-5 w-5 rounded-full bg-white shadow-sm" />
+        <span className="h-5 w-5 rounded-full bg-white shadow-xs" />
       </span>
     </button>
   );

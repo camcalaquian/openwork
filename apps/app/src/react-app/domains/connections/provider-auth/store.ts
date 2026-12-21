@@ -1,4 +1,16 @@
+import { disconnectError, ProviderAccessError, refreshDeviceAccounts } from "@/react-app/infra/provider-accounts";
+import { rememberManagedGatewayProviders } from "./managed-gateway-registration";
 import { useSyncExternalStore } from "react";
+import { integrationMethods, legacyProviderMethods, type ProviderAnswers, type ProviderField } from "./provider-methods";
+import { featureAnalytics } from "@/app/lib/analytics";
+import { providerCredentialScope, useProviderCredentialHealth } from "./credential-health";
+import { liveProviderSyncStatusQueryKey, usesLiveProviderSync, type LiveProviderSyncStatus } from "./live-provider-sync";
+import { createClientV2, isOpencodeV2BaseUrl, isOpencodeV2Client } from "@/app/lib/opencode-v2-adapter";
+import { CLAUDE_AGENT_HOST_PROVIDER_ID, CLAUDE_AGENT_PROVIDER_ID, CLAUDE_CODE_CHECK_TIMEOUT_MESSAGE, CLAUDE_CODE_CHECK_TIMEOUT_MS, CLAUDE_CODE_NAME, CLAUDE_CODE_SIGN_IN_POLL_MS, claudeCodeMissing, plainClaudeMessage, type ClaudeAgentSetupState, type ClaudeAgentIntegration } from "@/app/lib/claude-agent";
+import type { OpenworkServerClient } from "@/app/lib/openwork-server";
+import { fetchProviderCatalog, providerListQueryKey, refreshProviderListQueries } from "../../../infra/provider-list-query";
+import { CLOUD_MODEL_CONFIG_VERSION } from "@openwork/types/cloud-model-fast";
+import { confirmSharedGatewayProvider, type SharedDeviceProviderArrival } from "./shared-provider-sync";
 
 import { applyEdits, modify, parse } from "jsonc-parser";
 import type {
@@ -10,9 +22,13 @@ import { t } from "../../../../i18n";
 import {
   createDenClient,
   readDenSettings,
+  resolveDenBaseUrls,
   type DenOrgLlmProvider,
+  type DenOrgUsableGatewayProvider,
   type DenOrgLlmProviderConnection,
 } from "../../../../app/lib/den";
+import { readGatewayUsageScope } from "../../../../app/lib/gateway-usage-scope";
+import { refreshGatewayUsageAfterCloudSync } from "../../cloud/gateway-usage-refresh";
 import { getOpenworkGatewayOrigin } from "../../../../app/lib/gateway-runtime";
 import { unwrap, waitForHealthy } from "../../../../app/lib/opencode";
 import {
@@ -22,7 +38,7 @@ import {
   workspaceOpenworkRead,
   workspaceOpenworkWrite,
 } from "../../../../app/lib/desktop";
-import { OpenworkServerError } from "../../../../app/lib/openwork-server";
+import { buildOpenworkWorkspaceBaseUrl, isLoopbackOpenworkServerUrl, OpenworkServerError } from "../../../../app/lib/openwork-server";
 import type {
   Client,
   ProviderListItem,
@@ -35,25 +51,29 @@ import {
 } from "../../../../app/utils/providers";
 import { getReactQueryClient } from "../../../infra/query-client";
 import {
+  clearProviderListQueries,
+  ensureProviderCatalogQuery,
   ensureProviderListQuery,
   getConnectedProviderItems,
 } from "../../../infra/provider-list-query";
+import type {
+  OpenworkCloudProviderSyncRun,
+  OpenworkCloudProviderSyncSkippedProvider,
+} from "../../../../app/lib/openwork-server";
 import type { OpenworkServerStoreSnapshot } from "../openwork-server-store";
 
-/**
- * The slice of the openwork-server store this store actually consumes.
- * The settings route passes the full store; the session route passes a
- * lightweight endpoint-backed adapter (previously forced through `as never`).
- */
 export type ProviderAuthOpenworkServer = {
   getSnapshot: () => Pick<
     OpenworkServerStoreSnapshot,
     "openworkServerStatus" | "openworkServerClient"
   > & {
-    openworkServerCapabilities: { config?: { read?: boolean; write?: boolean } } | null;
+    openworkServerAuth?: { token?: string; hostToken?: string };
+    openworkServerHostInfo?: { generation: number | null } | null;
+    openworkServerCapabilities: { config?: { read?: boolean; write?: boolean }; providerSync?: boolean } | null;
   };
 };
 import {
+  denSettingsChangedEvent,
   denSessionUpdatedEvent,
   type DenSessionUpdatedDetail,
 } from "../../../../app/lib/den-session-events";
@@ -70,10 +90,14 @@ import {
   getProviderModelIds,
   isCloudManagedProviderKey,
   isCloudProviderOutOfSync,
+  isGatewayModelReady,
+  isLiveGatewaySetConnected,
+  type GatewayConnectTarget,
   resolveCloudProviderCredentials,
 } from "./cloud-provider-config";
-import { dispatchNewProviders } from "../../../../app/lib/provider-events";
-import { updateManagedDisabledProviders } from "../managed-engine-config";
+import { dispatchNewProviders, dispatchProviderCatalogChanged } from "../../../../app/lib/provider-events";
+import { hasPendingGatewayModelSelection } from "./pending-gateway-model-selection";
+import { readManagedDisabledProviders, updateManagedDisabledProviders } from "../managed-engine-config";
 import {
   DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID,
   isDesktopProviderBlocked,
@@ -89,6 +113,7 @@ import {
   readStoredDefaultModel,
   writeStoredDefaultModel,
 } from "../../../kernel/model-config";
+import { DEFAULT_MODEL } from "../../../../app/constants";
 
 type ProviderReturnFocusTarget = "none" | "composer";
 type CloudProviderSyncReason =
@@ -100,30 +125,117 @@ type CloudProviderSyncReason =
   | "settings_cloud_opened"
   | "manual";
 
-let lastGlobalProviderDisposeRefreshAt = 0;
-const globalCloudProviderSyncByContext = new Map<string, Promise<void>>();
-let loggedGatewayCloudProviderSyncSkip = false;
+type CloudProviderSyncWorkResult = void | OpenworkCloudProviderSyncRun | { status: "live" };
 
-function enqueueGlobalCloudProviderSync(
+type GlobalCloudProviderSyncOutcome = { contextKey: string } & (
+  | { status: "completed"; result: CloudProviderSyncWorkResult }
+  | { status: "cancelled" }
+  | { status: "failed"; error: unknown }
+);
+
+type GlobalCloudProviderSyncBatch = {
+  contextKey: string;
+  sync: () => Promise<CloudProviderSyncWorkResult>;
+  isCurrent?: () => boolean;
+  promise: Promise<GlobalCloudProviderSyncOutcome>;
+  resolve: (outcome: GlobalCloudProviderSyncOutcome) => void;
+};
+
+let lastGlobalProviderDisposeRefreshAt = 0;
+let activeGlobalCloudProviderSync: GlobalCloudProviderSyncBatch | null = null;
+let trailingGlobalCloudProviderSync: GlobalCloudProviderSyncBatch | null = null;
+let loggedGatewayCloudProviderSyncSkip = false;
+let freshCloudProviderSyncGeneration = 0;
+
+async function enqueueGlobalCloudProviderSync(
   contextKey: string,
-  sync: () => Promise<void>,
-) {
-  const previous = globalCloudProviderSyncByContext.get(contextKey) ?? Promise.resolve();
-  const request = previous.catch(() => undefined).then(sync);
-  globalCloudProviderSyncByContext.set(contextKey, request);
-  request.then(
-    () => {
-      if (globalCloudProviderSyncByContext.get(contextKey) === request) {
-        globalCloudProviderSyncByContext.delete(contextKey);
-      }
+  sync: () => Promise<CloudProviderSyncWorkResult>,
+  isCurrent?: () => boolean,
+): Promise<CloudProviderSyncWorkResult> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (isCurrent?.() === false) return;
+    const outcome = await queueGlobalCloudProviderSync(contextKey, sync, isCurrent);
+    if (isCurrent?.() === false) return;
+    if (outcome.contextKey !== contextKey || outcome.status === "cancelled") continue;
+    if (outcome.status === "failed") throw outcome.error;
+    return outcome.result;
+  }
+  throw new Error("Cloud provider sync context kept changing. Try again.");
+}
+
+function queueGlobalCloudProviderSync(
+  contextKey: string,
+  sync: () => Promise<CloudProviderSyncWorkResult>,
+  isCurrent?: () => boolean,
+): Promise<GlobalCloudProviderSyncOutcome> {
+  if (activeGlobalCloudProviderSync?.contextKey === contextKey && activeGlobalCloudProviderSync.isCurrent?.() !== false) {
+    const trailing = trailingGlobalCloudProviderSync;
+    if (trailing && trailing.contextKey !== contextKey) {
+      trailingGlobalCloudProviderSync = null;
+      void activeGlobalCloudProviderSync.promise.then(trailing.resolve);
+    }
+    return activeGlobalCloudProviderSync.promise;
+  }
+  if (trailingGlobalCloudProviderSync) {
+    if (trailingGlobalCloudProviderSync.contextKey !== contextKey || trailingGlobalCloudProviderSync.isCurrent?.() === false) {
+      trailingGlobalCloudProviderSync.contextKey = contextKey;
+      trailingGlobalCloudProviderSync.sync = sync;
+      trailingGlobalCloudProviderSync.isCurrent = isCurrent;
+    }
+    return trailingGlobalCloudProviderSync.promise;
+  }
+
+  const batch = createGlobalCloudProviderSyncBatch(contextKey, sync, isCurrent);
+  if (activeGlobalCloudProviderSync) {
+    trailingGlobalCloudProviderSync = batch;
+  } else {
+    startGlobalCloudProviderSync(batch);
+  }
+  return batch.promise;
+}
+
+function createGlobalCloudProviderSyncBatch(
+  contextKey: string,
+  sync: () => Promise<CloudProviderSyncWorkResult>,
+  isCurrent?: () => boolean,
+): GlobalCloudProviderSyncBatch {
+  let resolve: (outcome: GlobalCloudProviderSyncOutcome) => void = () => undefined;
+  const promise = new Promise<GlobalCloudProviderSyncOutcome>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { contextKey, sync, isCurrent, promise, resolve };
+}
+
+function startGlobalCloudProviderSync(batch: GlobalCloudProviderSyncBatch): void {
+  activeGlobalCloudProviderSync = batch;
+  const contextKey = batch.contextKey;
+  if (batch.isCurrent?.() === false) {
+    batch.resolve({ contextKey, status: "cancelled" });
+    finishGlobalCloudProviderSync(batch);
+    return;
+  }
+  void batch.sync().then(
+    (result) => {
+      batch.resolve(batch.isCurrent?.() === false
+        ? { contextKey, status: "cancelled" }
+        : { contextKey, status: "completed", result });
+      finishGlobalCloudProviderSync(batch);
     },
-    () => {
-      if (globalCloudProviderSyncByContext.get(contextKey) === request) {
-        globalCloudProviderSyncByContext.delete(contextKey);
-      }
+    (error) => {
+      batch.resolve(batch.isCurrent?.() === false
+        ? { contextKey, status: "cancelled" }
+        : { contextKey, status: "failed", error });
+      finishGlobalCloudProviderSync(batch);
     },
   );
-  return request;
+}
+
+function finishGlobalCloudProviderSync(batch: GlobalCloudProviderSyncBatch): void {
+  if (activeGlobalCloudProviderSync !== batch) return;
+  activeGlobalCloudProviderSync = null;
+  const trailing = trailingGlobalCloudProviderSync;
+  trailingGlobalCloudProviderSync = null;
+  if (trailing) startGlobalCloudProviderSync(trailing);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -158,13 +270,16 @@ function configsAreSemanticallyEqual(left: string, right: string): boolean {
 }
 
 export type ProviderAuthMethod = {
-  type: "oauth" | "api" | "cloud";
+  type: "oauth" | "api" | "cloud" | "external";
   label: string;
   methodIndex?: number;
-  cloudProviderId?: string;
-  description?: string;
-  env?: string[];
-  modelCount?: number;
+  methodID?: string;
+  form?: ProviderField[];
+};
+
+export type CloudProviderSyncError = {
+  kind: "error" | "conflict" | "needs_credential" | "needs_server";
+  message: string;
 };
 
 export type ProviderAuthProvider = {
@@ -176,21 +291,46 @@ export type ProviderAuthProvider = {
 export type ProviderOAuthStartResult = {
   methodIndex: number;
   authorization: ProviderAuthAuthorization;
+  attemptID?: string;
+  paste?: boolean;
+  cancel?: () => void;
+};
+
+export type CloudProviderServerSyncState = {
+  lastRun?: { at: string | number; status: "applied" | "noop" | "failed" | "no_session"; message?: string } | null;
+  lastVerifiedAt?: string | number | null;
+  reloadPending: boolean;
+  skippedProviders: Record<string, OpenworkCloudProviderSyncSkippedProvider>;
+};
+
+export type ProviderLoadState = {
+  status: "idle" | "loading" | "ready" | "error";
+  error: string | null;
 };
 
 export type ProviderAuthStoreSnapshot = {
+  claudeAgent?: ClaudeAgentSetupState;
+  providerLoadState: ProviderLoadState;
+  gatewayUsageProviderScope?: number | null;
   providerAuthModalOpen: boolean;
   providerAuthBusy: boolean;
   providerAuthError: string | null;
   providerAuthMethods: Record<string, ProviderAuthMethod[]>;
   providerAuthPreferredProviderId: string | null;
-  providerAuthWorkerType: "local" | "remote";
   providerAuthProviders: ProviderAuthProvider[];
   cloudOrgProviders: DenOrgLlmProvider[];
   importedCloudProviders: Record<string, CloudImportedProvider>;
+  cloudProviderServerSync: CloudProviderServerSyncState | null;
+  liveGatewayProviders: DenOrgUsableGatewayProvider[] | null;
+  liveGatewaySyncedAt: number | null;
+  lastSyncError: Record<string, CloudProviderSyncError>;
 };
 
 type CreateProviderAuthStoreOptions = {
+  claudeCheckTiming?: { pollMs?: number; settleMs?: number; timeoutMs?: number; followUpMs?: number; signInPollMs?: number };
+  claudeSignInAvailable?: () => boolean;
+  nativeOpenworkClient?: () => OpenworkServerClient | null;
+  nativeWorkspaceId?: () => string | null;
   client: () => Client | null;
   providers: () => ProviderListItem[];
   providerDefaults: () => Record<string, string>;
@@ -212,6 +352,8 @@ type CreateProviderAuthStoreOptions = {
 };
 
 type MutableState = {
+  providerLoadState: ProviderLoadState;
+  gatewayUsageProviderScope?: number | null;
   providerAuthModalOpen: boolean;
   providerAuthBusy: boolean;
   providerAuthError: string | null;
@@ -220,7 +362,15 @@ type MutableState = {
   providerAuthReturnFocusTarget: ProviderReturnFocusTarget;
   cloudOrgProviders: DenOrgLlmProvider[];
   importedCloudProviders: Record<string, CloudImportedProvider>;
+  cloudProviderServerSync: CloudProviderServerSyncState | null;
+  liveGatewayProviders: DenOrgUsableGatewayProvider[] | null;
+  liveGatewaySyncedAt: number | null;
+  lastSyncError: Record<string, CloudProviderSyncError>;
 };
+
+class CloudProviderImportConflictError extends Error {}
+class CloudProviderNeedsCredentialError extends Error {}
+class CloudProviderNeedsServerError extends Error {}
 
 function providerListModelEntitlementOptions(
   providerList: ProviderListResponse | null | undefined,
@@ -235,16 +385,79 @@ function providerListModelEntitlementOptions(
 
 export type ProviderAuthStore = ReturnType<typeof createProviderAuthStore>;
 
+const deliveredDenSession = { identity: "", sync: "" };
+
+export function forgetDeliveredDenSession() {
+  deliveredDenSession.identity = "";
+  deliveredDenSession.sync = "";
+}
+
 export function createProviderAuthStore(options: CreateProviderAuthStoreOptions) {
   const listeners = new Set<() => void>();
+  const reportedOAuthConnections = new Set<string>();
+  const reportOAuthConnected = (providerId: string) => {
+    if (reportedOAuthConnections.has(providerId)) return;
+    reportedOAuthConnections.add(providerId);
+    featureAnalytics.providerConnected(providerId, "oauth");
+  };
 
   let snapshot: ProviderAuthStoreSnapshot;
   let disposed = false;
   let started = false;
   let denSessionCleanup: (() => void) | null = null;
   let lastWorkspaceKey = "";
+  let claudeIntegration: ClaudeAgentIntegration | null = null;
+  let claudeBusy = false;
+  let claudeChecking = false;
+  let claudeVerified = false;
+  let claudeError: string | null = null;
+  let claudeContext = "";
+  let claudeFollowUp: ReturnType<typeof setTimeout> | null = null;
+  let claudeIdleWaiters: Array<() => void> = [];
+  let claudeSignIn: "idle" | "checking" | "browser" = "idle";
+  let claudeSignInRun = 0;
+  let claudeInstalled: boolean | null = null;
+  let claudeInstalledContext = "";
+  const nativeTarget = () => ({
+    client: options.nativeOpenworkClient ? options.nativeOpenworkClient() : options.openworkServer.getSnapshot().openworkServerClient,
+    workspaceId: (options.nativeWorkspaceId ? options.nativeWorkspaceId() : options.runtimeWorkspaceId())?.trim() || null,
+  });
+  const requireProviderIntegration = (client: ReturnType<typeof createClientV2>) => {
+    const target = client.forProviderWorkspace(nativeTarget().workspaceId);
+    if (!target) throw new Error("Choose a workspace to connect or disconnect a provider.");
+    return target.integration;
+  };
+  const nativeContext = () => {
+    const target = nativeTarget();
+    return JSON.stringify([target.client?.baseUrl, target.client?.token, target.workspaceId]);
+  };
+  const claudeAvailable = () => {
+    if (isProviderAddRestrictedByDesktopPolicy({ providerId: CLAUDE_AGENT_PROVIDER_ID, checkRestriction: options.checkDesktopAppRestriction })) return false;
+    const target = nativeTarget();
+    return Boolean(target.workspaceId && target.client);
+  };
+  const claudeLoginOffered = () => claudeAvailable() && claudeContext === nativeContext()
+    && Boolean(claudeIntegration?.methods.some((method) => method.id === "claude-login" && method.type === "external"));
+  const claudeCanSignIn = () => options.claudeSignInAvailable
+    ? options.claudeSignInAvailable()
+    : isDesktopRuntime() && options.selectedWorkspaceDisplay().workspaceType === "local" && Boolean(nativeTarget().client?.canSignInToClaudeCode);
+  const claudeSetupState = (): ClaudeAgentSetupState | undefined => {
+    if (!claudeAvailable()) return undefined;
+    const current = claudeContext === nativeContext();
+    return {
+      integration: current ? claudeIntegration : null,
+      busy: claudeBusy || claudeSignIn !== "idle",
+      checking: claudeChecking || claudeSignIn === "checking",
+      verified: current && claudeVerified,
+      error: current ? claudeError : null,
+      canSignIn: claudeCanSignIn(),
+      signingIn: current && claudeSignIn === "browser",
+      ...(claudeInstalled !== null && claudeInstalledContext === nativeContext() ? { installed: claudeInstalled } : {}),
+    };
+  };
 
   let state: MutableState = {
+    providerLoadState: { status: "idle", error: null },
     providerAuthModalOpen: false,
     providerAuthBusy: false,
     providerAuthError: null,
@@ -253,28 +466,36 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     providerAuthReturnFocusTarget: "none",
     cloudOrgProviders: [],
     importedCloudProviders: {},
+    cloudProviderServerSync: null,
+    liveGatewayProviders: null,
+    liveGatewaySyncedAt: null,
+    lastSyncError: {},
   };
 
+  let verifiedGatewayUsageContext = "";
   let cloudOrgProvidersLoadKey = "";
   let cloudOrgProvidersInFlightKey = "";
   let cloudOrgProvidersInFlight: Promise<DenOrgLlmProvider[]> | null = null;
-  let cloudProviderSyncTail: Promise<void> = Promise.resolve();
+  let cloudOrgProvidersGeneration = 0;
   let cloudProviderSyncContextKey = "";
+  let lastDenSessionPushKey = "";
+  let lastDenIdentityPushKey = "";
+  let denSessionDelivery: { key: string; controller: AbortController } | null = null;
+  let denSessionPushInFlight: { mode: "identity" | "sync"; promise: Promise<boolean> } | null = null;
 
   const emitChange = () => {
     for (const listener of listeners) listener();
    };
 
-  const getProviderAuthWorkerType = (): "local" | "remote" =>
-    options.selectedWorkspaceDisplay().workspaceType === "remote" ? "remote" : "local";
+  let providerCatalog: ProviderListItem[] = [];
 
   const getProviderAuthProviders = (): ProviderAuthProvider[] => {
     const merged = new Map<string, ProviderAuthProvider>();
     const restrictToCloud = options.checkDesktopAppRestriction({ restriction: "allowCustomProviders" });
 
-    for (const provider of options.providers()) {
+    for (const provider of [...options.providers(), ...providerCatalog]) {
       const id = provider.id?.trim();
-      if (!id) continue;
+      if (!id || merged.has(id)) continue;
       if (
         !isProviderAllowedByDesktopPolicy({
           providerId: id,
@@ -306,10 +527,13 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       merged.set(id, {
         id,
         name: provider.name.trim() || id,
-        env: getCloudProviderEnv(provider.providerConfig),
+        env: provider.runtimeEnvKeys ?? getCloudProviderEnv(provider.providerConfig),
       });
     }
 
+    if (claudeLoginOffered() && !merged.has(CLAUDE_AGENT_HOST_PROVIDER_ID)) {
+      merged.set(CLAUDE_AGENT_HOST_PROVIDER_ID, { id: CLAUDE_AGENT_HOST_PROVIDER_ID, name: "Anthropic", env: [] });
+    }
     return Array.from(merged.values()).toSorted(compareProviders);
   };
 
@@ -334,17 +558,165 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     };
   };
 
+  const serverHandlesProviderSync = () => {
+    const openworkSnapshot = options.openworkServer.getSnapshot();
+    return Boolean(
+      openworkSnapshot.openworkServerStatus === "connected" &&
+      openworkSnapshot.openworkServerCapabilities?.providerSync === true &&
+      openworkSnapshot.openworkServerAuth?.hostToken?.trim() &&
+      openworkSnapshot.openworkServerClient,
+    );
+  };
+
+  const getDenSessionDeliveryKey = () => {
+    const openworkSnapshot = options.openworkServer.getSnapshot();
+    const settings = readDenSettings();
+    if (!serverHandlesProviderSync() || !settings.authToken?.trim() || !settings.activeOrgId?.trim()) return "";
+    return JSON.stringify([
+      settings.apiBaseUrl ?? resolveDenBaseUrls(settings).apiBaseUrl,
+      settings.activeOrgId.trim(),
+      settings.authToken.trim(),
+      openworkSnapshot.openworkServerClient?.baseUrl,
+      openworkSnapshot.openworkServerAuth?.token,
+      openworkSnapshot.openworkServerAuth?.hostToken,
+      openworkSnapshot.openworkServerHostInfo?.generation,
+    ]);
+  };
+
+  const sharedDenSessionDeliveryKey = () => {
+    const openworkSnapshot = options.openworkServer.getSnapshot();
+    const settings = readDenSettings();
+    const generation = openworkSnapshot.openworkServerHostInfo?.generation;
+    const baseUrl = openworkSnapshot.openworkServerClient?.baseUrl ?? "";
+    if (generation === null || generation === undefined || !baseUrl || !serverHandlesProviderSync()
+      || !settings.authToken?.trim() || !settings.activeOrgId?.trim()) return "";
+    let origin = baseUrl;
+    try { origin = new URL(baseUrl).origin; } catch {}
+    return JSON.stringify([
+      settings.apiBaseUrl ?? resolveDenBaseUrls(settings).apiBaseUrl,
+      settings.activeOrgId.trim(),
+      settings.authToken.trim(),
+      origin,
+      openworkSnapshot.openworkServerAuth?.hostToken,
+      generation,
+    ]);
+  };
+
+  const invalidateDenSessionDelivery = () => {
+    denSessionDelivery?.controller.abort();
+    denSessionDelivery = null;
+    denSessionPushInFlight = null;
+    lastDenSessionPushKey = "";
+    lastDenIdentityPushKey = "";
+    cloudProviderSyncContextKey = "";
+  };
+
+  let liveGatewayScope = readGatewayUsageScope();
+  const syncDenSessionDelivery = () => {
+    const key = getDenSessionDeliveryKey();
+    const scope = readGatewayUsageScope();
+    if (key !== (denSessionDelivery?.key ?? "") || scope !== liveGatewayScope) {
+      liveGatewayScope = scope;
+      invalidateDenSessionDelivery();
+      verifiedGatewayUsageContext = "";
+      mutateState((current) => ({
+        ...current,
+        cloudProviderServerSync: null,
+        gatewayUsageProviderScope: null,
+        liveGatewayProviders: null,
+        liveGatewaySyncedAt: null,
+      }));
+      if (key && !disposed) {
+        denSessionDelivery = { key, controller: new AbortController() };
+      }
+    }
+    return denSessionDelivery;
+  };
+
+  const isCurrentDenSessionDelivery = (delivery: typeof denSessionDelivery) =>
+    !disposed && delivery !== null && delivery === denSessionDelivery && delivery.key === getDenSessionDeliveryKey();
+
+  const pushDenSession = (mode: "identity" | "sync" = "sync", force = false): Promise<boolean> => {
+    const delivery = syncDenSessionDelivery();
+    const openworkClient = options.openworkServer.getSnapshot().openworkServerClient;
+    if (!delivery || !openworkClient || disposed) return Promise.resolve(false);
+    const sharedKey = sharedDenSessionDeliveryKey();
+    if (!force && (delivery.key === (mode === "identity" ? lastDenIdentityPushKey : lastDenSessionPushKey)
+      || (sharedKey !== "" && sharedKey === deliveredDenSession[mode]))) return Promise.resolve(true);
+    if (denSessionPushInFlight) {
+      if (denSessionPushInFlight.mode === mode) return denSessionPushInFlight.promise;
+      return denSessionPushInFlight.promise.catch(() => false).then(() =>
+        isCurrentDenSessionDelivery(delivery) ? pushDenSession(mode, force) : false);
+    }
+    if (mode === "sync" && !hasCloudProviderSyncPrerequisites()) return Promise.resolve(false);
+    if (mode === "sync") {
+      lastDenSessionPushKey = "";
+      deliveredDenSession.sync = "";
+    }
+    const settings = readDenSettings();
+    const apiBaseUrl = settings.apiBaseUrl ?? resolveDenBaseUrls(settings).apiBaseUrl;
+    const token = settings.authToken?.trim() ?? "";
+    const orgId = settings.activeOrgId?.trim() ?? "";
+    const request = (async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (!isCurrentDenSessionDelivery(delivery)) return false;
+        try {
+          const put = mode === "identity" ? openworkClient.putDenIdentity : openworkClient.putDenSession;
+          await put({ baseUrl: apiBaseUrl, token, orgId }, delivery.controller.signal);
+          if (!isCurrentDenSessionDelivery(delivery)) return false;
+          lastDenIdentityPushKey = delivery.key;
+          lastDenSessionPushKey = mode === "sync" ? delivery.key : "";
+          deliveredDenSession.identity = sharedKey;
+          deliveredDenSession.sync = mode === "sync" ? sharedKey : "";
+          return true;
+        } catch (error) {
+          if (!isCurrentDenSessionDelivery(delivery)) return false;
+          const retryable = error instanceof OpenworkServerError
+            ? (error.status === 403 && error.code === "policy_unavailable") || error.status === 408 || error.status >= 500
+            : error instanceof TypeError || (error instanceof Error && error.message === "Request timed out.");
+          if (!retryable || attempt === 2) throw error;
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              delivery.controller.signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 250 * 2 ** attempt);
+            delivery.controller.signal.addEventListener("abort", finish, { once: true });
+          });
+        }
+      }
+      return false;
+    })();
+    denSessionPushInFlight = { mode, promise: request };
+    const clearInFlight = () => {
+      if (denSessionPushInFlight?.promise === request) {
+        denSessionPushInFlight = null;
+      }
+    };
+    void request.then(clearInFlight, clearInFlight);
+    return request;
+  };
+
   const refreshSnapshot = () => {
     snapshot = {
+      claudeAgent: claudeSetupState(),
+      providerLoadState: state.providerLoadState,
+      gatewayUsageProviderScope: state.gatewayUsageProviderScope === readGatewayUsageScope().generation
+        && verifiedGatewayUsageContext === getCloudProviderSyncContextKey()
+        && state.cloudProviderServerSync?.reloadPending !== true ? state.gatewayUsageProviderScope : null,
       providerAuthModalOpen: state.providerAuthModalOpen,
       providerAuthBusy: state.providerAuthBusy,
       providerAuthError: state.providerAuthError,
       providerAuthMethods: state.providerAuthMethods,
       providerAuthPreferredProviderId: state.providerAuthPreferredProviderId,
-      providerAuthWorkerType: getProviderAuthWorkerType(),
       providerAuthProviders: getProviderAuthProviders(),
       cloudOrgProviders: state.cloudOrgProviders,
       importedCloudProviders: state.importedCloudProviders,
+      cloudProviderServerSync: state.cloudProviderServerSync,
+      liveGatewayProviders: state.liveGatewayProviders,
+      liveGatewaySyncedAt: state.liveGatewaySyncedAt,
+      lastSyncError: state.lastSyncError,
     };
   };
 
@@ -362,26 +734,6 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     mutateState((current) => ({ ...current, [key]: value }));
   };
 
-  const buildCloudProviderMethod = (
-    provider: DenOrgLlmProvider,
-  ): ProviderAuthMethod => ({
-    type: "cloud",
-    label:
-      provider.name.trim().toLowerCase() ===
-      provider.providerId.trim().toLowerCase()
-        ? "Use organization provider"
-        : `Use ${provider.name}`,
-    cloudProviderId: provider.id,
-    description:
-      provider.models.length > 0
-        ? `${provider.models.length} curated model${
-            provider.models.length === 1 ? "" : "s"
-          } managed by your organization.`
-        : "Use the provider and credential managed by your organization.",
-    env: getCloudProviderEnv(provider.providerConfig),
-    modelCount: provider.models.length,
-  });
-
   const readCloudProviderBaseUrl = (provider: DenOrgLlmProviderConnection) => {
     const options = provider.providerConfig.options;
     if (options && typeof options === "object" && !Array.isArray(options)) {
@@ -393,14 +745,23 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     return "";
   };
 
-  const mirrorOpenWorkModelsVoiceEnv = async (provider: DenOrgLlmProviderConnection, apiKey: string) => {
+  const mirrorCloudProviderEnv = async (
+    provider: DenOrgLlmProviderConnection,
+    apiKey: string,
+    resolvedEnvEntries: Array<{ key: string; value: string }>,
+  ) => {
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) return;
     const openworkClient = options.openworkServer.getSnapshot().openworkServerClient;
     if (!openworkClient) return;
-    const entries = getCloudProviderEnv(provider.providerConfig)
-      .slice(0, 1)
-      .map((key) => ({ key, value: trimmedKey }));
+    const entries = [...resolvedEnvEntries];
+    if (entries.length === 0) {
+      entries.push(
+        ...getCloudProviderEnv(provider.providerConfig)
+          .slice(0, 1)
+          .map((key) => ({ key, value: trimmedKey })),
+      );
+    }
     if (provider.source === "openwork") {
       if (!entries.some((entry) => entry.key === "OPENWORK_API_KEY")) {
         entries.unshift({ key: "OPENWORK_API_KEY", value: trimmedKey });
@@ -441,12 +802,14 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
 
   const writeWorkspaceOpenworkConfigRecord = async (
     config: Record<string, unknown>,
+    isCurrent = () => true,
   ) => {
     const root = options.selectedWorkspaceRoot().trim();
     const isLocalWorkspace =
       options.selectedWorkspaceDisplay().workspaceType === "local";
     const { openworkClient, openworkWorkspaceId, hasOpenworkTarget, canUseOpenworkServer } =
       await resolveOpenworkConfigTarget("write");
+    if (!isCurrent()) return false;
 
     if (canUseOpenworkServer && openworkClient && openworkWorkspaceId) {
       await openworkClient.patchConfig(openworkWorkspaceId, { openwork: config });
@@ -474,14 +837,71 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     return false;
   };
 
-  const refreshImportedCloudProviders = async (refreshOptions?: { strict?: boolean }) => {
+  const cloudImportWorkspaceKey = () => JSON.stringify([
+    currentWorkspaceKey(),
+    options.selectedWorkspaceDisplay().workspaceType,
+    options.providerBaseUrl(),
+    options.openworkServer.getSnapshot().openworkServerClient?.baseUrl,
+  ]);
+
+  const refreshImportedCloudProviders = async (refreshOptions?: { strict?: boolean; verifiedScope?: number }) => {
     try {
+      if (serverHandlesProviderSync()) {
+        const delivery = syncDenSessionDelivery();
+        const contextKey = getCloudProviderSyncContextKey();
+        const openworkClient = options.openworkServer.getSnapshot().openworkServerClient;
+        if (!openworkClient) throw new Error("OpenWork server unavailable.");
+        const status = await openworkClient.getCloudProviderSyncStatus();
+        if (!isCurrentDenSessionDelivery(delivery) || contextKey !== getCloudProviderSyncContextKey()) return state.importedCloudProviders;
+        const next = Object.fromEntries(status.providers.map((provider) => [provider.cloudProviderId, provider]));
+        if (status.hasSession && refreshOptions?.verifiedScope === readGatewayUsageScope().generation) {
+          verifiedGatewayUsageContext = contextKey;
+        }
+        mutateState((current) => ({
+          ...current, importedCloudProviders: next,
+          gatewayUsageProviderScope: status.hasSession && verifiedGatewayUsageContext === contextKey
+            ? refreshOptions?.verifiedScope ?? current.gatewayUsageProviderScope : null,
+          cloudProviderServerSync: {
+            ...(status.lastRun === undefined || status.lastRun === null ? {} : { lastRun: status.lastRun }),
+            ...(() => {
+              const verifiedAt = status.lastRun && (status.lastRun.status === "applied" || status.lastRun.status === "noop") ? status.lastRun.at : current.cloudProviderServerSync?.lastVerifiedAt;
+              return verifiedAt === undefined ? {} : { lastVerifiedAt: verifiedAt };
+            })(),
+            reloadPending: status.reloadPending,
+            skippedProviders: Object.fromEntries((status.hasSession ? status.skippedProviders.filter((provider) => provider.reason !== "member_auth_required" || verifiedGatewayUsageContext === contextKey) : []).map((provider) => [provider.credentialSetId ? `${provider.cloudProviderId}:${provider.credentialSetId}` : provider.cloudProviderId, provider])),
+          },
+        }));
+        return next;
+      }
+      if (state.cloudProviderServerSync !== null) {
+        setStateField("cloudProviderServerSync", null);
+      }
+      const generation = cloudOrgProvidersGeneration;
+      const contextKey = getCloudProviderSyncContextKey();
+      const workspaceKey = cloudImportWorkspaceKey();
       const config = await readWorkspaceOpenworkConfigRecord();
       const cloudImports = readWorkspaceCloudImports(config);
       const next = cloudImports.providers;
-      // Guard: don't overwrite non-empty import state with an empty read.
-      // This prevents a transient server unavailability (e.g. during engine
-      // restart) from clearing a just-completed import from the badge.
+      if (
+        disposed || generation !== cloudOrgProvidersGeneration ||
+        contextKey !== getCloudProviderSyncContextKey() || workspaceKey !== cloudImportWorkspaceKey()
+      ) {
+        const cleanupGeneration = cloudOrgProvidersGeneration;
+        const isCurrent = () => !disposed && cleanupGeneration === cloudOrgProvidersGeneration &&
+          workspaceKey === cloudImportWorkspaceKey() && !readDenSettings().authToken?.trim() && !serverHandlesProviderSync();
+        for (const importedProvider of Object.values(next)) {
+          if (!isCurrent()) break;
+          await removeCloudProviderInternal(importedProvider.cloudProviderId, {
+            silent: true, importedProvider, isCurrent,
+          }).catch(() => undefined);
+          if (!isCurrent()) break;
+          removeProviderFromState(importedProvider.providerId);
+          if (readStoredDefaultModel().providerID === importedProvider.providerId) {
+            writeStoredDefaultModel(DEFAULT_MODEL);
+          }
+        }
+        return state.importedCloudProviders;
+      }
       const hasNext = Object.keys(next).length > 0;
       const hasCurrent = Object.keys(state.importedCloudProviders).length > 0;
       if (hasNext || !hasCurrent) {
@@ -492,15 +912,16 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       if (refreshOptions?.strict) {
         throw error;
       }
-      // Preserve existing state on read failure to avoid losing import state.
       return state.importedCloudProviders;
     }
   };
 
   const persistImportedCloudProviders = async (
     nextProviders: Record<string, CloudImportedProvider>,
+    isCurrent = () => true,
   ) => {
     const config = await readWorkspaceOpenworkConfigRecord();
+    if (!isCurrent()) return;
     const cloudImports = readWorkspaceCloudImports(config);
     const nextCloudImports = {
       ...cloudImports,
@@ -509,7 +930,8 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     const nextConfig = withWorkspaceCloudImports(config, {
       ...nextCloudImports,
     });
-    const persisted = await writeWorkspaceOpenworkConfigRecord(nextConfig);
+    const persisted = await writeWorkspaceOpenworkConfigRecord(nextConfig, isCurrent);
+    if (!isCurrent()) return;
     if (!persisted) {
       throw new Error(
         "OpenWork server unavailable. Connect to manage imported cloud providers.",
@@ -540,12 +962,13 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     return null;
   };
 
-  const writeProjectConfigFile = async (content: string) => {
+  const writeProjectConfigFile = async (content: string, isCurrent = () => true) => {
     const root = options.selectedWorkspaceRoot().trim();
     const isLocalWorkspace =
       options.selectedWorkspaceDisplay().workspaceType === "local";
     const { openworkClient, openworkWorkspaceId, hasOpenworkTarget, canUseOpenworkServer } =
       await resolveOpenworkConfigTarget("write");
+    if (!isCurrent()) return false;
 
     if (canUseOpenworkServer && openworkClient && openworkWorkspaceId) {
       const result = await openworkClient.writeOpencodeConfigFile(
@@ -574,15 +997,10 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     return false;
   };
 
-  /**
-   * Upsert/delete cloud-managed provider entries in the workspace's runtime
-   * opencode config (server-side SQLite merged into OPENCODE_CONFIG). Record
-   * values upsert, explicit `null` deletes — per-key on the server, so there
-   * is no read-modify-write race and no edit of the user's opencode.jsonc.
-   */
-  const patchRuntimeProviders = async (update: Record<string, unknown>) => {
+  const patchRuntimeProviders = async (update: Record<string, unknown>, isCurrent = () => true) => {
     const { openworkClient, openworkWorkspaceId, canUseOpenworkServer } =
       await resolveOpenworkConfigTarget("write");
+    if (!isCurrent()) return;
     if (!canUseOpenworkServer || !openworkClient || !openworkWorkspaceId) {
       throw new Error("OpenWork server unavailable. Connect to manage cloud providers.");
     }
@@ -613,12 +1031,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     setStateField("importedCloudProviders", nextProviders);
   };
 
-  /**
-   * Best-effort migration: pre-runtime builds wrote cloud provider blocks
-   * into the project opencode.jsonc. Strip them so the runtime entry is the
-   * single owner (and stale blocks from older builds stop shadowing state).
-   */
-  const stripLegacyCloudProviderBlocks = async (providerIds: Array<string | null | undefined>) => {
+  const stripLegacyCloudProviderBlocks = async (providerIds: Array<string | null | undefined>, isCurrent = () => true) => {
     const ids = [...new Set(providerIds.flatMap((id) => (id?.trim() ? [id.trim()] : [])))];
     if (ids.length === 0) return;
     try {
@@ -628,17 +1041,18 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
           next = formatConfigWithoutCloudProvider(next, id, options.disabledProviders());
         }
         return next;
-      });
+      }, undefined, isCurrent);
     } catch {
-      // Legacy cleanup only — the runtime entry already owns the provider.
     }
   };
 
   const updateProjectConfigFile = async (
     updater: (raw: string) => string,
     fallbackUpdate?: (config: Record<string, unknown>) => Record<string, unknown>,
+    isCurrent = () => true,
   ) => {
     const configFile = await readProjectConfigFile() as { content?: string } | null;
+    if (!isCurrent()) return false;
     if (configFile) {
       const raw = configFile.content?.trim()
         ? configFile.content
@@ -647,8 +1061,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       if (configsAreSemanticallyEqual(raw, next)) {
         return false;
       }
-      await writeProjectConfigFile(next);
-      return true;
+      return await writeProjectConfigFile(next, isCurrent);
     }
 
     if (!fallbackUpdate) {
@@ -723,31 +1136,40 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       throw new Error(t("providers.provider_id_required"));
     }
 
-    const currentDisabled = normalizeDisabledProviders(options.disabledProviders());
-    const nextDisabled = disabled
-      ? [...currentDisabled.filter((entry) => entry !== resolvedProviderId), resolvedProviderId]
-      : currentDisabled.filter((entry) => entry !== resolvedProviderId);
-
-    if (
+    const nextFrom = (currentDisabled: string[]) => currentDisabled.includes(resolvedProviderId) === disabled
+      ? currentDisabled
+      : disabled
+        ? [...currentDisabled, resolvedProviderId]
+        : currentDisabled.filter((entry) => entry !== resolvedProviderId);
+    const unchanged = (currentDisabled: string[], nextDisabled: string[]) =>
       nextDisabled.length === currentDisabled.length &&
-      nextDisabled.every((entry, index) => entry === currentDisabled[index])
-    ) {
-      return false;
-    }
+      nextDisabled.every((entry, index) => entry === currentDisabled[index]);
 
-    // Prefer runtime OPENCODE_CONFIG injection (server SQLite) so OpenCode Zen
-    // and other built-in/env-backed providers can be disabled without editing
-    // the user's opencode.jsonc. Fall back to project config only when the
-    // managed runtime endpoint is unavailable.
     const c = options.client();
     const openworkSnapshot = options.openworkServer.getSnapshot();
     const workspaceId = options.runtimeWorkspaceId();
     const workspaceType = options.selectedWorkspaceDisplay().workspaceType;
+    if (!workspaceId?.trim() && !options.selectedWorkspaceRoot().trim()) {
+      return false;
+    }
     const canUseManagedRuntime = Boolean(
       openworkSnapshot.openworkServerClient && workspaceId?.trim() && workspaceType === "local",
     );
 
     if (canUseManagedRuntime || c) {
+      const currentDisabled = normalizeDisabledProviders(await readManagedDisabledProviders({
+        opencodeClient: c,
+        openworkClient: openworkSnapshot.openworkServerClient,
+        workspaceId,
+        workspaceType,
+      }).catch(() => options.disabledProviders()));
+      const nextDisabled = nextFrom(currentDisabled);
+      if (unchanged(currentDisabled, nextDisabled)) {
+        if (!unchanged(normalizeDisabledProviders(options.disabledProviders()), currentDisabled)) {
+          options.setDisabledProviders(currentDisabled);
+        }
+        return false;
+      }
       const result = await updateManagedDisabledProviders({
         opencodeClient: c,
         openworkClient: openworkSnapshot.openworkServerClient,
@@ -763,6 +1185,10 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       emitChange();
       return true;
     }
+
+    const currentDisabled = normalizeDisabledProviders(options.disabledProviders());
+    const nextDisabled = nextFrom(currentDisabled);
+    if (unchanged(currentDisabled, nextDisabled)) return false;
 
     const updatedConfig = await updateProjectConfigFile(
       (raw) => formatConfigWithProviderDisabledState(raw, resolvedProviderId, disabled),
@@ -809,14 +1235,9 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }
   };
 
-  // Sweep all cloud-managed provider entries (keys matching /^lpr_/) from
-  // both the runtime config and opencode.jsonc, regardless of
-  // importedCloudProviders state. Returns the list of provider IDs that were
-  // removed so callers can also clear their auth credentials.
   const sweepOrphanCloudProvidersFromConfig = async (): Promise<string[]> => {
     const orphanIds = new Set<string>();
 
-    // Runtime-managed orphans (`lpr_*` keys in the workspace runtime config).
     try {
       const { openworkClient, openworkWorkspaceId, canUseOpenworkServer } =
         await resolveOpenworkConfigTarget("write");
@@ -834,10 +1255,8 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
         }
       }
     } catch {
-      // Best-effort; the legacy file sweep below still runs.
     }
 
-    // Legacy `opencode.jsonc` blocks written by pre-runtime builds.
     const configFile = await readProjectConfigFile().catch(() => null) as { content?: string } | null;
     if (configFile?.content?.trim()) {
       const parsed = parse(configFile.content);
@@ -869,11 +1288,6 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
   ) => {
     const localProviderId = getCloudManagedProviderId(provider);
     const existingImported = state.importedCloudProviders[provider.id] ?? null;
-    // `lpr_*` / `openwork` keys are owned by the cloud-import system. When the
-    // import baseline was lost or diverged (e.g. it lives in a different file
-    // than the provider block, or a prior reconcile failed mid-flight), an
-    // existing cloud-managed block must be treated as a re-import to reconcile,
-    // not blocked. Only guard against clobbering a user's manual provider.
     const cloudManagedKey = isCloudManagedProviderKey(localProviderId);
     if (
       existingImported &&
@@ -882,7 +1296,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
         (entry) => entry.providerId === localProviderId && entry.cloudProviderId !== provider.id,
       )
     ) {
-      throw new Error(
+      throw new CloudProviderImportConflictError(
         `${localProviderId} is already imported from another cloud provider. Remove it before importing this one.`,
       );
     }
@@ -892,13 +1306,17 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       !cloudManagedKey &&
       options.providerConnectedIds().includes(localProviderId)
     ) {
-      throw new Error(
+      throw new CloudProviderImportConflictError(
         `${localProviderId} is already connected in this workspace. Disconnect it before importing the cloud-managed version.`,
       );
     }
 
     const configFile = await readProjectConfigFile() as { content?: string } | null;
-    if (!configFile?.content?.trim() || existingImported || cloudManagedKey) {
+    if (
+      !configFile?.content?.trim() ||
+      existingImported ||
+      (cloudManagedKey && localProviderId !== "openwork")
+    ) {
       return;
     }
 
@@ -913,7 +1331,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       !Array.isArray(providerSection) &&
       localProviderId in (providerSection as Record<string, unknown>)
     ) {
-      throw new Error(
+      throw new CloudProviderImportConflictError(
         `${localProviderId} already has a provider block in opencode.jsonc. Remove it before importing the cloud-managed version.`,
       );
     }
@@ -943,6 +1361,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }
 
     if (!token || !orgId) {
+      cloudOrgProvidersGeneration += 1;
       setStateField("cloudOrgProviders", []);
       cloudOrgProvidersLoadKey = loadKey;
       return [];
@@ -952,20 +1371,39 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       baseUrl: settings.baseUrl,
       token,
     });
+    const generation = ++cloudOrgProvidersGeneration;
     const request = client
       .listOrgLlmProviders(orgId)
       .then((providers) => {
+        if (
+          generation !== cloudOrgProvidersGeneration ||
+          getCloudOrgProvidersKey() !== loadKey
+        ) {
+          return state.cloudOrgProviders;
+        }
+        const workspaceId = options.runtimeWorkspaceId();
+        if (workspaceId) for (const provider of providers) {
+          useProviderCredentialHealth.getState().configure(workspaceId, getCloudManagedProviderId(provider), JSON.stringify([settings.baseUrl, orgId, provider.updatedAt]));
+        }
         setStateField("cloudOrgProviders", providers);
         cloudOrgProvidersLoadKey = loadKey;
         return providers;
       })
       .catch((error) => {
-        setStateField("cloudOrgProviders", []);
-        cloudOrgProvidersLoadKey = "";
+        if (
+          generation === cloudOrgProvidersGeneration &&
+          getCloudOrgProvidersKey() === loadKey
+        ) {
+          setStateField("cloudOrgProviders", []);
+          cloudOrgProvidersLoadKey = "";
+        }
         throw error;
       })
       .finally(() => {
-        if (cloudOrgProvidersInFlightKey === loadKey) {
+        if (
+          generation === cloudOrgProvidersGeneration &&
+          cloudOrgProvidersInFlightKey === loadKey
+        ) {
           cloudOrgProvidersInFlight = null;
           cloudOrgProvidersInFlightKey = "";
         }
@@ -976,10 +1414,31 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     return request;
   };
 
-  // Track whether the provider list has been loaded at least once.
-  // The first load (app startup) populates the initial state — we don't
-  // want to fire "new provider" events for providers that were already
-  // there. After the first load, any new provider IS genuinely new.
+  const refreshLiveGatewayProviders = async (isCurrent: () => boolean, publishLive = true) => {
+    const scope = readGatewayUsageScope();
+    const settings = readDenSettings();
+    const token = settings.authToken?.trim() ?? "";
+    const orgId = settings.activeOrgId?.trim() ?? "";
+    if (!token || !orgId) {
+      if (publishLive && isCurrent()) mutateState((current) => ({ ...current, liveGatewayProviders: [], liveGatewaySyncedAt: null }));
+      return;
+    }
+    try {
+      const providers = await createDenClient({ baseUrl: settings.baseUrl, token }).listOrgUsableGatewayProviders(orgId);
+      if (isCurrent()) {
+        rememberManagedGatewayProviders(scope, providers);
+        if (publishLive) mutateState((current) => ({ ...current, liveGatewayProviders: providers, liveGatewaySyncedAt: Date.now() }));
+        return true;
+      }
+    } catch (error) {
+      console.warn("[cloud-provider-sync] Could not read AI Gateway providers for Settings.", error);
+      if (isCurrent()) {
+        rememberManagedGatewayProviders(scope, []);
+        if (publishLive && state.liveGatewayProviders === null) setStateField("liveGatewayProviders", []);
+      }
+    }
+  };
+
   let providerListInitialized = false;
 
   const applyProviderListState = (value: ProviderListResponse, opts?: { suppressNewProviderEvent?: boolean }) => {
@@ -997,9 +1456,6 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       return;
     }
 
-    // Detect newly connected providers and fire a global event so
-    // the NewProvidersListener records a notification — regardless of
-    // which route is active.
     if (!opts?.suppressNewProviderEvent) {
       const newIds = nextConnected.filter((id) => !prevConnected.has(id));
       if (newIds.length > 0) {
@@ -1044,12 +1500,30 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     throw new Error(describeProviderError(maybe.error, t("providers.request_failed")));
   };
 
-  const removeProviderAuthCredentials = async (providerId: string) => {
+  const removeProviderAuthCredentials = async (providerId: string, credentialID?: string) => {
+    const workspaceId = options.runtimeWorkspaceId();
+    if (workspaceId && options.providerBaseUrl().trim()) useProviderCredentialHealth.getState().bindWorkspace(workspaceId, providerCredentialScope(options.providerBaseUrl()));
+    const changed = () => { if (workspaceId) useProviderCredentialHealth.getState().changed(workspaceId, providerId); };
     const c = options.client();
     if (!c) {
       throw new Error(t("providers.not_connected"));
     }
 
+    if (isOpencodeV2Client(c)) {
+      const integration = requireProviderIntegration(c);
+      const result = credentialID
+        ? await integration.removeAccount({ integrationID: providerId, credentialID })
+        : await integration.disconnect({ integrationID: providerId });
+      if (result.error !== undefined) {
+        await refreshDeviceAccounts();
+        throw new ProviderAccessError(disconnectError(result.response.status));
+      }
+      changed();
+      await refreshDeviceAccounts();
+      return;
+    }
+
+    if (credentialID) throw new ProviderAccessError(disconnectError(409));
     const authClient = c.auth as unknown as {
       remove?: (options: { providerID: string }) => Promise<unknown>;
       set?: (options: { providerID: string; auth: unknown }) => Promise<unknown>;
@@ -1057,6 +1531,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     if (typeof authClient.remove === "function") {
       const result = await authClient.remove({ providerID: providerId });
       assertNoClientError(result);
+      changed();
       return;
     }
 
@@ -1064,13 +1539,15 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       client?: { delete?: (options: { url: string }) => Promise<unknown> };
     }).client;
     if (rawClient?.delete) {
-      await rawClient.delete({ url: `/auth/${encodeURIComponent(providerId)}` });
+      assertNoClientError(await rawClient.delete({ url: `/auth/${encodeURIComponent(providerId)}` }));
+      changed();
       return;
     }
 
     if (typeof authClient.set === "function") {
       const result = await authClient.set({ providerID: providerId, auth: null });
       assertNoClientError(result);
+      changed();
       return;
     }
 
@@ -1158,8 +1635,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
   const buildProviderAuthMethods = (
     methods: Record<string, ProviderAuthMethod[]>,
     availableProviders: ProviderAuthProvider[],
-    workerType: "local" | "remote",
-    cloudProviders: DenOrgLlmProvider[],
+    native = false,
   ) => {
     const restrictToCloud = options.checkDesktopAppRestriction({ restriction: "allowCustomProviders" });
     const merged = Object.fromEntries(
@@ -1184,7 +1660,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       ) {
         continue;
       }
-      if (!Array.isArray(provider.env) || provider.env.length === 0) continue;
+      if (native || !Array.isArray(provider.env) || provider.env.length === 0) continue;
       const existing = merged[id] ?? [];
       if (existing.some((method) => method.type === "api")) continue;
       merged[id] = [...existing, { type: "api", label: t("providers.api_key_label") }];
@@ -1209,59 +1685,284 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       if (!isOpenAiProvider) continue;
       merged[id] = providerMethods.filter((method) => {
         if (method.type !== "oauth") return true;
+        if (native) return true;
+        if (!isDesktopRuntime()) return false;
         const label = method.label.toLowerCase();
-        const isHeadless = /headless|device/.test(label);
-        return workerType === "remote" ? isHeadless : !isHeadless;
+        return !/headless|device/.test(label);
       });
-    }
-
-    for (const provider of cloudProviders) {
-      const id = getCloudManagedProviderId(provider);
-      if (!id) continue;
-      if (
-        !isProviderAllowedByDesktopPolicy({
-          providerId: id,
-          restrictToCloud,
-          checkRestriction: options.checkDesktopAppRestriction,
-        })
-      ) {
-        continue;
-      }
-      const existing = merged[id] ?? [];
-      if (
-        existing.some(
-          (method) =>
-            method.type === "cloud" && method.cloudProviderId === provider.id,
-        )
-      ) {
-        continue;
-      }
-      merged[id] = [...existing, buildCloudProviderMethod(provider)];
     }
 
     return merged;
   };
 
-  const loadProviderAuthMethods = async (workerType: "local" | "remote") => {
-    const c = options.client();
-    if (!c) {
-      throw new Error(t("providers.not_connected"));
+  const loadProviderCatalog = async (client: Client, baseUrl = options.providerBaseUrl()) => {
+    try {
+      const catalog = filterProviderList(
+        await ensureProviderCatalogQuery(getReactQueryClient(), {
+          client,
+          baseUrl,
+          directory: options.selectedWorkspaceRoot(),
+        }),
+        options.disabledProviders(),
+      );
+      providerCatalog = catalog.all ?? [];
+    } catch {
+      providerCatalog = [];
     }
-    const methods = unwrap(await c.provider.auth());
-    const cloudProviders = await refreshCloudOrgProviders().catch(
-      () => [] as DenOrgLlmProvider[],
-    );
-    return buildProviderAuthMethods(
-      methods as Record<string, ProviderAuthMethod[]>,
-      getProviderAuthProviders(),
-      workerType,
-      cloudProviders,
-    );
+  };
+
+  const claudeCatalogTarget = (target: { client: OpenworkServerClient; workspaceId: string }) => {
+    const baseUrl = `${buildOpenworkWorkspaceBaseUrl(target.client.baseUrl, target.workspaceId)}/opencode2`;
+    const directory = options.selectedWorkspaceRoot();
+    return { baseUrl, directory, client: createClientV2(baseUrl, directory, { token: target.client.token }) };
+  };
+
+  const readClaudeModels = async (target: { client: OpenworkServerClient; workspaceId: string }) => {
+    const { client, directory } = claudeCatalogTarget(target);
+    const list = await fetchProviderCatalog({ client, directory });
+    return { list, listed: list.all.some((provider) => provider.id === CLAUDE_AGENT_PROVIDER_ID && Object.keys(provider.models ?? {}).length > 0) };
+  };
+
+  const publishClaudeCatalog = async (target: { client: OpenworkServerClient; workspaceId: string }, context: string, known?: ProviderListResponse) => {
+    const { baseUrl, directory } = claudeCatalogTarget(target);
+    try {
+      const list = known ?? (await readClaudeModels(target)).list;
+      if (disposed || nativeContext() !== context || !claudeAvailable()) return;
+      getReactQueryClient().setQueryData(providerListQueryKey({ baseUrl, directory }), list);
+      await refreshProviderListQueries(getReactQueryClient());
+      if (disposed || nativeContext() !== context || !claudeAvailable()) return;
+      dispatchProviderCatalogChanged({ baseUrl, directory });
+    } catch {
+    }
+  };
+
+  const claudeWait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  const waitForClaudeCheck = async (
+    target: { client: OpenworkServerClient; workspaceId: string },
+    input: { repeat: boolean; current: () => boolean },
+  ): Promise<{ integration: ClaudeAgentIntegration; list?: ProviderListResponse; problem: string | null } | null> => {
+    const pollMs = options.claudeCheckTiming?.pollMs ?? 600;
+    const settleMs = input.repeat ? options.claudeCheckTiming?.settleMs ?? 5_000 : 0;
+    const timeoutMs = options.claudeCheckTiming?.timeoutMs ?? CLAUDE_CODE_CHECK_TIMEOUT_MS;
+    const started = Date.now();
+    let cleanReads = 0;
+    for (;;) {
+      const integration = await target.client.claudeAgentIntegration(target.workspaceId);
+      if (!input.current()) return null;
+      const active = integration.connections[0];
+      if (!active) throw new Error("Claude Code connection was not returned by the server. Check again before retrying.");
+      if (active.status?.status === "needs_auth") return { integration, problem: active.status.message };
+      const models = await readClaudeModels(target).catch(() => null);
+      if (!input.current()) return null;
+      const elapsed = Date.now() - started;
+      cleanReads = models?.listed && elapsed >= settleMs ? cleanReads + 1 : 0;
+      if (cleanReads >= 2) return { integration, list: models?.list, problem: null };
+      if (elapsed >= timeoutMs) throw new Error(CLAUDE_CODE_CHECK_TIMEOUT_MESSAGE);
+      await claudeWait(pollMs);
+      if (!input.current()) return null;
+    }
+  };
+
+  async function runClaudeAction(action: "read" | "connect" | "disconnect") {
+    if (claudeBusy) return;
+    if (!claudeAvailable()) throw new Error("Claude Code sign-in is not available in this workspace.");
+    const { client, workspaceId } = nativeTarget();
+    if (!client || !workspaceId) throw new Error("Choose a workspace to connect Claude Code.");
+    const target = { client, workspaceId };
+    const context = nativeContext();
+    if (claudeContext !== context) { claudeIntegration = null; claudeVerified = false; }
+    claudeContext = context;
+    claudeBusy = true;
+    claudeChecking = action === "connect";
+    claudeError = null;
+    if (claudeFollowUp) { clearTimeout(claudeFollowUp); claudeFollowUp = null; }
+    refreshSnapshot(); emitChange();
+    const current = () => !disposed && context === nativeContext() && claudeAvailable();
+    try {
+      let integration = await client.claudeAgentIntegration(workspaceId);
+      if (!current()) return;
+      let list: ProviderListResponse | undefined;
+      if (action === "connect") {
+        if (!integration.methods.some((method) => method.id === "claude-login" && method.type === "external")) {
+          throw new Error("Claude Code setup is unavailable on this server. Update OpenWork and check again.");
+        }
+        const previousIds = new Set(integration.connections.map((connection) => connection.id));
+        const repeat = (await readClaudeModels(target).catch(() => null))?.listed === true;
+        if (!current()) return;
+        claudeVerified = false;
+        await client.connectClaudeAgent(workspaceId);
+        if (!current()) return;
+        integration = await client.claudeAgentIntegration(workspaceId);
+        if (!current()) return;
+        if (!integration.connections.length) throw new Error("Claude Code connection was not returned by the server. Check again before retrying.");
+        const created = integration.connections.filter((connection) => !previousIds.has(connection.id));
+        const keep = integration.connections[0] ?? created[0];
+        if (keep) {
+          for (const connection of integration.connections) {
+            if (!previousIds.has(connection.id) || connection.id === keep.id) continue;
+            if (!current()) return;
+            const latest = await client.claudeAgentIntegration(workspaceId);
+            if (!current()) return;
+            if (latest.connections[0]?.id === connection.id || !latest.connections.some((entry) => entry.id === connection.id)) continue;
+            await client.removeClaudeAgentConnection(workspaceId, connection.id);
+          }
+          if (!current()) return;
+        }
+        const checked = await waitForClaudeCheck(target, { repeat, current });
+        if (!checked || !current()) return;
+        claudeIntegration = checked.integration;
+        if (checked.problem) throw new Error(plainClaudeMessage(checked.problem));
+        integration = checked.integration;
+        list = checked.list;
+        claudeVerified = true;
+      } else if (action === "disconnect") {
+        for (const connection of integration.connections) {
+          if (!current()) return;
+          await client.removeClaudeAgentConnection(workspaceId, connection.id);
+        }
+        if (!current()) return;
+        integration = await client.claudeAgentIntegration(workspaceId);
+        if (!current()) return;
+        if (integration.connections.length) throw new Error("Some Claude Code connections remain. Disconnect again to remove them.");
+        claudeVerified = false;
+      } else if (integration.connections[0]?.status?.status === "needs_auth" || !integration.connections.length) {
+        claudeVerified = false;
+      }
+      if (!current()) return;
+      claudeIntegration = integration;
+      if (action !== "read") void publishClaudeCatalog(target, context, list);
+      if (action === "connect") {
+        claudeFollowUp = setTimeout(() => { claudeFollowUp = null; void runClaudeAction("read").catch(() => undefined); }, options.claudeCheckTiming?.followUpMs ?? 15_000);
+      }
+      return action === "disconnect" ? `Disconnected ${CLAUDE_CODE_NAME} from OpenWork. Claude Code itself stays signed in.` : `${CLAUDE_CODE_NAME} connected`;
+    } catch (error) {
+      if (!current()) return;
+      claudeError = error instanceof Error ? error.message : "Could not check Claude Code. Check again.";
+      throw error;
+    } finally {
+      claudeBusy = false;
+      claudeChecking = false;
+      for (const resolve of claudeIdleWaiters.splice(0)) resolve();
+      if (!disposed) {
+        refreshSnapshot(); emitChange();
+        if (context !== nativeContext() && claudeAvailable()) void runClaudeAction("read").catch(() => undefined);
+      }
+    }
+  }
+
+  const noteClaudeInstalled = (context: string, installed: boolean | undefined) => {
+    if (installed === undefined || disposed || context !== nativeContext()) return;
+    const stale = installed && claudeContext === context && claudeCodeMissing(claudeError);
+    if (!stale && claudeInstalled === installed && claudeInstalledContext === context) return;
+    if (stale) claudeError = null;
+    claudeInstalled = installed;
+    claudeInstalledContext = context;
+    refreshSnapshot(); emitChange();
+  };
+
+  async function checkClaudeInstalled() {
+    if (!claudeAvailable() || !claudeCanSignIn() || claudeBusy || claudeSignIn !== "idle") return;
+    const { client } = nativeTarget();
+    if (!client) return;
+    const context = nativeContext();
+    const signIn = await client.claudeCodeSignIn("status").catch(() => null);
+    noteClaudeInstalled(context, signIn?.installed);
+  }
+
+  async function signInWithClaudeCode() {
+    if (claudeBusy || claudeSignIn !== "idle") return;
+    if (!claudeAvailable() || !claudeCanSignIn()) throw new Error("Claude Code sign-in is not available in this workspace.");
+    const { client } = nativeTarget();
+    if (!client) throw new Error("Choose a workspace to connect Claude Code.");
+    const context = nativeContext();
+    const run = ++claudeSignInRun;
+    if (claudeContext !== context) { claudeIntegration = null; claudeVerified = false; claudeError = null; }
+    claudeContext = context;
+    const problem = claudeIntegration?.connections[0]?.status;
+    const force = claudeError ? !claudeCodeMissing(claudeError) : problem?.status === "needs_auth" && !claudeCodeMissing(problem.message);
+    claudeSignIn = force ? "browser" : "checking";
+    claudeError = null;
+    refreshSnapshot(); emitChange();
+    const current = () => !disposed && run === claudeSignInRun && context === nativeContext() && claudeAvailable();
+    let signedIn = false;
+    try {
+      let signIn = await client.claudeCodeSignIn("start", { force });
+      noteClaudeInstalled(context, signIn.installed);
+      while (signIn.status === "waiting") {
+        await claudeWait(options.claudeCheckTiming?.signInPollMs ?? CLAUDE_CODE_SIGN_IN_POLL_MS);
+        if (!current()) break;
+        signIn = await client.claudeCodeSignIn("status");
+        if (signIn.status === "waiting" && claudeSignIn === "checking" && current()) { claudeSignIn = "browser"; refreshSnapshot(); emitChange(); }
+      }
+      if (!current()) {
+        if (run === claudeSignInRun) void client.claudeCodeSignIn("cancel").catch(() => undefined);
+        return;
+      }
+      if (signIn.status === "failed") throw new Error(signIn.message);
+      signedIn = signIn.status === "signed_in";
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof OpenworkServerError && error.code === "claude_code_not_installed") noteClaudeInstalled(context, false);
+      claudeError = error instanceof OpenworkServerError && error.status === 404
+        ? "This OpenWork server cannot open the Claude Code sign-in. Run claude auth login in a terminal, then connect."
+        : error instanceof Error ? error.message : "Could not sign in to Claude Code. Sign in again.";
+      throw error;
+    } finally {
+      if (run === claudeSignInRun && !signedIn) { claudeSignIn = "idle"; if (!disposed) { refreshSnapshot(); emitChange(); } }
+    }
+    if (!signedIn) return;
+    claudeSignIn = "idle";
+    return runClaudeAction("connect");
+  }
+
+  async function cancelClaudeSignIn() {
+    if (claudeSignIn === "idle") return;
+    claudeSignInRun += 1;
+    claudeSignIn = "idle";
+    refreshSnapshot(); emitChange();
+    await nativeTarget().client?.claudeCodeSignIn("cancel").catch(() => undefined);
+  }
+
+  const loadProviderAuthMethods = async () => {
+    const c = options.client();
+    const native = claudeAvailable();
+    if (!c && !native) throw new Error(t("providers.not_connected"));
+    const nativeRead = !native ? Promise.resolve()
+      : claudeBusy ? new Promise<void>((resolve) => { claudeIdleWaiters.push(resolve); })
+      : runClaudeAction("read").catch(() => undefined);
+    let methods: Record<string, ProviderAuthMethod[]> = {};
+    let legacyError: unknown = null;
+    try {
+      if (c) {
+        if (isOpencodeV2Client(c)) {
+          const target = c.forProviderWorkspace(nativeTarget().workspaceId);
+          if (target) {
+            const [items] = await Promise.all([target.integration.list().then(unwrap), loadProviderCatalog(target.client, target.baseUrl)]);
+            methods = buildProviderAuthMethods(integrationMethods(items, t("providers.api_key_label")), getProviderAuthProviders(), true);
+          }
+        } else {
+          const [legacy] = await Promise.all([c.provider.auth().then(unwrap), loadProviderCatalog(c)]);
+          methods = buildProviderAuthMethods(legacyProviderMethods(legacy), getProviderAuthProviders());
+        }
+      }
+    } catch (error) {
+      legacyError = error;
+    }
+    await nativeRead;
+    const offered = claudeLoginOffered();
+    if (legacyError || (!c && !offered)) {
+      if (!offered) throw legacyError ?? new Error(t("providers.not_connected"));
+      setStateField("providerAuthError", "Other provider connections could not be loaded. Close this window and retry from AI providers.");
+    }
+    if (offered) methods[CLAUDE_AGENT_HOST_PROVIDER_ID] = [{ type: "external", label: CLAUDE_CODE_NAME }, ...(methods[CLAUDE_AGENT_HOST_PROVIDER_ID] ?? [])];
+    return methods;
   };
 
   async function startProviderAuth(
     providerId?: string,
     methodIndex?: number,
+    answer?: ProviderAnswers,
   ): Promise<ProviderOAuthStartResult> {
     setStateField("providerAuthError", null);
     const c = options.client();
@@ -1272,7 +1973,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       const cachedMethods = state.providerAuthMethods;
       const authMethods = Object.keys(cachedMethods).length
         ? cachedMethods
-        : await loadProviderAuthMethods(getProviderAuthWorkerType());
+        : await loadProviderAuthMethods();
       const providerIds = Object.keys(authMethods).sort();
       if (!providerIds.length) {
         throw new Error(t("providers.no_providers_available"));
@@ -1304,6 +2005,23 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
         throw new Error(`${t("providers.not_oauth_flow_prefix")} ${resolved}.`);
       }
 
+      reportedOAuthConnections.delete(resolved);
+      if (isOpencodeV2Client(c)) {
+        const integration = requireProviderIntegration(c);
+        if (!selectedMethod.methodID) throw new Error(t("providers.oauth_method_required"));
+        if (resolved.toLowerCase() === DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID) await ensureProjectProviderDisabledState(resolved, false);
+        const attempt = unwrap(await integration.connectOAuth({ integrationID: resolved, methodID: selectedMethod.methodID, answer }));
+        if (!isRecord(attempt) || typeof attempt.attemptID !== "string" || typeof attempt.url !== "string"
+          || typeof attempt.instructions !== "string" || (attempt.mode !== "auto" && attempt.mode !== "code")) {
+          throw new Error("OpenCode returned an invalid sign-in attempt.");
+        }
+        const attemptID = attempt.attemptID;
+        return {
+          methodIndex: oauthIndex, attemptID, paste: attempt.paste === true,
+          authorization: { method: attempt.mode, url: attempt.url, instructions: attempt.instructions },
+          cancel: () => { void integration.cancelOAuth({ integrationID: resolved, attemptID }).catch(() => undefined); },
+        };
+      }
       const auth = unwrap(
         await c.provider.oauth.authorize({ providerID: resolved, method: oauthIndex }),
       );
@@ -1315,20 +2033,69 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }
   }
 
-  async function refreshProviders(optionsArg?: { dispose?: boolean; force?: boolean }) {
-    const c = options.client();
-    if (!c) return null;
+  const isIncompatiblePermissionsConfigError = (error: unknown, depth = 0): boolean => {
+    if (depth > 5) return false;
+    if (typeof error === "string") {
+      try {
+        const parsed: unknown = JSON.parse(error);
+        return isIncompatiblePermissionsConfigError(parsed, depth + 1);
+      } catch {
+        return error.includes("V2 permissions are not supported by OpenCode V1");
+      }
+    }
+    if (!isRecord(error)) return false;
+    return isIncompatiblePermissionsConfigError(error.message, depth + 1)
+      || isIncompatiblePermissionsConfigError(error.data, depth + 1)
+      || (Array.isArray(error.issues) && error.issues.some(
+        (issue) => isRecord(issue) && isIncompatiblePermissionsConfigError(issue.message, depth + 1),
+      ));
+  };
 
-    if (optionsArg?.dispose) {
+  let providerRefreshGeneration = 0;
+
+  async function refreshProviders(
+    optionsArg?: {
+      dispose?: boolean;
+      force?: boolean;
+      afterSignIn?: string;
+      configChanged?: boolean;
+    },
+    isCurrent = () => !disposed,
+  ) {
+    const initialClient = options.client();
+    if (!initialClient || !isCurrent()) return null;
+    const generation = ++providerRefreshGeneration;
+    const baseUrl = options.providerBaseUrl();
+    const directory = options.selectedWorkspaceRoot();
+    const workspaceId = nativeTarget().workspaceId;
+    const scopeClient = (client: Client) => isOpencodeV2Client(client)
+      ? client.forProviderWorkspace(workspaceId)
+      : { client, baseUrl };
+    const initialTarget = scopeClient(initialClient);
+    if (!initialTarget) return null;
+    const currentTarget = () => {
+      const active = options.client() ?? initialClient;
+      return active === initialClient ? initialTarget : scopeClient(active);
+    };
+    const isRefreshCurrent = () => !disposed && isCurrent()
+      && generation === providerRefreshGeneration
+      && workspaceId === nativeTarget().workspaceId
+      && baseUrl === options.providerBaseUrl()
+      && directory === options.selectedWorkspaceRoot();
+    const force = Boolean(optionsArg?.dispose || optionsArg?.force || optionsArg?.afterSignIn || state.providerLoadState.error);
+    setStateField("providerLoadState", { status: "loading", error: state.providerLoadState.error });
+
+    const serverClient = options.openworkServer.getSnapshot().openworkServerClient;
+    const liveCatalog = optionsArg?.dispose && serverClient
+      ? await serverClient.getEngineV2PreviewStatus().then(status => status.enabled && status.chatRouting).catch(() => false)
+      : false;
+    if (optionsArg?.dispose && !liveCatalog) {
       const now = Date.now();
-      const shouldDispose = now - lastGlobalProviderDisposeRefreshAt >= 10_000;
+      const shouldDispose = Boolean(optionsArg?.configChanged)
+        || now - lastGlobalProviderDisposeRefreshAt >= 10_000;
       const shouldUseServerReload = !(
         isDesktopRuntime() && options.selectedWorkspaceDisplay().workspaceType === "local"
       );
-      // Prefer the OpenWork server engine reload: it disposes the engine AND
-      // re-registers runtime-DB MCPs, so non-primary workspaces and pending
-      // changes are picked up instead of silently dropping (toggles "turn
-      // off").
       let reloaded = false;
       if (shouldDispose) {
         lastGlobalProviderDisposeRefreshAt = now;
@@ -1350,59 +2117,73 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
                   if (!unreachable || !isDesktopRuntime()) {
                     throw error;
                   }
-                  await engineRestart({});
+                  await engineRestart({ diagnosticsCause: "provider-auth" });
                 }
                 reloaded = true;
               }
             }
           } catch {
-            // fall back to a direct engine dispose below
           }
         }
 
         if (!reloaded) {
           try {
-            unwrap(await c.instance.dispose());
+            unwrap(await initialTarget.client.instance.dispose());
           } catch {
-            // ignore dispose failures and try reading current state anyway
           }
         }
       }
 
       try {
-        await waitForHealthy(options.client() ?? c, { timeoutMs: 8000, pollMs: 250 });
+        const target = currentTarget();
+        if (target && isRefreshCurrent()) await waitForHealthy(target.client, { timeoutMs: 8000, pollMs: 250 });
       } catch {
-        // ignore health wait failures and still attempt provider reads
       }
     }
 
-    const activeClient = options.client() ?? c;
-    let disabledProviders = options.disabledProviders() ?? [];
+    if (!isRefreshCurrent()) return null;
+    const target = currentTarget();
+    if (!target) return null;
     try {
-      const config = unwrap(await activeClient.config.get());
-      disabledProviders = Array.isArray(config.disabled_providers)
-        ? config.disabled_providers
-        : [];
+      const disabledProviders = await readManagedDisabledProviders({
+        opencodeClient: target.client,
+        openworkClient: options.openworkServer.getSnapshot().openworkServerClient,
+        workspaceId: options.runtimeWorkspaceId(),
+        workspaceType: options.selectedWorkspaceDisplay().workspaceType,
+      });
+      if (!isRefreshCurrent()) return null;
+      const cache = getReactQueryClient();
+      const query = { client: target.client, baseUrl: target.baseUrl, directory, force };
+      const signedIn = optionsArg?.afterSignIn;
+      if (signedIn) {
+        const preSignInQuery = cache.getQueryCache().find({ queryKey: providerListQueryKey(query), exact: true });
+        if (preSignInQuery?.state.fetchStatus === "fetching") await preSignInQuery.promise?.catch(() => undefined);
+        if (!isRefreshCurrent()) return null;
+      }
+      let list = await ensureProviderListQuery(cache, query);
+      if (signedIn === "openai" && !disabledProviders.includes(signedIn)) {
+        for (const delay of [250, 750, 1500]) {
+          if (list.connected.includes(signedIn) || !isRefreshCurrent()) break;
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          if (!isRefreshCurrent()) return null;
+          list = await ensureProviderListQuery(cache, query);
+        }
+      }
+      if (!isRefreshCurrent()) return null;
+      const updated = filterProviderList(list, disabledProviders);
       options.setDisabledProviders(disabledProviders);
-      refreshSnapshot();
-      emitChange();
-    } catch {
-      // ignore config read failures and continue with current store state
-    }
-
-    try {
-      const updated = filterProviderList(
-        await ensureProviderListQuery(getReactQueryClient(), {
-          client: activeClient,
-          baseUrl: options.providerBaseUrl(),
-          directory: options.selectedWorkspaceRoot(),
-          force: Boolean(optionsArg?.dispose || optionsArg?.force),
-        }),
-        disabledProviders,
-      );
       applyProviderListState(updated);
+      setStateField("providerLoadState", { status: "ready", error: null });
       return updated;
-    } catch {
+    } catch (error) {
+      if (isRefreshCurrent()) {
+        setStateField("providerLoadState", {
+          status: "error",
+          error: t(isIncompatiblePermissionsConfigError(error)
+            ? "settings.provider_load_incompatible_permissions"
+            : "settings.provider_load_error"),
+        });
+      }
       return null;
     }
   }
@@ -1411,6 +2192,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     providerId: string,
     methodIndex: number,
     code?: string,
+    attemptID?: string,
   ) {
     setStateField("providerAuthError", null);
     const c = options.client();
@@ -1438,7 +2220,6 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
             return true;
           }
         } catch {
-          // ignore and retry
         }
         await new Promise((resolve) => setTimeout(resolve, pollMs));
       }
@@ -1451,34 +2232,59 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     };
 
     try {
+      const trimmedCode = code?.trim();
+      const workspaceId = options.runtimeWorkspaceId();
+      if (isOpencodeV2Client(c)) {
+        if (!attemptID) throw new Error("OpenCode sign-in attempt is missing.");
+        const context = nativeContext();
+        const integration = requireProviderIntegration(c);
+        const attempt = { integrationID: resolved, attemptID };
+        if (trimmedCode) assertNoClientError(await integration.completeOAuth({ ...attempt, code: trimmedCode }));
+        const status = unwrap(await integration.oauthStatus(attempt));
+        if (!isRecord(status)) throw new Error("OpenCode returned an invalid sign-in status.");
+        if (status.status === "pending") return { connected: false, pending: true };
+        if (status.status === "expired") throw new Error("Sign-in expired. Start again to reconnect.");
+        if (status.status !== "complete") throw new Error(typeof status.message === "string" ? status.message : "Sign-in failed.");
+        if (workspaceId) useProviderCredentialHealth.getState().changed(workspaceId, resolved);
+        reportOAuthConnected(resolved);
+        await Promise.all([
+          refreshProviders({ afterSignIn: resolved }, () => !disposed && nativeContext() === context),
+          refreshDeviceAccounts(),
+        ]);
+        return { connected: true, message: `${t("status.connected")} ${resolved}` };
+      }
       if (resolved.toLowerCase() === DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID) {
         await ensureProjectProviderDisabledState(resolved, false);
       }
-      const trimmedCode = code?.trim();
       const result = await c.provider.oauth.callback({
         providerID: resolved,
         method: methodIndex,
         code: trimmedCode || undefined,
       });
       assertNoClientError(result);
+      if (workspaceId) useProviderCredentialHealth.getState().changed(workspaceId, resolved);
       const updated = await refreshProviders({ dispose: true });
       const connectedNow = Array.isArray(updated?.connected) && updated.connected.includes(resolved);
       if (connectedNow) {
+        reportOAuthConnected(resolved);
         return { connected: true, message: `${t("status.connected")} ${resolved}` };
       }
       const connected = await waitForProviderConnection();
       if (connected) {
+        reportOAuthConnected(resolved);
         return { connected: true, message: `${t("status.connected")} ${resolved}` };
       }
       return { connected: false, pending: true };
     } catch (error) {
-      if (isPendingOauthError(error)) {
+      if (!isOpencodeV2Client(c) && isPendingOauthError(error)) {
         const updated = await refreshProviders({ dispose: true });
         if (Array.isArray(updated?.connected) && updated.connected.includes(resolved)) {
+          reportOAuthConnected(resolved);
           return { connected: true, message: `${t("status.connected")} ${resolved}` };
         }
         const connected = await waitForProviderConnection();
         if (connected) {
+          reportOAuthConnected(resolved);
           return { connected: true, message: `${t("status.connected")} ${resolved}` };
         }
         return { connected: false, pending: true };
@@ -1489,7 +2295,8 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }
   }
 
-  async function submitProviderApiKey(providerId: string, apiKey: string) {
+  async function submitProviderApiKey(providerId: string, apiKey: string, answer?: ProviderAnswers, replaceID?: string) {
+    if (providerId === CLAUDE_AGENT_PROVIDER_ID) throw new Error("Claude Code uses its own sign-in, not an API key.");
     setStateField("providerAuthError", null);
     const c = options.client();
     if (!c) {
@@ -1504,11 +2311,30 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
 
     setStateField("providerAuthBusy", true);
     try {
+      const integration = isOpencodeV2Client(c) ? requireProviderIntegration(c) : null;
       if (providerId.trim().toLowerCase() === DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID) {
         await ensureProjectProviderDisabledState(providerId, false);
       }
-      await c.auth.set({ providerID: providerId, auth: { type: "api", key: trimmed } });
-      await refreshProviders({ dispose: true });
+      const workspaceId = options.runtimeWorkspaceId();
+      if (replaceID) {
+        if (!integration) throw new ProviderAccessError(disconnectError(409));
+        const result = await integration.replaceKey({ integrationID: providerId, credentialID: replaceID, key: trimmed, answer });
+        if (result.error !== undefined) {
+          await refreshDeviceAccounts();
+          throw new ProviderAccessError(result.response.status === 422
+            ? "The new key couldn’t be saved. Your previous key is still stored."
+            : result.response.status === 403 ? "Only a workspace owner can replace this key."
+            : "Couldn’t confirm the replacement. Check your saved accounts before trying again.");
+        }
+      } else if (integration) {
+        assertNoClientError(await integration.connectKey({ integrationID: providerId, key: trimmed, answer }));
+      } else {
+        assertNoClientError(await c.auth.set({ providerID: providerId, auth: { type: "api", key: trimmed } }));
+      }
+      featureAnalytics.providerConnected(providerId, "api_key");
+      if (workspaceId) useProviderCredentialHealth.getState().changed(workspaceId, providerId);
+      await refreshProviders(isOpencodeV2Client(c) ? { force: true } : { dispose: true });
+      await refreshDeviceAccounts();
       return `${t("status.connected")} ${providerId}`;
     } catch (error) {
       const message = describeProviderError(error, t("providers.save_api_key_failed"));
@@ -1550,7 +2376,9 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       const { envEntries, primaryApiKey } = resolveCloudProviderCredentials(provider);
       const env = getCloudProviderEnv(provider.providerConfig);
       if (!primaryApiKey && env.length > 0) {
-        throw new Error(`${provider.name} does not have a stored organization credential yet.`);
+        throw new CloudProviderNeedsCredentialError(
+          `${provider.name} does not have a stored organization credential yet.`,
+        );
       }
 
       await assertCloudProviderImportSafe(provider);
@@ -1558,7 +2386,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       if (envEntries.length > 0) {
         const openworkClient = options.openworkServer.getSnapshot().openworkServerClient;
         if (!openworkClient) {
-          throw new Error(
+          throw new CloudProviderNeedsServerError(
             `${provider.name} needs environment variables (${envEntries
               .map((entry) => entry.key)
               .join(", ")}) but the OpenWork server is not available.`,
@@ -1571,7 +2399,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
           providerID: localProviderId,
           auth: { type: "api", key: primaryApiKey },
         });
-        await mirrorOpenWorkModelsVoiceEnv(provider, primaryApiKey);
+        await mirrorCloudProviderEnv(provider, primaryApiKey, envEntries);
       }
       if (existingImported?.providerId && existingImported.providerId !== localProviderId) {
         try {
@@ -1588,20 +2416,16 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
         [provider.id]: {
           cloudProviderId: provider.id,
           providerId: localProviderId,
-          // Track the provider id as shipped by the server at import time
-          // so we can detect local/remote drift later (see dev #1510 "key
-          // cloud providers by cloud id"). On first import both match.
           sourceProviderId: provider.providerId,
           name: provider.name,
           source: provider.source,
           updatedAt: provider.updatedAt ?? null,
           modelIds: getProviderModelIds(provider),
+          pinnedModelIds: provider.pinnedModelIds?.filter((id) => getProviderModelIds(provider).includes(id)) ?? [],
+          modelConfigVersion: CLOUD_MODEL_CONFIG_VERSION,
           importedAt: Date.now(),
         },
       };
-      // Cloud providers are runtime-managed: upsert (and delete a renamed
-      // predecessor) via one server config write, together with the import
-      // baseline, instead of editing the user's opencode.jsonc.
       await patchRuntimeProviderAndImportedCloudProviders(
         buildRuntimeProviderPatch(provider, localProviderId, existingImported?.providerId ?? null),
         nextImportedProviders,
@@ -1618,6 +2442,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       }
       refreshSnapshot();
       emitChange();
+      if (!optionsArg?.silent) featureAnalytics.providerConnected(provider.providerId, "organization");
       return `${t("status.connected")} ${provider.name}`;
     } catch (error) {
       const message = describeProviderError(error, "Failed to connect organization provider.");
@@ -1628,18 +2453,57 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }
   }
 
+  const describeCloudProviderSyncError = (error: unknown): CloudProviderSyncError => ({
+    kind: error instanceof CloudProviderImportConflictError
+      ? "conflict"
+      : error instanceof CloudProviderNeedsCredentialError
+        ? "needs_credential"
+        : error instanceof CloudProviderNeedsServerError
+          ? "needs_server"
+          : "error",
+    message: describeProviderError(error, "Cloud provider sync failed."),
+  });
+
+  const setCloudProviderSyncError = (
+    cloudProviderId: string,
+    error: CloudProviderSyncError | null,
+  ) => {
+    const current = state.lastSyncError[cloudProviderId];
+    if (!error && !current) return;
+    if (error && current?.kind === error.kind && current.message === error.message) return;
+    const next = { ...state.lastSyncError };
+    if (error) {
+      next[cloudProviderId] = error;
+    } else {
+      delete next[cloudProviderId];
+    }
+    setStateField("lastSyncError", next);
+  };
+
   async function connectCloudProvider(cloudProviderId: string) {
-    return await connectCloudProviderInternal(cloudProviderId);
+    try {
+      const result = await connectCloudProviderInternal(cloudProviderId);
+      setCloudProviderSyncError(cloudProviderId, null);
+      return result;
+    } catch (error) {
+      setCloudProviderSyncError(cloudProviderId, describeCloudProviderSyncError(error));
+      throw error;
+    }
   }
 
   async function removeCloudProviderInternal(
     cloudProviderId: string,
-    optionsArg?: { silent?: boolean },
+    optionsArg?: { silent?: boolean; importedProvider?: CloudImportedProvider; isCurrent?: () => boolean },
   ) {
+    const isCurrent = optionsArg?.isCurrent ?? (() => true);
+    const assertCurrent = () => {
+      if (!isCurrent()) throw new Error("Cloud provider cleanup context changed.");
+    };
+    assertCurrent();
     if (!optionsArg?.silent) {
       setStateField("providerAuthError", null);
     }
-    const imported = state.importedCloudProviders[cloudProviderId];
+    const imported = optionsArg?.importedProvider ?? state.importedCloudProviders[cloudProviderId];
     if (!imported) {
       throw new Error("This cloud provider has not been imported into the workspace.");
     }
@@ -1653,15 +2517,16 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
           throw error;
         }
       }
-      // Runtime-managed: delete the provider entry via the server's per-key
-      // merge (`null` deletes), then strip any legacy opencode.jsonc block
-      // left by pre-runtime builds. Both are idempotent.
-      await patchRuntimeProviders({ [imported.providerId]: null });
-      await stripLegacyCloudProviderBlocks([imported.providerId]);
+      assertCurrent();
+      await patchRuntimeProviders({ [imported.providerId]: null }, isCurrent);
+      assertCurrent();
+      await stripLegacyCloudProviderBlocks([imported.providerId], isCurrent);
+      assertCurrent();
 
       const nextImportedProviders = { ...state.importedCloudProviders };
       delete nextImportedProviders[cloudProviderId];
-      await persistImportedCloudProviders(nextImportedProviders);
+      await persistImportedCloudProviders(nextImportedProviders, isCurrent);
+      assertCurrent();
 
       options.setDisabledProviders(
         options.disabledProviders().filter((id) => id !== imported.providerId),
@@ -1689,6 +2554,17 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     return message;
   };
 
+  const recordCloudProviderSyncError = (
+    cloudProviderId: string,
+    reason: CloudProviderSyncReason,
+    error: unknown,
+  ) => {
+    const syncError = describeCloudProviderSyncError(error);
+    setCloudProviderSyncError(cloudProviderId, syncError);
+    console.warn(`[cloud-provider-sync:${reason}] ${syncError.message}`);
+    return syncError.message;
+  };
+
   const getCloudProviderSyncContextKey = () => {
     const settings = readDenSettings();
     return [
@@ -1698,8 +2574,15 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       options.selectedWorkspaceDisplay().workspaceType,
       options.selectedWorkspaceRoot().trim(),
       options.runtimeWorkspaceId() ?? "",
-      options.client() ? "connected" : "disconnected",
+      options.client() ? options.providerBaseUrl().trim() || "connected" : "disconnected",
+      getDenSessionDeliveryKey(),
     ].join("::");
+  };
+
+  const refreshLiveGatewaySignIns = async () => {
+    if (disposed || state.liveGatewayProviders === null) return;
+    const contextKey = getCloudProviderSyncContextKey();
+    await refreshLiveGatewayProviders(() => !disposed && contextKey === getCloudProviderSyncContextKey());
   };
 
   const hasCloudProviderSyncPrerequisites = () => {
@@ -1710,7 +2593,18 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       options.client() &&
         settings.authToken?.trim() &&
         settings.activeOrgId?.trim() &&
-        workspaceTarget,
+        (workspaceTarget || serverHandlesProviderSync()),
+    );
+  };
+
+  const publishSettingsCloudProviderSyncError = (
+    reason: CloudProviderSyncReason,
+    message: string,
+  ) => {
+    if (reason !== "settings_cloud_opened") return;
+    setStateField(
+      "providerAuthError",
+      hasCloudProviderSyncPrerequisites() ? message : null,
     );
   };
 
@@ -1725,20 +2619,36 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
         checkRestriction: options.checkDesktopAppRestriction,
       },
     );
-    if (replacement) writeStoredDefaultModel(replacement);
+    if (replacement && !hasPendingGatewayModelSelection()) writeStoredDefaultModel(replacement);
+  };
+
+  const refreshProvidersAfterCloudSync = async (optionsArg: {
+    dispose?: boolean;
+    force?: boolean;
+  }, isCurrent = () => !disposed) => {
+    const providerList = await refreshProviders(optionsArg, isCurrent);
+    if (!isCurrent()) return null;
+    preselectEntitledOrgDefaultModel(providerList);
+    return providerList;
   };
 
   async function performCloudProviderSync(reason: CloudProviderSyncReason) {
+    const usageScope = readGatewayUsageScope();
+    const usageContext = getCloudProviderSyncContextKey();
     if (!hasCloudProviderSyncPrerequisites()) {
       return;
     }
 
-    // Imports, baseline reads, and persistence all go through the OpenWork
-    // server target (patchRuntimeProviders throws without it). Running before
-    // the target resolves made the baseline read fall back to an empty source
-    // and re-import every org provider — engine dispose churn on settings open.
-    const target = await resolveOpenworkConfigTarget("write");
-    if (!target.canUseOpenworkServer || !target.openworkClient || !target.openworkWorkspaceId) {
+    const [readTarget, target] = await Promise.all([
+      resolveOpenworkConfigTarget("read"),
+      resolveOpenworkConfigTarget("write"),
+    ]);
+    if (
+      !readTarget.canUseOpenworkServer ||
+      !target.canUseOpenworkServer ||
+      !target.openworkClient ||
+      !target.openworkWorkspaceId
+    ) {
       return;
     }
 
@@ -1754,37 +2664,55 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     const failures: string[] = [];
     const processedLiveProviderIds = new Set<string>();
     let configChanged = false;
+    const restrictToCloud = options.checkDesktopAppRestriction({ restriction: "allowCustomProviders" });
+
+    const canSyncProvider = (provider: DenOrgLlmProvider) =>
+      isProviderAllowedByDesktopPolicy({
+        providerId: getCloudManagedProviderId(provider),
+        restrictToCloud,
+        checkRestriction: options.checkDesktopAppRestriction,
+      });
+
+    const shouldSkipTerminalConflict = (cloudProviderId: string) =>
+      reason !== "manual" && state.lastSyncError[cloudProviderId]?.kind === "conflict";
 
     for (const importedProvider of Object.values(importedProviders)) {
       const liveProvider = liveProviderMap.get(importedProvider.cloudProviderId);
       if (!liveProvider) {
         try {
           await removeCloudProviderInternal(importedProvider.cloudProviderId, { silent: true });
+          setCloudProviderSyncError(importedProvider.cloudProviderId, null);
           configChanged = true;
         } catch (error) {
-          failures.push(logCloudProviderSyncError(reason, error));
+          failures.push(recordCloudProviderSyncError(importedProvider.cloudProviderId, reason, error));
         }
         continue;
       }
 
       processedLiveProviderIds.add(liveProvider.id);
 
+      if (!canSyncProvider(liveProvider) || shouldSkipTerminalConflict(liveProvider.id)) {
+        continue;
+      }
+
       if (!isCloudProviderOutOfSync(liveProvider, importedProvider)) {
+        setCloudProviderSyncError(liveProvider.id, null);
+        continue;
+      }
+      if (!liveProvider.hasApiKey && getCloudProviderEnv(liveProvider.providerConfig).length > 0) {
+        setCloudProviderSyncError(liveProvider.id, {
+          kind: "needs_credential",
+          message: `${liveProvider.name} does not have a stored organization credential yet.`,
+        });
         continue;
       }
 
       try {
-        // Reconcile in place with a single idempotent rewrite. Re-importing
-        // via connectCloudProviderInternal fetches the fresh Den model list
-        // and fully replaces the `lpr_*` provider block (added/changed/removed
-        // models) while keeping the import baseline. The previous
-        // remove-then-reconnect dance could leave the block deleted if the
-        // reconnect aborted on a stale in-memory connected-providers guard,
-        // so the workspace kept the first-import snapshot forever (#2346).
         await connectCloudProviderInternal(liveProvider.id, { silent: true });
+        setCloudProviderSyncError(liveProvider.id, null);
         configChanged = true;
       } catch (error) {
-        failures.push(logCloudProviderSyncError(reason, error));
+        failures.push(recordCloudProviderSyncError(liveProvider.id, reason, error));
       }
     }
 
@@ -1797,9 +2725,20 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       if (nextImportedProviders[liveProvider.id]) {
         continue;
       }
+      if (!canSyncProvider(liveProvider) || shouldSkipTerminalConflict(liveProvider.id)) {
+        continue;
+      }
+      if (!liveProvider.hasApiKey && getCloudProviderEnv(liveProvider.providerConfig).length > 0) {
+        setCloudProviderSyncError(liveProvider.id, {
+          kind: "needs_credential",
+          message: `${liveProvider.name} does not have a stored organization credential yet.`,
+        });
+        continue;
+      }
 
       try {
         await connectCloudProviderInternal(liveProvider.id, { silent: true });
+        setCloudProviderSyncError(liveProvider.id, null);
         configChanged = true;
         const firstModel = liveProvider.models[0] ?? null;
         newlyImported.push({
@@ -1810,17 +2749,20 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
           firstModelName: firstModel?.name ?? firstModel?.id,
         });
       } catch (error) {
-        failures.push(logCloudProviderSyncError(reason, error));
+        failures.push(recordCloudProviderSyncError(liveProvider.id, reason, error));
       }
     }
 
-    const syncedProviderList = configChanged
-      ? await refreshProviders({ dispose: true }).catch(() => null)
-      : await refreshProviders({ force: true }).catch(() => null);
-    preselectEntitledOrgDefaultModel(syncedProviderList);
+    const refreshedCatalog = await refreshProvidersAfterCloudSync(
+      configChanged ? { dispose: true } : { force: true },
+    ).catch(() => null);
+    if (refreshedCatalog && failures.length === 0 && usageScope === readGatewayUsageScope()
+      && usageContext === getCloudProviderSyncContextKey()
+      && Object.values(state.importedCloudProviders).every((provider) => liveProviderMap.has(provider.cloudProviderId))) {
+      verifiedGatewayUsageContext = usageContext;
+      setStateField("gatewayUsageProviderScope", usageScope.generation);
+    }
 
-    // Notify the UI about newly imported providers so the global toast
-    // can be shown regardless of which route is active.
     if (newlyImported.length > 0) {
       dispatchNewProviders({
         providers: newlyImported,
@@ -1833,37 +2775,283 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }
   }
 
-  async function runCloudProviderSync(reason: CloudProviderSyncReason) {
+  function isGatewayModelAvailable(provider: GatewayConnectTarget, model: { providerID: string; modelID: string }) {
+    const ready = state.liveGatewayProviders === null
+      ? isGatewayModelReady(provider, model, state)
+      : Boolean(provider.credentialSetId) && model.providerID === provider.cloudProviderId
+        && model.modelID.split("_")[2] === provider.credentialSetId?.slice(4)
+        && isLiveGatewaySetConnected(provider, state.liveGatewayProviders);
+    return ready
+      && isProviderAllowedByDesktopPolicy({ providerId: model.providerID,
+        restrictToCloud: options.checkDesktopAppRestriction({ restriction: "allowCustomProviders" }),
+        checkRestriction: options.checkDesktopAppRestriction })
+      && options.providerConnectedIds().includes(model.providerID)
+      && !options.disabledProviders().includes(model.providerID)
+      && options.providers().some((entry) => entry.id === model.providerID && Boolean(entry.models[model.modelID]));
+  }
+
+  async function startGatewayProviderOAuth(providerId: string, credentialSetId?: string, signal?: AbortSignal) {
+    const { activeOrgId: orgId, authToken: token, baseUrl } = readDenSettings();
+    if (!orgId || !token) throw new Error("Sign in to OpenWork before connecting this provider.");
+    const contextKey = getCloudProviderSyncContextKey();
+    const isCurrent = () => !disposed && !signal?.aborted && contextKey === getCloudProviderSyncContextKey();
+    if (!isCurrent()) throw new Error("The active account or organization changed. Retry sign-in.");
     if (getOpenworkGatewayOrigin()) {
+      const result = await createDenClient({ baseUrl, token }).startGatewayProviderOAuth(orgId, providerId, credentialSetId, signal);
+      if (!isCurrent()) throw new Error("The active account or organization changed. Retry sign-in.");
+      return result;
+    }
+    const client = options.openworkServer.getSnapshot().openworkServerClient;
+    if (!client || !await pushDenSession() || !isCurrent()) {
+      throw new Error("The active account or organization changed, or its session could not be delivered. Retry sign-in.");
+    }
+    const delivery = syncDenSessionDelivery();
+    if (!delivery || !isCurrent()) throw new Error("The active account changed. Retry sign-in.");
+    const requestSignal = signal ? AbortSignal.any([signal, delivery.controller.signal]) : delivery.controller.signal;
+    const result = await client.startGatewayProviderOAuth(providerId, orgId, credentialSetId, requestSignal);
+    if (!isCurrent()) throw new Error("The active account or organization changed. Retry sign-in.");
+    return result;
+  }
+
+  async function shareDeviceProvider(providerId: string, verifiedToken?: string): Promise<{ inferenceProviderId: string; name: string }> {
+    const orgId = readDenSettings().activeOrgId;
+    const client = options.openworkServer.getSnapshot().openworkServerClient;
+    if (!orgId || !client) throw new Error("Sign in to OpenWork before sharing this provider.");
+    const workspaceClient = options.nativeOpenworkClient?.();
+    if (getOpenworkGatewayOrigin() || !isLoopbackOpenworkServerUrl(client.baseUrl)
+      || (workspaceClient && workspaceClient.baseUrl !== client.baseUrl)) {
+      throw new Error("Share keys from this device's local workspace, or add a provider in AI Gateway.");
+    }
+    const contextKey = getCloudProviderSyncContextKey();
+    const isCurrent = () => !disposed && contextKey === getCloudProviderSyncContextKey();
+    if (!isCurrent() || !await pushDenSession() || !isCurrent()) {
+      throw new Error("The active account or organization changed, or its session could not be delivered. Nothing was shared.");
+    }
+    return await client.shareDeviceProvider(providerId, orgId, verifiedToken);
+  }
+
+  async function syncSharedDeviceProvider(providerId: string, shared: { inferenceProviderId: string; name: string }): Promise<SharedDeviceProviderArrival> {
+    const contextKey = getCloudProviderSyncContextKey();
+    const settings = readDenSettings();
+    const orgId = settings.activeOrgId?.trim();
+    const token = settings.authToken?.trim();
+    const isCurrent = () => !disposed && contextKey === getCloudProviderSyncContextKey();
+    if (!orgId || !token || !isCurrent() || !isProviderAllowedByDesktopPolicy({
+      providerId: shared.inferenceProviderId,
+      restrictToCloud: options.checkDesktopAppRestriction({ restriction: "allowCustomProviders" }),
+      checkRestriction: options.checkDesktopAppRestriction,
+    })) return { status: "pending" };
+    try {
+      await runCloudProviderSync("manual", { fresh: true, throwOnError: true });
+      if (!isCurrent()) return { status: "pending" };
+      const den = createDenClient({ baseUrl: settings.baseUrl, token });
+      return await confirmSharedGatewayProvider({
+        providerId, inferenceProviderId: shared.inferenceProviderId, isCurrent,
+        isListed: () => state.liveGatewayProviders !== null
+          ? state.liveGatewayProviders.some((provider) => provider.id === shared.inferenceProviderId)
+          : Boolean(state.importedCloudProviders[shared.inferenceProviderId])
+            && state.cloudProviderServerSync?.lastRun?.status !== "failed"
+            && state.cloudProviderServerSync?.reloadPending !== true,
+        readGatewayProviders: async () => {
+          const providers = await den.listOrgUsableGatewayProviders(orgId);
+          if (isCurrent() && state.liveGatewayProviders !== null) setStateField("liveGatewayProviders", providers);
+          return providers;
+        },
+        readEngineProviders: () => refreshProviders({ force: true }, isCurrent),
+        wait: () => new Promise((resolve) => setTimeout(resolve, 500)),
+      });
+    } catch {
+      return { status: "pending" };
+    }
+  }
+
+  async function runCloudProviderSync(
+    reason: CloudProviderSyncReason,
+    syncOptions?: {
+      fresh?: boolean;
+      throwOnError?: boolean;
+      refreshGatewayCatalog?: boolean;
+    },
+  ): Promise<void | { outcome: "handled_server_side" | "handled_live" }> {
+    if (disposed) return;
+    const delivery = syncDenSessionDelivery();
+    const contextKey = getCloudProviderSyncContextKey();
+    const usageScope = readGatewayUsageScope();
+    const isCurrent = () => !disposed && usageScope === readGatewayUsageScope()
+      && contextKey === getCloudProviderSyncContextKey();
+    const refreshUsageOnly = () => {
+      if (!usageScope.token || !usageScope.organizationId) return Promise.resolve();
+      return enqueueGlobalCloudProviderSync(
+        `usage:${contextKey}`,
+        async () => { void refreshGatewayUsageAfterCloudSync(usageScope); },
+        isCurrent,
+      ).catch(() => {});
+    };
+    if (getOpenworkGatewayOrigin() && syncOptions?.refreshGatewayCatalog) {
+      const refreshed = await refreshLiveGatewayProviders(isCurrent);
+      if (!refreshed || !isCurrent()) throw new Error("Could not confirm provider sign-in.");
+      return { outcome: "handled_server_side" };
+    }
+    if (!hasCloudProviderSyncPrerequisites()) {
+      await refreshUsageOnly();
+      if (!isCurrent()) return;
+      if (reason === "settings_cloud_opened") {
+        setStateField("providerAuthError", null);
+      }
+      if (delivery && !getOpenworkGatewayOrigin()) {
+        try {
+          await pushDenSession("identity");
+        } catch (error) {
+          if (isCurrentDenSessionDelivery(delivery)) logCloudProviderSyncError(reason, error);
+        }
+      }
+      return;
+    }
+    if (getOpenworkGatewayOrigin()) {
+      await refreshUsageOnly();
+      if (!isCurrent()) return;
+      await refreshLiveGatewayProviders(isCurrent);
+      if (!isCurrent()) return;
       if (!loggedGatewayCloudProviderSyncSkip) {
         loggedGatewayCloudProviderSyncSkip = true;
         console.info(
           `[cloud-provider-sync:${reason}] Provider materialization is handled server-side in gateway mode.`,
         );
       }
+      if (reason === "manual" || reason === "settings_cloud_opened") {
+        await refreshProvidersAfterCloudSync({ force: true }, isCurrent);
+      }
       return { outcome: "handled_server_side" };
     }
 
-    const request = cloudProviderSyncTail
-      .catch(() => undefined)
-      .then(() =>
-        enqueueGlobalCloudProviderSync(
-          getCloudProviderSyncContextKey(),
-          () => performCloudProviderSync(reason),
-        ),
-      )
-      .catch((error) => {
-        const message = logCloudProviderSyncError(reason, error);
-        if (reason === "settings_cloud_opened") {
-          setStateField("providerAuthError", message);
+    if (serverHandlesProviderSync()) {
+      const isCurrent = () => isCurrentDenSessionDelivery(delivery) && usageScope === readGatewayUsageScope()
+        && contextKey === getCloudProviderSyncContextKey();
+      try {
+        const result = await enqueueGlobalCloudProviderSync(
+          `server:${contextKey}${syncOptions?.fresh || syncOptions?.refreshGatewayCatalog ? `:fresh:${++freshCloudProviderSyncGeneration}` : ""}`,
+          async () => {
+            if (!isCurrent()) return;
+            const openworkClient = options.openworkServer.getSnapshot().openworkServerClient;
+            if (!openworkClient) throw new Error("OpenWork server unavailable.");
+            if (!await pushDenSession() || !isCurrent()) return;
+            if (isOpencodeV2BaseUrl(options.providerBaseUrl())) {
+              const status = await openworkClient.getEngineV2PreviewStatus().catch(() => null);
+              if (!isCurrent()) return;
+              const baseUrl = options.providerBaseUrl();
+              const queryClient = getReactQueryClient();
+              const key = liveProviderSyncStatusQueryKey(baseUrl);
+              const previouslyLive = usesLiveProviderSync({ baseUrl, status: queryClient.getQueryData<LiveProviderSyncStatus>(key) });
+              if (status) queryClient.setQueryData(key, status);
+              if (usesLiveProviderSync({ baseUrl, status })) {
+                if (syncOptions?.fresh || syncOptions?.refreshGatewayCatalog) {
+                  await openworkClient.refreshGatewayProviderCatalog(delivery?.controller.signal);
+                  if (!isCurrent()) return;
+                }
+                if (!previouslyLive) dispatchProviderCatalogChanged({
+                  baseUrl, directory: options.selectedWorkspaceRoot(), reason: "reconnect",
+                });
+                void refreshGatewayUsageAfterCloudSync(usageScope);
+                return { status: "live" as const };
+              }
+            }
+            let result = await openworkClient.runCloudProviderSyncNow(reason, delivery?.controller.signal);
+            if (!isCurrent()) return;
+            if (result.status === "no_session") {
+              if (!await pushDenSession("sync", true) || !isCurrent()) return;
+              result = await openworkClient.runCloudProviderSyncNow(reason, delivery?.controller.signal);
+            }
+            if (isCurrent()) void refreshGatewayUsageAfterCloudSync(usageScope);
+            return result;
+          },
+          isCurrent,
+        );
+        if (!isCurrent()) return;
+        if (!result) throw new Error("Cloud provider sync returned no result.");
+        if (result.status === "live") {
+          await refreshImportedCloudProviders();
+          if (!isCurrent()) return;
+          await refreshLiveGatewayProviders(isCurrent);
+          if (!isCurrent()) return;
+          return { outcome: "handled_live" };
         }
-      });
+        if (state.liveGatewayProviders !== null || state.liveGatewaySyncedAt !== null) {
+          mutateState((current) => ({ ...current, liveGatewayProviders: null, liveGatewaySyncedAt: null }));
+        }
+        if (result.status === "failed" || result.status === "no_session") {
+          verifiedGatewayUsageContext = "";
+          setStateField("gatewayUsageProviderScope", null);
+        }
+        await refreshImportedCloudProviders({
+          verifiedScope: result.status === "applied" || result.status === "noop" ? usageScope.generation : undefined,
+        });
+        if (!isCurrent()) return;
+        if (result.status === "failed" || result.status === "no_session") {
+          const message = logCloudProviderSyncError(
+            reason,
+            new Error(result.message ?? "Cloud provider sync failed."),
+          );
+          publishSettingsCloudProviderSyncError(reason, message);
+          if (syncOptions?.throwOnError) throw new Error(message);
+          return;
+        }
+        await Promise.all([refreshProvidersAfterCloudSync({ force: true }, isCurrent), refreshLiveGatewayProviders(isCurrent, false)]);
+        if (!isCurrent()) return;
+        return { outcome: "handled_server_side" };
+      } catch (error) {
+        if (!isCurrent()) return;
+        const message = logCloudProviderSyncError(reason, error);
+        publishSettingsCloudProviderSyncError(reason, message);
+        if (syncOptions?.throwOnError) throw error;
+        return;
+      }
+    }
 
-    cloudProviderSyncTail = request;
-    return request;
+    await enqueueGlobalCloudProviderSync(
+      `client:${contextKey}${syncOptions?.fresh ? `:fresh:${++freshCloudProviderSyncGeneration}` : ""}`,
+      async () => {
+        try {
+          await performCloudProviderSync(reason);
+          if (isCurrent()) await refreshLiveGatewayProviders(isCurrent, false);
+        } finally {
+          if (isCurrent()) void refreshGatewayUsageAfterCloudSync(usageScope);
+        }
+      },
+      isCurrent,
+    ).catch((error) => {
+      if (!isCurrent()) return;
+      const message = logCloudProviderSyncError(reason, error);
+      publishSettingsCloudProviderSyncError(reason, message);
+      if (syncOptions?.throwOnError) throw error;
+    });
   }
 
-  async function disconnectProvider(providerId: string) {
+  async function changeProviderAccount(providerId: string, credentialID: string, label?: string) {
+    const client = options.client();
+    if (!client || !isOpencodeV2Client(client)) throw new ProviderAccessError(disconnectError(409));
+    assertProviderAllowedByDesktopPolicy(providerId);
+    const workspaceId = options.runtimeWorkspaceId();
+    const context = nativeContext();
+    const integration = requireProviderIntegration(client);
+    const account = { integrationID: providerId, credentialID };
+    const result = label === undefined
+      ? await integration.activateAccount(account)
+      : await integration.renameAccount({ ...account, label });
+    if (result.error !== undefined) {
+      await refreshDeviceAccounts();
+      throw new ProviderAccessError(result.response.status === 403
+        ? "Only a workspace owner can change this account."
+        : "Couldn’t confirm this change. Check the account list and try again.");
+    }
+    if (label === undefined && workspaceId) useProviderCredentialHealth.getState().changed(workspaceId, providerId);
+    await refreshDeviceAccounts();
+    if (label === undefined && !disposed && nativeContext() === context) {
+      await refreshProviders({ force: true }, () => !disposed && nativeContext() === context);
+    }
+  }
+
+  async function disconnectProvider(providerId: string, credentialID?: string) {
+    if (providerId === CLAUDE_AGENT_PROVIDER_ID) return runClaudeAction("disconnect");
     setStateField("providerAuthError", null);
     const c = options.client();
     if (!c) {
@@ -1882,29 +3070,91 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       return await removeCloudProvider(trackedImport.cloudProviderId);
     }
 
+    const workspaceKey = currentWorkspaceKey();
+    const baseUrl = options.providerBaseUrl();
+    const isCurrentWorkspace = () => !disposed
+      && workspaceKey === currentWorkspaceKey()
+      && baseUrl === options.providerBaseUrl();
+    const requireDiscovery = (updated: ProviderListResponse | null, requireDisconnected = false) => {
+      if (!isCurrentWorkspace() || !updated || !Array.isArray(updated.all) || !Array.isArray(updated.connected)
+        || (requireDisconnected && updated.connected.includes(resolved))) {
+        throw new Error(t("providers.disconnect_unverified"));
+      }
+      return updated;
+    };
+
     try {
-      // OpenCode Zen is built-in / env-backed. Credential removal alone leaves
-      // it connected — disable it via runtime OPENCODE_CONFIG injection.
-      if (resolved.toLowerCase() === DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID) {
+      if (!credentialID && resolved.toLowerCase() === DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID) {
         try {
           await removeProviderAuthCredentials(resolved);
         } catch {
-          // Zen may have no stored credentials; disable still applies.
         }
-        await ensureProjectProviderDisabledState(resolved, true);
-        await refreshProviders({ dispose: true });
+        if (!isCurrentWorkspace()) throw new Error(t("providers.disconnect_unverified"));
+        const configChanged = await ensureProjectProviderDisabledState(resolved, true);
+        requireDiscovery(await refreshProviders({ dispose: true, configChanged }, isCurrentWorkspace), true);
         removeProviderFromState(resolved);
         return `${t("providers.disconnected_prefix")} ${resolved}`;
       }
 
-      await removeProviderAuthCredentials(resolved);
-      const updated = await refreshProviders({ dispose: true });
-      if (Array.isArray(updated?.connected) && updated.connected.includes(resolved)) {
-        // Provider is still connected (e.g. via env var). Just remove
-        // stored credentials; do NOT add to disabled_providers.
+      await removeProviderAuthCredentials(resolved, credentialID);
+      const updated = requireDiscovery(await refreshProviders({ dispose: true }, isCurrentWorkspace));
+      if (updated.connected.includes(resolved)) {
+        if (credentialID) return "Account disconnected. Another connection is still available.";
+        const stillConnected = updated.all.find((provider) => provider.id === resolved);
+        if (!isOpencodeV2Client(c) && stillConnected && stillConnected.source !== "env") {
+          const configChanged = await ensureProjectProviderDisabledState(resolved, true);
+          requireDiscovery(await refreshProviders({ dispose: true, configChanged }, isCurrentWorkspace), true);
+          removeProviderFromState(resolved);
+          return `${t("providers.disconnected_prefix")} ${resolved}`;
+        }
         return `Removed stored credentials for ${resolved}${t("providers.still_connected_suffix")}`;
       }
       removeProviderFromState(resolved);
+      return `${t("providers.disconnected_prefix")} ${resolved}`;
+    } catch (error) {
+      const message = describeProviderError(error, t("providers.disconnect_failed"));
+      setStateField("providerAuthError", message);
+      throw error instanceof Error ? error : new Error(message);
+    }
+  }
+
+  async function enableProvider(providerId: string) {
+    setStateField("providerAuthError", null);
+    const resolved = providerId.trim();
+    if (!resolved) {
+      throw new Error(t("providers.provider_id_required"));
+    }
+    assertProviderAllowedByDesktopPolicy(resolved);
+    const workspaceKey = currentWorkspaceKey();
+    const baseUrl = options.providerBaseUrl();
+    const isCurrentWorkspace = () => !disposed
+      && workspaceKey === currentWorkspaceKey()
+      && baseUrl === options.providerBaseUrl();
+    try {
+      const configChanged = await ensureProjectProviderDisabledState(resolved, false);
+      await refreshProviders({ dispose: true, configChanged }, isCurrentWorkspace);
+      return `${t("providers.enabled_prefix")} ${resolved}`;
+    } catch (error) {
+      const message = describeProviderError(error, t("providers.enable_failed"));
+      setStateField("providerAuthError", message);
+      throw error instanceof Error ? error : new Error(message);
+    }
+  }
+
+  async function disableProvider(providerId: string) {
+    setStateField("providerAuthError", null);
+    const resolved = providerId.trim();
+    if (!resolved) {
+      throw new Error(t("providers.provider_id_required"));
+    }
+    const workspaceKey = currentWorkspaceKey();
+    const baseUrl = options.providerBaseUrl();
+    const isCurrentWorkspace = () => !disposed
+      && workspaceKey === currentWorkspaceKey()
+      && baseUrl === options.providerBaseUrl();
+    try {
+      const configChanged = await ensureProjectProviderDisabledState(resolved, true);
+      await refreshProviders({ dispose: true, configChanged }, isCurrentWorkspace);
       return `${t("providers.disconnected_prefix")} ${resolved}`;
     } catch (error) {
       const message = describeProviderError(error, t("providers.disconnect_failed"));
@@ -1946,7 +3196,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     }));
 
     try {
-      const methods = await loadProviderAuthMethods(getProviderAuthWorkerType());
+      const methods = await loadProviderAuthMethods();
       mutateState((current) => ({
         ...current,
         providerAuthMethods: methods,
@@ -1954,13 +3204,22 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       }));
     } catch (error) {
       const message = describeProviderError(error, t("providers.load_failed"));
+      if (!options.client()) {
+        mutateState((current) => ({
+          ...current,
+          providerAuthPreferredProviderId: null,
+          providerAuthReturnFocusTarget: "none",
+          providerAuthError: message,
+        }));
+        throw error;
+      }
       mutateState((current) => ({
         ...current,
+        providerAuthMethods: {},
         providerAuthPreferredProviderId: null,
-        providerAuthReturnFocusTarget: "none",
+        providerAuthModalOpen: true,
         providerAuthError: message,
       }));
-      throw error;
     } finally {
       setStateField("providerAuthBusy", false);
     }
@@ -1992,13 +3251,32 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     `${options.selectedWorkspaceRoot().trim()}::${options.runtimeWorkspaceId() ?? ""}`;
 
   const syncFromOptions = () => {
+    if (disposed) return;
+    const delivery = syncDenSessionDelivery();
+    const workspaceId = options.runtimeWorkspaceId();
+    if (workspaceId && options.providerBaseUrl().trim()) useProviderCredentialHealth.getState().bindWorkspace(workspaceId, providerCredentialScope(options.providerBaseUrl()));
     const workspaceKey = currentWorkspaceKey();
     const workspaceChanged = workspaceKey !== lastWorkspaceKey;
     lastWorkspaceKey = workspaceKey;
+    if (claudeAvailable() && !claudeBusy && claudeContext !== nativeContext()) {
+      void runClaudeAction("read").catch(() => undefined);
+    }
     refreshSnapshot();
     emitChange();
     if (workspaceChanged) {
+      setStateField("lastSyncError", {});
       void refreshImportedCloudProviders();
+    }
+    if (serverHandlesProviderSync()) {
+      const nextSyncContextKey = getCloudProviderSyncContextKey();
+      if (nextSyncContextKey === cloudProviderSyncContextKey) return;
+      cloudProviderSyncContextKey = nextSyncContextKey;
+      void runCloudProviderSync("app_launch").then((result) => {
+        if (!result && isCurrentDenSessionDelivery(delivery) && cloudProviderSyncContextKey === nextSyncContextKey) {
+          cloudProviderSyncContextKey = "";
+        }
+      });
+      return;
     }
     if (!hasCloudProviderSyncPrerequisites()) {
       cloudProviderSyncContextKey = "";
@@ -2016,64 +3294,119 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
 
   const start = () => {
     if (started) return;
-    // StrictMode double-mount re-arms after dispose.
     disposed = false;
     started = true;
     lastWorkspaceKey = currentWorkspaceKey();
     if (typeof window !== "undefined") {
       const handleDenSessionUpdate = (event: Event) => {
+        const detail = (event as CustomEvent<DenSessionUpdatedDetail>).detail;
+        if (detail?.status !== "success" && detail?.status !== "signed_out") return;
+
+        cloudOrgProvidersGeneration += 1;
         cloudOrgProvidersLoadKey = "";
         cloudOrgProvidersInFlightKey = "";
         cloudOrgProvidersInFlight = null;
-        const detail = (event as CustomEvent<DenSessionUpdatedDetail>).detail;
 
-        if (detail?.status === "success") {
+        if (detail.status === "success") {
           mutateState((current) => ({
             ...current,
             cloudOrgProviders: [],
             providerAuthMethods: {},
+            providerAuthError: null,
+            cloudProviderServerSync: null,
+            liveGatewayProviders: null,
+            liveGatewaySyncedAt: null,
+            lastSyncError: {},
           }));
+          void refreshCloudOrgProviders({ force: true }).catch(() => undefined);
           void runCloudProviderSync("sign_in");
         } else {
-          // Sign-out or error: remove all cloud-imported providers from the workspace
-          // Capture the full import records BEFORE clearing state
+          invalidateDenSessionDelivery();
+          forgetDeliveredDenSession();
+          const connectedProviderIdsBeforeLogout = options.providerConnectedIds();
+          const logoutProviderIds = [...new Set([
+            ...Object.values(state.importedCloudProviders).map((provider) => provider.providerId),
+            ...state.cloudOrgProviders.map(getCloudManagedProviderId),
+          ])];
+          clearProviderListQueries(getReactQueryClient());
+          for (const providerId of logoutProviderIds) {
+            removeProviderFromState(providerId);
+          }
+          if (
+            logoutProviderIds.some(
+              (providerId) => providerId === readStoredDefaultModel().providerID,
+            )
+          ) {
+            writeStoredDefaultModel(DEFAULT_MODEL);
+          }
+          mutateState((current) => ({
+            ...current,
+            cloudOrgProviders: [],
+            providerAuthMethods: {},
+            providerAuthError: null,
+            cloudProviderServerSync: null,
+            liveGatewayProviders: null,
+            liveGatewaySyncedAt: null,
+            lastSyncError: {},
+          }));
+          if (serverHandlesProviderSync()) {
+            const workspaceKey = currentWorkspaceKey();
+            const generation = cloudOrgProvidersGeneration;
+            const isCurrent = () => !disposed && generation === cloudOrgProvidersGeneration && workspaceKey === currentWorkspaceKey();
+            setStateField("importedCloudProviders", {});
+            void (async () => {
+              const cleared = await options.openworkServer.getSnapshot().openworkServerClient?.deleteDenSession().then(() => true, () => false);
+              if (!isCurrent()) return;
+              if (isDesktopRuntime()) {
+                await engineRestart({ diagnosticsCause: "provider-auth" }).catch(() => undefined);
+              }
+              if (!cleared) return;
+              const providers = await refreshProviders({ force: true }, isCurrent);
+              const defaultProviderId = readStoredDefaultModel().providerID;
+              if (
+                providers &&
+                connectedProviderIdsBeforeLogout.includes(defaultProviderId) &&
+                isCloudManagedProviderKey(defaultProviderId) &&
+                !providers.connected.includes(defaultProviderId)
+              ) {
+                writeStoredDefaultModel(DEFAULT_MODEL);
+              }
+            })();
+            return;
+          }
           const importedProviders = { ...state.importedCloudProviders };
           const importedIds = Object.keys(importedProviders);
 
-          // Best-effort cleanup: remove each cloud provider from opencode.jsonc
-          // BEFORE clearing state so removeCloudProviderInternal can find the records
           void (async () => {
             for (const cloudId of importedIds) {
               try {
                 await removeCloudProviderInternal(cloudId, { silent: true });
               } catch {
-                // Ignore individual removal failures during sign-out cleanup
               }
             }
-            // Final sweep: remove any orphan `lpr_*` provider keys that remain
-            // in opencode.jsonc but weren't tracked in importedCloudProviders
-            // (e.g. from a previous failed cleanup or external edit).
             try {
               const orphans = await sweepOrphanCloudProvidersFromConfig();
               for (const providerId of orphans) {
                 try {
                   await removeProviderAuthCredentials(providerId);
                 } catch {
-                  // Ignore auth removal failures for orphans
                 }
               }
               if (orphans.length > 0) {
                 options.markOpencodeConfigReloadRequired();
               }
             } catch {
-              // Ignore sweep failures during sign-out cleanup
             }
-            // Clear state AFTER cleanup so the records are available during removal
             mutateState((current) => ({
               ...current,
               cloudOrgProviders: [],
               providerAuthMethods: {},
+              providerAuthError: null,
               importedCloudProviders: {},
+              cloudProviderServerSync: null,
+              liveGatewayProviders: null,
+              liveGatewaySyncedAt: null,
+              lastSyncError: {},
             }));
             refreshSnapshot();
             emitChange();
@@ -2084,20 +3417,42 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
         denSessionUpdatedEvent,
         handleDenSessionUpdate as EventListener,
       );
+      const handleDenSettingsChange = () => {
+        syncFromOptions();
+        void refreshCloudOrgProviders({ force: true }).catch(() => undefined);
+      };
+      window.addEventListener(
+        denSettingsChangedEvent,
+        handleDenSettingsChange,
+      );
       denSessionCleanup = () => {
         window.removeEventListener(
           denSessionUpdatedEvent,
           handleDenSessionUpdate as EventListener,
         );
+        window.removeEventListener(
+          denSettingsChangedEvent,
+          handleDenSettingsChange,
+        );
       };
     }
+    void refreshCloudOrgProviders().catch(() => undefined);
+    const importRefreshGeneration = cloudOrgProvidersGeneration;
+    const importRefreshContextKey = getCloudProviderSyncContextKey();
+    const importRefreshWorkspaceKey = cloudImportWorkspaceKey();
     void refreshImportedCloudProviders().then((imported) => {
-      // Startup cleanup: if no auth token, remove any cloud providers that
-      // were left behind. Handles orphans from a previous sign-out that
-      // didn't clean up (e.g. crash, force-quit, external edit).
+      if (
+        disposed || importRefreshGeneration !== cloudOrgProvidersGeneration ||
+        importRefreshContextKey !== getCloudProviderSyncContextKey() || importRefreshWorkspaceKey !== cloudImportWorkspaceKey()
+      ) return;
+      if (serverHandlesProviderSync()) {
+        if (!readDenSettings().authToken?.trim()) {
+          void options.openworkServer.getSnapshot().openworkServerClient?.deleteDenSession().catch(() => undefined);
+        }
+        return;
+      }
       if (!hasCloudProviderSyncPrerequisites()) {
         void (async () => {
-          // First: remove anything tracked in import state
           if (imported && Object.keys(imported).length > 0) {
             for (const cloudId of Object.keys(imported)) {
               try {
@@ -2105,7 +3460,6 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
               } catch {}
             }
           }
-          // Then: sweep any `lpr_*` keys that remain in opencode.jsonc
           try {
             const orphans = await sweepOrphanCloudProvidersFromConfig();
             for (const providerId of orphans) {
@@ -2120,6 +3474,9 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
           mutateState((current) => ({
             ...current,
             importedCloudProviders: {},
+            cloudProviderServerSync: null,
+            liveGatewayProviders: null,
+            liveGatewaySyncedAt: null,
           }));
           refreshSnapshot();
           emitChange();
@@ -2133,9 +3490,13 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    invalidateDenSessionDelivery();
     started = false;
     denSessionCleanup?.();
     denSessionCleanup = null;
+    if (claudeFollowUp) { clearTimeout(claudeFollowUp); claudeFollowUp = null; }
+    for (const resolve of claudeIdleWaiters.splice(0)) resolve();
+    claudeSignInRun += 1;
     listeners.clear();
   };
 
@@ -2148,15 +3509,27 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     dispose,
     syncFromOptions,
     refreshCloudOrgProviders,
-    refreshImportedCloudProviders,
+    refreshImportedCloudProviders: (input?: { strict?: boolean }) => refreshImportedCloudProviders({ strict: input?.strict }),
     runCloudProviderSync,
+    refreshLiveGatewaySignIns,
+    startGatewayProviderOAuth,
+    shareDeviceProvider,
+    syncSharedDeviceProvider,
+    isGatewayModelAvailable,
     startProviderAuth,
+    connectClaudeAgent: () => runClaudeAction("connect"),
+    signInClaudeAgent: () => signInWithClaudeCode(),
+    cancelClaudeAgentSignIn: () => cancelClaudeSignIn(),
+    checkClaudeAgentInstalled: () => checkClaudeInstalled(),
     refreshProviders,
     completeProviderAuthOAuth,
     submitProviderApiKey,
     connectCloudProvider,
     removeCloudProvider,
+    changeProviderAccount,
     disconnectProvider,
+    enableProvider,
+    disableProvider,
     ensureProjectProviderDisabledState,
     isProviderAddRestricted,
     openProviderAuthModal,

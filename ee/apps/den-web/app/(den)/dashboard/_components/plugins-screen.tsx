@@ -1,14 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useEffect, useMemo, useState } from "react";
 import {
   Cable,
+  GitFork,
   Plus,
   Puzzle,
   Search,
   Server,
-  Store,
   Terminal,
   Users,
   Webhook,
@@ -16,10 +17,11 @@ import {
 import { UnderlineTabs } from "../../_components/ui/tabs";
 import { DashboardPageTemplate } from "../../_components/ui/dashboard-page-template";
 import { DenInput } from "../../_components/ui/input";
-import { buttonVariants } from "../../_components/ui/button";
-import { getIntegrationsRoute, getNewPluginRoute, getPluginRoute } from "../../_lib/den-org";
+import { buttonVariants, DenButton } from "../../_components/ui/button";
+import { DenNotice } from "../../_components/ui/notice";
+import { getNewPluginRoute, getPluginRoute } from "../../_lib/den-org";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
-import { useHasAnyIntegration } from "./integration-data";
+import { useIntegrations } from "./integration-data";
 import {
   type DenPlugin,
   getPluginCategoryLabel,
@@ -29,8 +31,9 @@ import {
 } from "./plugin-data";
 import { DenCatalogList, DenCatalogRow } from "../../_components/ui/catalog-row";
 import { CatalogIdentityTile } from "./catalog-identity-tile";
+import { IntegrationsPanel } from "./integrations-screen";
 
-type PluginView = "plugins" | "agents" | "commands" | "hooks" | "mcps";
+type PluginView = "plugins" | "agents" | "commands" | "hooks" | "mcps" | "sources";
 
 const PLUGIN_TABS = [
   { value: "plugins" as const, label: "Plugins", icon: Puzzle },
@@ -38,14 +41,45 @@ const PLUGIN_TABS = [
   { value: "commands" as const, label: "Commands", icon: Terminal },
   { value: "hooks" as const, label: "Hooks", icon: Webhook },
   { value: "mcps" as const, label: "MCPs", icon: Server },
+  { value: "sources" as const, label: "Sources", icon: GitFork },
 ];
 
+
+function parsePluginView(value: string | null): PluginView | null {
+  return PLUGIN_TABS.find((tab) => tab.value === value)?.value ?? null;
+}
+
+const SEARCH_PLACEHOLDERS: Record<PluginView, string> = {
+  plugins: "Search plugins...",
+  agents: "Search agents...",
+  commands: "Search commands...",
+  hooks: "Search hooks...",
+  mcps: "Search MCPs...",
+  sources: "Search sources...",
+};
+
 export function PluginsScreen() {
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
   const { orgSlug } = useOrgDashboard();
-  const { data: plugins = [], isLoading, error } = usePlugins();
-  const { hasAny: hasAnyIntegration, isLoading: integrationsLoading } = useHasAnyIntegration();
-  const [activeView, setActiveView] = useState<PluginView>("plugins");
+  const { data: pluginsData, isLoading, error } = usePlugins();
+  const { data: connectionsData, isLoading: integrationsLoading } = useIntegrations();
+  const plugins = pluginsData ?? [];
+  const connections = connectionsData ?? [];
+  const hasAnyIntegration = connections.length > 0;
+  const viewParam = parsePluginView(searchParams.get("view"));
+  const [activeView, setActiveViewState] = useState<PluginView>(viewParam ?? "plugins");
   const [query, setQuery] = useState("");
+
+  useEffect(() => {
+    if (viewParam) setActiveViewState(viewParam);
+  }, [viewParam]);
+
+  function setActiveView(view: PluginView) {
+    setActiveViewState(view);
+    router.replace(`${pathname}?view=${view}`, { scroll: false });
+  }
 
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -142,26 +176,122 @@ export function PluginsScreen() {
     commands: allCommands.length,
     hooks: allHooks.length,
     mcps: allMcps.length,
+    sources: connections.length,
   };
 
-  const searchPlaceholder =
-    activeView === "plugins"
-      ? "Search plugins..."
-      : activeView === "agents"
-          ? "Search agents..."
-          : activeView === "commands"
-            ? "Search commands..."
-            : activeView === "hooks"
-              ? "Search hooks..."
-              : "Search MCPs...";
+  const searchPlaceholder = SEARCH_PLACEHOLDERS[activeView];
+  const catalog = isLoading || integrationsLoading ? (
+    <div className="rounded-[28px] border border-gray-200 bg-white px-6 py-10 text-[15px] text-gray-500">
+      Loading plugin catalog...
+    </div>
+  ) : !hasAnyIntegration && plugins.length === 0 ? (
+    <ConnectIntegrationEmptyState onOpenSources={() => setActiveView("sources")} />
+  ) : activeView === "plugins" ? (
+    filteredPlugins.length === 0 ? (
+      <EmptyState
+        title={plugins.length === 0 ? "No plugins available yet." : "No plugins match that search."}
+        description={
+          plugins.length === 0
+            ? "Imported plugins and connected integration plugins will show up here when they are available."
+            : "Try a different search term or browse the hooks or MCPs tabs."
+        }
+      />
+    ) : (
+      <DenCatalogList
+        label={describePluginScope(filteredPlugins)}
+        valueLabel="Components"
+        valueWidth="150px"
+      >
+        {filteredPlugins.map((plugin) => {
+          const componentCount = getPluginComponentCount(plugin);
+          return (
+            <DenCatalogRow
+              key={plugin.id}
+              href={getPluginRoute(orgSlug, plugin.id)}
+              leading={<CatalogIdentityTile name={plugin.name} />}
+              title={plugin.name}
+              description={plugin.description}
+              meta={(plugin.marketplaces ?? []).map((marketplace) => marketplace.name).join(" · ")}
+              value={String(componentCount)}
+              valueMuted={componentCount === 0}
+              valueCaption={componentCount > 0 ? getPluginPartsSummary(plugin) : undefined}
+              valueWidth="150px"
+            />
+          );
+        })}
+      </DenCatalogList>
+    )
+  ) : activeView === "agents" ? (
+    <PrimitiveList
+      icon={Users}
+      emptyLabel="No agents in this catalog yet."
+      emptyDescriptionEmpty="Agents declared by plugins will show up here."
+      emptyDescriptionFiltered="No agents match that search."
+      unfilteredCount={allAgents.length}
+      rows={filteredAgents.map((agent) => ({
+        id: agent.id,
+        title: agent.name,
+        description: agent.description,
+        pluginName: agent.pluginName,
+        href: getPluginRoute(orgSlug, agent.pluginId),
+      }))}
+    />
+  ) : activeView === "commands" ? (
+    <PrimitiveList
+      icon={Terminal}
+      emptyLabel="No commands in this catalog yet."
+      emptyDescriptionEmpty="Slash-commands declared by plugins will show up here."
+      emptyDescriptionFiltered="No commands match that search."
+      unfilteredCount={allCommands.length}
+      rows={filteredCommands.map((command) => ({
+        id: command.id,
+        title: command.name,
+        description: command.description,
+        pluginName: command.pluginName,
+        monospacedTitle: true,
+        href: getPluginRoute(orgSlug, command.pluginId),
+      }))}
+    />
+  ) : activeView === "hooks" ? (
+    <PrimitiveList
+      icon={Webhook}
+      emptyLabel="No hooks in this catalog yet."
+      emptyDescriptionEmpty="Hooks declared by plugins will show up here."
+      emptyDescriptionFiltered="No hooks match that search."
+      unfilteredCount={allHooks.length}
+      rows={filteredHooks.map((hook) => ({
+        id: hook.id,
+        title: hook.event,
+        description: hook.description,
+        pluginName: hook.pluginName,
+        monospacedTitle: true,
+        meta: hook.matcher ? `matcher: ${hook.matcher}` : undefined,
+        href: getPluginRoute(orgSlug, hook.pluginId),
+      }))}
+    />
+  ) : (
+    <PrimitiveList
+      icon={Server}
+      emptyLabel="No MCP servers in this catalog yet."
+      emptyDescriptionEmpty="MCP servers exposed by plugins will show up here."
+      emptyDescriptionFiltered="No MCPs match that search."
+      unfilteredCount={allMcps.length}
+      rows={filteredMcps.map((mcp) => ({
+        id: mcp.id,
+        title: mcp.name,
+        description: mcp.description,
+        pluginName: mcp.pluginName,
+        meta: `${mcp.transport}${mcp.toolCount > 0 ? ` · ${mcp.toolCount} tool${mcp.toolCount === 1 ? "" : "s"}` : ""}`,
+        href: getPluginRoute(orgSlug, mcp.pluginId),
+      }))}
+    />
+  );
 
   return (
     <DashboardPageTemplate
       icon={Puzzle}
-      badgeLabel="Preview"
-      title="Plugins"
-      description="Discover and manage plugins — bundles of skills, hooks, MCP servers, agents, and commands that extend your workers."
-      colors={["#EDE9FE", "#4C1D95", "#7C3AED", "#C4B5FD"]}
+      title="Plugin Directory"
+      description="Discover and manage plugins — bundles of skills, hooks, MCP servers, agents, and commands — and the sources they are imported from."
     >
       <div className="mb-8 flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
         <div className="flex flex-col gap-4">
@@ -171,134 +301,34 @@ export function PluginsScreen() {
             onChange={setActiveView}
             showZeroCounts
           />
-          <div>
-            <DenInput
-              type="search"
-              icon={Search}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder={searchPlaceholder}
-            />
-          </div>
+          {activeView !== "sources" ? (
+            <div>
+              <DenInput
+                type="search"
+                icon={Search}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder={searchPlaceholder}
+              />
+            </div>
+          ) : null}
         </div>
-        <Link href={getNewPluginRoute(orgSlug)} className={buttonVariants({ variant: "primary" })}>
-          <Plus size={15} />
-          Create plugin
-        </Link>
+        {activeView !== "sources" ? (
+          <Link href={getNewPluginRoute(orgSlug)} className={buttonVariants({ variant: "primary" })}>
+            <Plus size={15} />
+            Create plugin
+          </Link>
+        ) : null}
       </div>
 
       {error ? (
-        <div className="mb-6 rounded-[24px] border border-red-200 bg-red-50 px-5 py-4 text-[14px] text-red-700">
-          {error instanceof Error ? error.message : "Failed to load plugins."}
-        </div>
+        <DenNotice
+          message={error instanceof Error ? error.message : "Failed to load plugins."}
+          className="mb-6"
+        />
       ) : null}
 
-      {isLoading || integrationsLoading ? (
-        <div className="rounded-[28px] border border-gray-200 bg-white px-6 py-10 text-[15px] text-gray-500">
-          Loading plugin catalog...
-        </div>
-      ) : !hasAnyIntegration && plugins.length === 0 ? (
-        <ConnectIntegrationEmptyState integrationsHref={getIntegrationsRoute(orgSlug)} />
-      ) : activeView === "plugins" ? (
-        filteredPlugins.length === 0 ? (
-          <EmptyState
-            title={plugins.length === 0 ? "No plugins available yet." : "No plugins match that search."}
-            description={
-              plugins.length === 0
-                ? "Imported plugins and connected integration plugins will show up here when they are available."
-                : "Try a different search term or browse the hooks or MCPs tabs."
-            }
-          />
-        ) : (
-          <DenCatalogList
-            label={describePluginScope(filteredPlugins)}
-            valueLabel="Components"
-            valueWidth="150px"
-          >
-            {filteredPlugins.map((plugin) => {
-              const componentCount = getPluginComponentCount(plugin);
-              return (
-                <DenCatalogRow
-                  key={plugin.id}
-                  href={getPluginRoute(orgSlug, plugin.id)}
-                  leading={<CatalogIdentityTile name={plugin.name} />}
-                  title={plugin.name}
-                  description={plugin.description}
-                  meta={(plugin.marketplaces ?? []).map((marketplace) => marketplace.name).join(" · ")}
-                  value={String(componentCount)}
-                  valueMuted={componentCount === 0}
-                  valueCaption={componentCount > 0 ? getPluginPartsSummary(plugin) : undefined}
-                  valueWidth="150px"
-                />
-              );
-            })}
-          </DenCatalogList>
-        )
-      ) : activeView === "agents" ? (
-        <PrimitiveList
-          icon={Users}
-          emptyLabel="No agents in this catalog yet."
-          emptyDescriptionEmpty="Agents declared by plugins will show up here."
-          emptyDescriptionFiltered="No agents match that search."
-          unfilteredCount={allAgents.length}
-          rows={filteredAgents.map((agent) => ({
-            id: agent.id,
-            title: agent.name,
-            description: agent.description,
-            pluginName: agent.pluginName,
-            href: getPluginRoute(orgSlug, agent.pluginId),
-          }))}
-        />
-      ) : activeView === "commands" ? (
-        <PrimitiveList
-          icon={Terminal}
-          emptyLabel="No commands in this catalog yet."
-          emptyDescriptionEmpty="Slash-commands declared by plugins will show up here."
-          emptyDescriptionFiltered="No commands match that search."
-          unfilteredCount={allCommands.length}
-          rows={filteredCommands.map((command) => ({
-            id: command.id,
-            title: command.name,
-            description: command.description,
-            pluginName: command.pluginName,
-            monospacedTitle: true,
-            href: getPluginRoute(orgSlug, command.pluginId),
-          }))}
-        />
-      ) : activeView === "hooks" ? (
-        <PrimitiveList
-          icon={Webhook}
-          emptyLabel="No hooks in this catalog yet."
-          emptyDescriptionEmpty="Hooks declared by plugins will show up here."
-          emptyDescriptionFiltered="No hooks match that search."
-          unfilteredCount={allHooks.length}
-          rows={filteredHooks.map((hook) => ({
-            id: hook.id,
-            title: hook.event,
-            description: hook.description,
-            pluginName: hook.pluginName,
-            monospacedTitle: true,
-            meta: hook.matcher ? `matcher: ${hook.matcher}` : undefined,
-            href: getPluginRoute(orgSlug, hook.pluginId),
-          }))}
-        />
-      ) : (
-        <PrimitiveList
-          icon={Server}
-          emptyLabel="No MCP servers in this catalog yet."
-          emptyDescriptionEmpty="MCP servers exposed by plugins will show up here."
-          emptyDescriptionFiltered="No MCPs match that search."
-          unfilteredCount={allMcps.length}
-          rows={filteredMcps.map((mcp) => ({
-            id: mcp.id,
-            title: mcp.name,
-            description: mcp.description,
-            pluginName: mcp.pluginName,
-            meta: `${mcp.transport} · ${mcp.toolCount} tool${mcp.toolCount === 1 ? "" : "s"}`,
-            href: getPluginRoute(orgSlug, mcp.pluginId),
-          }))}
-        />
-      )}
+      {activeView === "sources" ? <IntegrationsPanel /> : catalog}
     </DashboardPageTemplate>
   );
 }
@@ -309,7 +339,7 @@ function describePluginScope(plugins: DenPlugin[]): string {
   ).size;
   const pluginLabel = `${plugins.length} plugin${plugins.length === 1 ? "" : "s"}`;
   if (marketplaceCount === 0) return pluginLabel;
-  return `${pluginLabel} across ${marketplaceCount} marketplace${marketplaceCount === 1 ? "" : "s"}`;
+  return `${pluginLabel} across ${marketplaceCount} collection${marketplaceCount === 1 ? "" : "s"}`;
 }
 
 function EmptyState({ title, description }: { title: string; description: string }) {
@@ -321,27 +351,23 @@ function EmptyState({ title, description }: { title: string; description: string
   );
 }
 
-function ConnectIntegrationEmptyState({ integrationsHref }: { integrationsHref: string }) {
+function ConnectIntegrationEmptyState({ onOpenSources }: { onOpenSources: () => void }) {
   return (
     <div className="rounded-[32px] border border-dashed border-gray-200 bg-white px-6 py-12 text-center">
       <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-[14px] bg-gray-100 text-gray-500">
         <Cable className="h-6 w-6" />
       </div>
       <p className="text-[16px] font-medium tracking-[-0.03em] text-gray-900">
-        Connect an integration to discover plugins
+        Connect a source to discover plugins
       </p>
       <p className="mx-auto mt-3 max-w-[520px] text-[15px] leading-8 text-gray-500">
-        Plugins, skills, hooks, and MCP servers are sourced from the repositories you connect on the
-        Integrations page. Connect GitHub or Bitbucket to see your catalog populate.
+        Plugins, skills, hooks, and MCP servers are sourced from the repositories you connect in the
+        Sources tab. Connect GitHub to see your catalog populate.
       </p>
       <div className="mt-6 flex justify-center">
-        <Link
-          href={integrationsHref}
-          className={buttonVariants({ variant: "primary" })}
-        >
-          <Cable className="h-4 w-4" aria-hidden="true" />
-          Open Integrations
-        </Link>
+        <DenButton icon={Cable} onClick={onOpenSources}>
+          Open Sources
+        </DenButton>
       </div>
     </div>
   );

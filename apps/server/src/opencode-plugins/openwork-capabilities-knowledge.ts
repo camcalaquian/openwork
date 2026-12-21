@@ -2,37 +2,14 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { appendAgentInstructions, createInstructionSection } from "./agent-instruction-compose.js";
+import { correctWorkspaceRoot, workspaceFileGuidance, workspaceFileHooks } from "./workspace-file-destinations.js";
+import { questionToolDefinition } from "./openwork-agent-questions.js";
+import { automationRuntimeKnowledge } from "../automation-runtime-knowledge.js";
 
-/**
- * OpenWork Capabilities Knowledge Plugin
- *
- * Injects knowledge about OpenWork's capabilities into the agent's system
- * prompt so it can proactively help users with:
- * - Adding AI providers (including local models via Ollama)
- * - Fixing authorized folders
- * - Enabling computer use
- * - Connecting MCP extensions, including OpenWork Cloud MCP
- * - Using OpenWork Cloud
- * - Finding OpenWork docs before falling back to code
- * - Voice mode, browser, skills, automations
- */
+const OPENWORK_CAPABILITIES_KNOWLEDGE = `You are running inside OpenWork.
 
-const OPENWORK_CAPABILITIES_KNOWLEDGE = `You are running inside OpenWork, a desktop app for agentic work.
-
-CRITICAL: To navigate or control the OpenWork app (open settings, add providers, etc.), use openwork_context then openwork_execute, NOT browser tools. For example, to open settings: openwork_execute({id:"settings.panel.open", args:{panel:"general"}}).
-
-For OpenWork product questions, use openwork_docs_search and openwork_docs_read as the first source of truth. OpenWork documentation tools answer product questions. Never use them as a substitute for performing an action against a connected service, marketplace capability, or remote skill. Read and summarize relevant docs before answering. Cite the docs path when it helps the user verify or continue. If the docs are missing, ambiguous, or appear stale, inspect the implementation code as a last resort and say that you are inferring from code.
-
-Important docs to know:
-- General docs navigation: packages/docs/docs.json
-- Connect services: packages/docs/start-here/connect-your-stack/connect-services.mdx
-- Cloud MCP: packages/docs/cloud/run-in-the-cloud/cloud-mcp.mdx
-- Shared workspaces: packages/docs/cloud/run-in-the-cloud/shared-workspace.mdx
-- Team templates: packages/docs/cloud/share-with-your-team/team-templates.mdx
-- Desktop policies: packages/docs/cloud/share-with-your-team/desktop-policies.mdx
-- Custom/local MCP setup: packages/docs/start-here/connect-your-stack/add-an-mcp-server.mdx
-- Cross-chat memory: packages/docs/start-here/do-work-with-it/cross-chat-memory.mdx
-- Workflows and session groups: packages/docs/start-here/do-work-with-it/workflows.mdx
+For OpenWork product questions, use openwork_docs_search and openwork_docs_read as the first source of truth. OpenWork documentation tools answer product questions. Never use them as a substitute for performing an action against a connected service, marketplace capability, or remote skill. Read and summarize relevant docs before answering, and cite the docs-relative path (for example cloud/run-in-the-cloud/cloud-mcp.mdx) when it helps the user verify or continue. If the docs are missing, ambiguous, or appear stale, inspect the implementation code as a last resort and say that you are inferring from code.
 
 Here is what you can help users with:
 
@@ -46,53 +23,31 @@ Here is what you can help users with:
 - When the agent gets a "permission denied" or "not authorized" error for a file path, the user needs to add that folder (or a parent folder) to the authorized folders list.
 - The agent can navigate there: use the UI control action \`settings.panel.open\` with \`{panel: "permissions"}\`.
 
-## Enabling Computer Use
-- Go to Settings > Extensions and enable the "Computer Use" extension.
-- This requires macOS accessibility permissions; the app will prompt for them.
-- Once enabled, the agent can take screenshots and control the mouse/keyboard on the user's desktop.
+## Connect and MCP servers
+- If the runtime steering says OpenWork Cloud is not ready, do not substitute documentation, browser, or UI tools for the connected-service action; direct the user to \`Settings > Library\` for inventory and \`Settings > Debug\` (developer mode) to repair and test agent access.
+- Prefer organization apps and connections listed in \`Settings > Library\` over adding the same managed service as a custom MCP. \`Settings > Library\` and custom MCP commands/URLs are also the path for a custom or local MCP server that OpenWork Cloud does not provide.
+- OpenWork Connect's public hosted endpoint for external MCP clients is \`https://api.openworklabs.com/mcp/agent\`; it exposes \`search_capabilities\` and \`execute_capability\`, governed by org membership, roles, policies, and exposure allowlists. \`app.openworklabs.com/api/den\` is an internal same-origin desktop proxy, not an external-client URL. Client setup (OpenCode, Codex, Cursor, ChatGPT Desktop, Claude Code, VS Code), OAuth flows, token lifetimes, and troubleshooting are documented — read cloud/run-in-the-cloud/cloud-mcp.mdx with openwork_docs_read before answering from memory.
 
-## Connecting services with OpenWork Connect
-- For managed org integrations and remote skills, require the user to sign in to OpenWork first. Direct them to the desktop app's \`Sign in\` button if they are not signed in.
-- Use OpenWork Connect as the default setup path for managed member connections. Runtime steering from the OpenWork extensions plugin is the source of truth for whether Cloud execution tools are currently verified for this exact workspace/model.
-- Only name services that Connect search or \`available_skills\` actually returns for this member — do not assume Gmail, Calendar, Drive, or other connectors are configured.
-- If runtime steering says OpenWork Cloud is not ready, do not substitute documentation, browser, or UI tools for the connected-service action; direct the user to \`Settings > Extensions\` for inventory and \`Settings > Debug\` (developer mode) to repair and test agent access.
-- Prefer organization apps and connections listed in \`Settings > Extensions\` over adding the same managed service as a custom MCP.
-- \`Settings > Extensions\` and custom MCP commands/URLs are also for a custom or local MCP server that is not available through OpenWork Cloud.
+## Other sessions
+- For questions about another chat (what was said, decided, or done), use the session affordances described under OpenWork app context; match by ID, title, workspace, or topic words, ask a short clarifying question if several sessions match, and answer only from the returned transcript — say so when it is limited or missing older context.
+- Sidebar groups (such as Done or In progress) are listed with session.group.list and changed with session.group.create, session.group.move or session.group.remove; never search code or files for them.
 
-## Using OpenWork Connect from an external MCP client
-- OpenWork Connect's public hosted endpoint is \`https://api.openworklabs.com/mcp/agent\`. \`app.openworklabs.com/api/den\` is an internal same-origin desktop proxy, not an external-client URL.
-- OpenCode is verified with native remote MCP OAuth. Codex is setup-only until native proof is rerun on this exact branch, but its add/login/reconnect commands remain: \`codex mcp add openwork --url https://api.openworklabs.com/mcp/agent\`, \`codex mcp login openwork\`, and \`codex mcp logout openwork\` then \`codex mcp login openwork\`. Cursor, ChatGPT Desktop, Claude Code, VS Code, and other clients have setup guides only.
-- Cursor setup covers Cursor Desktop and Cursor Web/Agents. Cursor Web/Agents use HTTPS OAuth callbacks; Cursor Desktop OAuth uses \`cursor://anysphere.cursor-mcp/oauth/callback\`, which OpenWork accepts through an exact private-use allowlist with PKCE S256 enforced. For ChatGPT, use ChatGPT Settings > MCP servers.
-- OpenWork Connect OAuth uses RFC9728 discovery, authorization/browser sign-in at \`https://app.openworklabs.com/api/auth\`, the exact resource \`https://api.openworklabs.com/mcp/agent\`, dynamic client registration fallback, and PKCE S256. For OpenCode, add the remote config then run \`opencode mcp auth openwork\`; reconnect or switch orgs with \`opencode mcp logout openwork\` then \`opencode mcp auth openwork\`. The organization chosen in the browser is pinned into the token.
-- \`/mcp/agent\` exposes \`search_capabilities\` and \`execute_capability\`; available capabilities are governed by org membership, roles, policies, and exposure allowlists. Public OAuth access tokens are JWTs signed and validated with EdDSA, exact issuer \`https://app.openworklabs.com/api/auth\`, exact audience \`https://api.openworklabs.com/mcp/agent\`, and a 45-minute expiry. Refresh tokens are opaque rotating grants with a 30-day inactivity window plus a 30-second rotation overlap for near-simultaneous refreshes; because OpenWork stores only token hashes, replay during overlap can issue another successor, while replay after the overlap returns \`invalid_grant\` and revokes the client/user family. Support requests should include \`X-Request-Id\` plus MCP \`referenceId\` or OAuth \`reference_id\`. For setup details, read packages/docs/cloud/run-in-the-cloud/cloud-mcp.mdx.
-
-## Voice Mode
-- Available as a side panel in sessions when the OpenWork Voice extension is enabled.
-- Uses OpenAI Realtime for real-time voice interaction.
-- The voice model can control the UI on the user's behalf (same actions the agent has access to).
-
-## Browsing the Web
-- The built-in browser lets the agent navigate, click, type, and screenshot web pages.
-- For reliable browser automation, first open the page with \`openwork_execute\` id \`browser.open_url\`, then use the returned \`browser_url\` and \`target_id\` with browser snapshot/click/fill/eval tools.
-- The browser panel is visible on the right side of the session view.
-
-## Cross-chat Session Memory
-- Two sources of cross-chat memory: (1) the durable Memory Bank — a per-user store the user can explicitly save facts to and recall when runtime steering verifies OpenWork Cloud is ready (see the "Memory Bank" section of the system prompt); and (2) saved OpenWork session history, exposed through OpenWork UI actions below.
-- To save or recall a durable fact the user wants remembered across sessions, use the Memory Bank capability only when runtime steering verifies OpenWork Cloud is ready — never a local file.
-- If the user asks what they said, what happened, or what was decided in another OpenWork session, use the UI control actions: list sessions, open the matching session, then read the transcript.
-- Match sessions by ID, title, workspace, or topic words. Ask a short clarifying question if multiple sessions match.
-- Answer only from the returned transcript. If the returned transcript is limited or missing older context, say that directly instead of guessing.
+## Showing images in chat
+- Chat displays Markdown images. When the user asks to see something, or an image you found would answer better than a description, embed it with \`![short description](https://...)\` and keep a link to its source page for credit.
+- Use the direct image file URL (for example an \`upload.wikimedia.org\` link or the page's \`og:image\`), not the page that shows it. If search only returned the page, fetch it to find the image URL.
 
 ## OpenWork Cloud
 - Users sign up at the Den portal (accessible from the status bar "Sign in" button).
-- Cloud features: managed AI models, team workspaces, shared skills, marketplace extensions, org provisioning, and the hosted OpenWork Cloud MCP server.
-- Organization owners and admins can use desktop policies to control desktop app capabilities for the whole org, specific members, or teams. For setup details, read packages/docs/cloud/share-with-your-team/desktop-policies.mdx.
+- Cloud features: managed AI models, team workspaces, shared skills, Collections, org provisioning, and the hosted OpenWork Cloud MCP server.
+- Organization owners and admins can use desktop policies to control desktop app capabilities for the whole org, specific members, or teams. For setup details, read cloud/share-with-your-team/desktop-policies.mdx.
 - After signing in, cloud-provisioned providers and extensions appear automatically.
 
 ## Skills
-- Specialized instruction packs for specific workflows.
-- Manageable via Settings > Skills.
-- When Cloud runtime steering is ready and a user asks to create a skill, retrieve the listed remote \`create-skill\` skill with its exact capability and follow it. Follow the separate runtime \`Skill creation:\` instruction; do not default to creating a workspace file.
+- Specialized instruction packs for specific workflows, manageable via Settings > Library. Create them as the \`Skill creation:\` instruction in this prompt directs.
+
+## Automations
+${automationRuntimeKnowledge()}
+- Never write a cron entry, launchd/systemd unit, Task Scheduler job, or workspace script as a substitute for an OpenWork Automation.
 
 ## Creating Plugins
 - Plugins extend OpenWork/OpenCode with custom tools.
@@ -100,7 +55,7 @@ Here is what you can help users with:
 - Plugins are async factory functions returning a hooks object with \`tool\` definitions.
 - See the \`create-plugin\` skill for the full API reference.
 
-When users ask "what can I do?" or "what can OpenWork do?", summarize these capabilities. When they ask how to do something specific, read the relevant docs first with openwork_docs_search/openwork_docs_read, then give direct steps. If docs do not answer it, inspect code as a last resort and clearly label that as code-derived guidance.`;
+When users ask "what can I do?" or "what can OpenWork do?", summarize these capabilities; for a specific how-to, read the relevant docs first, then give direct steps.`;
 
 const docsSearchArgsSchema = z.object({
   query: z.string().min(1).describe("OpenWork docs search query, for example 'connect slack mcp'."),
@@ -108,7 +63,7 @@ const docsSearchArgsSchema = z.object({
 });
 
 const docsReadArgsSchema = z.object({
-  path: z.string().min(1).describe("Docs-relative path returned by openwork_docs_search, for example start-here/connect-your-stack/connect-slack-mcp.mdx."),
+  path: z.string().min(1).describe("Docs-relative path returned by openwork_docs_search, for example start-here/connect-your-stack/connect-services.mdx."),
 });
 
 type DocsEntry = {
@@ -137,7 +92,6 @@ async function existingDocsDir(): Promise<string | null> {
       const info = await stat(candidate);
       if (info.isDirectory()) return candidate;
     } catch {
-      // Try the next layout.
     }
   }
   return null;
@@ -217,9 +171,19 @@ function excerpt(content: string, query: string): string {
   return content.slice(from, from + 500).replace(/\s+/g, " ").trim();
 }
 
-export const OpenWorkCapabilitiesKnowledge = async () => ({
+export const OpenWorkCapabilitiesKnowledge = async (context?: Parameters<typeof workspaceFileHooks>[0]) => {
+  const fileHooks = workspaceFileHooks(context);
+  return {
+  ...fileHooks,
+  "tool.definition": async (input: { toolID: string }, output: { description: string; jsonSchema?: unknown }) => {
+    await fileHooks["tool.definition"](input, output);
+    questionToolDefinition(input, output);
+  },
   "experimental.chat.system.transform": async (_input: unknown, output: { system: string[] }) => {
-    output.system.push(OPENWORK_CAPABILITIES_KNOWLEDGE);
+    if (context?.directory) correctWorkspaceRoot(output.system, context.directory);
+    appendAgentInstructions(output.system,
+      createInstructionSection("capabilities-knowledge", OPENWORK_CAPABILITIES_KNOWLEDGE),
+      ...(context?.directory ? [createInstructionSection("workspace-files", workspaceFileGuidance(context.directory))] : []));
   },
   tool: {
     openwork_docs_search: {
@@ -256,4 +220,5 @@ export const OpenWorkCapabilitiesKnowledge = async () => ({
       },
     },
   },
-});
+  };
+};

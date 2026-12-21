@@ -1,7 +1,8 @@
 import type { DenTypeId } from "@openwork-ee/utils/typeid"
 import { and, eq } from "@openwork-ee/den-db/drizzle"
-import { ConnectedAccountTable } from "@openwork-ee/den-db/schema"
+import { ConnectedAccountTable, OrganizationTable } from "@openwork-ee/den-db/schema"
 import { db } from "../db.js"
+import { env } from "../env.js"
 import {
   clientSelectedFeatures,
   NATIVE_OAUTH_PROVIDERS,
@@ -9,19 +10,9 @@ import {
   resolveProviderScopes,
   type NativeOAuthProviderConfig,
 } from "./provider-registry.js"
-import { getConnectedAccount, getOrgOAuthClient } from "./oauth-credentials.js"
+import { getConnectedAccountsForListing, getOrgOAuthClient, getOrgOAuthClients } from "./oauth-credentials.js"
 import { readProviderTenantId } from "./oauth-tenant.js"
 import { listExternalMcpConnections, listUsableNativeProviderConnections } from "./external-mcp-connections.js"
-
-/**
- * Native providers (google-workspace, ...) surface in the SAME member-facing
- * list as external MCP connections, so the desktop app renders and connects
- * them with zero client changes: once an org admin saves an OAuth client for
- * a provider, every granted surface that lists usable connections shows a
- * per-member card for it. Legacy entries are synthetic; multi-account
- * connectors use ExternalMcpConnectionTable rows and are explicitly fenced
- * out of the external MCP client merge.
- */
 
 export type NativeProviderConnectionEntry = {
   id: string
@@ -29,12 +20,13 @@ export type NativeProviderConnectionEntry = {
   url: string
   authType: "oauth"
   credentialMode: "per_member"
+  exposeDirectly: false
+  createdAt?: string
   connected: boolean
-  connectedAt: null
+  connectedAt: string | null
   connectedForMe: boolean
   needsReconnect: boolean
   missingFeatures: string[]
-  /** Which service this connector fronts ("google-workspace"), so an admin-named card ("Acme Labs") can still say what it signs in to. */
   nativeProviderKey: string
   externalAccountId?: string | null
   grantedScopes?: string[]
@@ -46,6 +38,7 @@ export type NativeProviderConnectionEntry = {
 type NativeProviderReconnectState = {
   needsReconnect: boolean
   missingFeatures: string[]
+  missingScopes: string[]
 }
 
 export function resolveNativeProviderReconnectState(
@@ -54,18 +47,20 @@ export function resolveNativeProviderReconnectState(
   grantedScopes: string[] | null,
 ): NativeProviderReconnectState {
   if (!grantedScopes || grantedScopes.length === 0) {
-    return { needsReconnect: false, missingFeatures: [] }
+    return { needsReconnect: false, missingFeatures: [], missingScopes: [] }
   }
 
   const selectedFeatures = clientSelectedFeatures(provider, clientExtra)
-  const expectedScopes = resolveProviderScopes(provider, selectedFeatures)
-  const needsReconnect = expectedScopes.some((scope) => !providerScopesSatisfy(provider, grantedScopes, scope))
+  const unreported = new Set((provider.unreportedScopes ?? []).map((scope) => scope.toLowerCase()))
+  const expectedScopes = resolveProviderScopes(provider, selectedFeatures).filter((scope) => !unreported.has(scope.toLowerCase()))
+  const missingScopes = expectedScopes.filter((scope) => !providerScopesSatisfy(provider, grantedScopes, scope))
+  const needsReconnect = missingScopes.length > 0
   const missingFeatures = selectedFeatures.filter((feature) => {
     const featureScopes = provider.optionalFeatures?.[feature] ?? []
     return featureScopes.some((scope) => !providerScopesSatisfy(provider, grantedScopes, scope))
   })
 
-  return { needsReconnect, missingFeatures }
+  return { needsReconnect, missingFeatures, missingScopes }
 }
 
 export function buildNativeProviderEntry(
@@ -73,6 +68,8 @@ export function buildNativeProviderEntry(
   state: {
     clientConfigured: boolean
     connectedForMe: boolean
+    connectedAt?: Date
+    createdAt?: Date
     externalAccountId?: string | null
     grantedScopes?: string[] | null
     reconnect?: NativeProviderReconnectState
@@ -90,9 +87,11 @@ export function buildNativeProviderEntry(
     url: provider.websiteUrl,
     authType: "oauth",
     credentialMode: "per_member",
+    exposeDirectly: false,
     nativeProviderKey: provider.providerId,
+    ...(state.createdAt ? { createdAt: state.createdAt.toISOString() } : {}),
     connected: true,
-    connectedAt: null,
+    connectedAt: state.connectedForMe && state.connectedAt ? state.connectedAt.toISOString() : null,
     connectedForMe: state.connectedForMe,
     needsReconnect: state.reconnect?.needsReconnect ?? false,
     missingFeatures: state.reconnect?.missingFeatures ?? [],
@@ -104,32 +103,57 @@ export function buildNativeProviderEntry(
   }
 }
 
+export type NativeProviderPolicyError = { kind: "policy_blocked"; message: string }
+
+export async function nativeProviderConnectionPolicyError(organizationId: DenTypeId<"organization">): Promise<NativeProviderPolicyError | null> {
+  const [organization] = await db
+    .select({ id: OrganizationTable.id })
+    .from(OrganizationTable)
+    .where(eq(OrganizationTable.id, organizationId))
+    .limit(1)
+  if (organization) return null
+  return {
+    kind: "policy_blocked",
+    message: "This organization is unavailable. Ask your administrator to check your organization access.",
+  }
+}
+
 export async function listNativeProviderUsableEntries(input: {
   organizationId: DenTypeId<"organization">
   orgMembershipId: DenTypeId<"member">
   teamIds?: DenTypeId<"team">[]
 }): Promise<NativeProviderConnectionEntry[]> {
+  if (await nativeProviderConnectionPolicyError(input.organizationId)) return []
   const entries: NativeProviderConnectionEntry[] = []
-  const connections = await listUsableNativeProviderConnections({
+  const connections = (await listUsableNativeProviderConnections({
     organizationId: input.organizationId,
     orgMembershipId: input.orgMembershipId,
     teamIds: input.teamIds ?? [],
+  })).flatMap((connection) => {
+    const provider = connection.nativeProviderKey ? NATIVE_OAUTH_PROVIDERS[connection.nativeProviderKey] : undefined
+    return provider ? [{ connection, provider }] : []
   })
-  for (const connection of connections) {
-    if (!connection.nativeProviderKey) continue
-    const provider = NATIVE_OAUTH_PROVIDERS[connection.nativeProviderKey]
-    if (!provider) continue
-    const client = await getOrgOAuthClient(input.organizationId, connection.id)
+  const legacyProviders = Object.values(NATIVE_OAUTH_PROVIDERS)
+  const clients = await getOrgOAuthClients(input.organizationId, [
+    ...connections.map(({ connection }) => connection.id),
+    ...legacyProviders.map((provider) => provider.providerId),
+  ])
+  const accounts = await getConnectedAccountsForListing({
+    organizationId: input.organizationId,
+    orgMembershipId: input.orgMembershipId,
+    providerIds: [...clients].flatMap(([providerId, client]) => client ? [providerId] : []),
+  })
+
+  for (const { connection, provider } of connections) {
+    const client = clients.get(connection.id)
     if (!client) continue
-    const account = await getConnectedAccount({
-      organizationId: input.organizationId,
-      orgMembershipId: input.orgMembershipId,
-      providerId: connection.id,
-    })
+    const account = accounts.get(connection.id) ?? null
     const entry = buildNativeProviderEntry(provider, {
       clientConfigured: true,
       connectedForMe: Boolean(account?.accessToken),
+      connectedAt: account?.connectedAt,
       credentialProviderId: connection.id,
+      createdAt: connection.createdAt,
       name: connection.name,
       ...(account?.externalAccountId ? { externalAccountId: account.externalAccountId } : {}),
       ...(account?.scopes ? { grantedScopes: account.scopes } : {}),
@@ -138,25 +162,19 @@ export async function listNativeProviderUsableEntries(input: {
         : {}),
       reconnect: account?.accessToken
         ? resolveNativeProviderReconnectState(provider, client.extra, account.scopes)
-        : { needsReconnect: false, missingFeatures: [] },
+        : { needsReconnect: false, missingFeatures: [], missingScopes: [] },
     })
     if (entry) entries.push(entry)
   }
 
-  // Legacy native-provider clients never had connector rows. Keep their
-  // literal registry key visible org-wide without moving either credentials
-  // or connected accounts.
-  for (const provider of Object.values(NATIVE_OAUTH_PROVIDERS)) {
-    const client = await getOrgOAuthClient(input.organizationId, provider.providerId)
+  for (const provider of legacyProviders) {
+    const client = clients.get(provider.providerId)
     if (!client) continue
-    const account = await getConnectedAccount({
-      organizationId: input.organizationId,
-      orgMembershipId: input.orgMembershipId,
-      providerId: provider.providerId,
-    })
+    const account = accounts.get(provider.providerId) ?? null
     const entry = buildNativeProviderEntry(provider, {
       clientConfigured: true,
       connectedForMe: Boolean(account?.accessToken),
+      connectedAt: account?.connectedAt,
       ...(account?.externalAccountId ? { externalAccountId: account.externalAccountId } : {}),
       ...(account?.scopes ? { grantedScopes: account.scopes } : {}),
       ...(provider.tenantIdExtraKey
@@ -164,7 +182,7 @@ export async function listNativeProviderUsableEntries(input: {
         : {}),
       reconnect: account?.accessToken
         ? resolveNativeProviderReconnectState(provider, client.extra, account.scopes)
-        : { needsReconnect: false, missingFeatures: [] },
+        : { needsReconnect: false, missingFeatures: [], missingScopes: [] },
     })
     if (entry) entries.push(entry)
   }
@@ -177,8 +195,7 @@ export async function resolveDefaultNativeProviderCredentialId(input: {
   nativeProviderKey: string
   teamIds: DenTypeId<"team">[]
 }): Promise<string | null> {
-  // The literal registry key is the legacy alias: it has no connector row or
-  // access grants, so it intentionally remains implicitly org-wide.
+  if (await nativeProviderConnectionPolicyError(input.organizationId)) return null
   if (await getOrgOAuthClient(input.organizationId, input.nativeProviderKey)) {
     return input.nativeProviderKey
   }
@@ -201,7 +218,6 @@ export async function resolveDefaultNativeProviderCredentialId(input: {
   return connectors.length === 1 ? connectors[0].id : null
 }
 
-/** Admin configuration lookup only; member flows must use the grant-aware default resolver above. */
 export async function resolveManageableNativeProviderCredentialId(input: {
   organizationId: DenTypeId<"organization">
   nativeProviderKey: string

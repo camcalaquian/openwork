@@ -1,17 +1,47 @@
 "use client";
 
 import Link from "next/link";
-import { Menu, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChevronDown, Menu, X } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 import { OpenWorkMark } from "./openwork-mark";
+import { DownloadLink } from "./download-link";
+import { PRODUCT_MENU } from "./lp-products";
+
+export type ActivePage =
+  | "home"
+  | "pricing"
+  | "download"
+  | "enterprise"
+  | "connect"
+  | "ai-gateway"
+  | "desktop"
+  | "workbot"
+  | "cloud"
+  | "dashboard"
+  | "docs"
+  | "roadmap";
 
 type Props = {
   stars: string;
   callUrl?: string;
-  downloadHref?: string;
   mobilePrimaryHref?: string;
   mobilePrimaryLabel?: string;
-  active?: "home" | "pricing" | "download" | "enterprise" | "cloud" | "docs" | "roadmap";
+  active?: ActivePage;
+};
+
+type NavItem = {
+  href: string;
+  label: string;
+  key: ActivePage;
+  newTab?: boolean;
+};
+
+const PRODUCT_PAGE_HREF: Partial<Record<ActivePage, string>> = {
+  connect: "/connect",
+  "ai-gateway": "/ai-gateway",
+  desktop: "/desktop",
+  workbot: "/workbot",
+  cloud: "/cloud"
 };
 
 export function SiteNav(props: Props) {
@@ -24,23 +54,24 @@ export function SiteNav(props: Props) {
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
+  const prioritizeDemo = props.active === "home" || props.active === "enterprise";
   const callHref = props.callUrl || "/enterprise#book";
   const cloudSignupHref = "https://app.openworklabs.com?mode=sign-up";
   const mobilePrimaryHref = props.mobilePrimaryHref || cloudSignupHref;
   const mobilePrimaryLabel = props.mobilePrimaryLabel || "Get Started for free";
   const callExternal = /^https?:\/\//.test(callHref);
   const mobilePrimaryExternal = /^https?:\/\//.test(mobilePrimaryHref);
-  const navItems = [
-    { href: "/docs", label: "Docs", key: "docs", newTab: true },
-    { href: "/roadmap", label: "Roadmap", key: "roadmap" },
+  const navItems: NavItem[] = [
+    { href: "/enterprise", label: "Enterprise", key: "enterprise" },
     { href: "/pricing", label: "Pricing", key: "pricing" },
-    { href: "/download", label: "Desktop", key: "download" },
-    { href: "https://app.openworklabs.com", label: "Cloud", key: "cloud" },
-    { href: "/enterprise", label: "Enterprise", key: "enterprise" }
-  ] as const;
+    { href: "/docs", label: "Docs", key: "docs", newTab: true },
+    { href: "/roadmap", label: "Roadmap", key: "roadmap" }
+  ];
+  const activeProductHref = props.active ? PRODUCT_PAGE_HREF[props.active] : undefined;
+  const desktopPrimaryClass = "lp-pill-primary lp-pill-sm !hidden lg:!inline-flex";
 
-  const opensInNewTab = (item: (typeof navItems)[number]) =>
-    ("newTab" in item && item.newTab) || /^(?:https?:\/\/)/.test(item.href);
+  const opensInNewTab = (item: NavItem) =>
+    item.newTab || /^(?:https?:\/\/)/.test(item.href);
 
   const navLink = (isActive: boolean) =>
     isActive
@@ -49,20 +80,19 @@ export function SiteNav(props: Props) {
 
   return (
     <header className={`sticky top-0 z-20 w-full transition-all duration-300 ${scrolled ? "bg-white/80 shadow-sm backdrop-blur-md" : ""}`}>
-      <div className="mx-auto flex max-w-5xl flex-col px-6 md:px-8">
-        <div className="grid grid-cols-[auto_1fr_auto] items-center py-4">
+      <div className="mx-auto flex w-full max-w-[1176px] flex-col px-6">
+        <div className="grid min-h-[97px] grid-cols-[auto_1fr_auto] items-center py-4">
           <Link
             href="/"
-            className="group inline-flex items-center gap-1.5"
+            aria-label="OpenWork"
+            className="group inline-flex items-center"
             onClick={() => setMobileOpen(false)}
           >
             <OpenWorkMark className="h-[30px] w-[38px] transition-opacity group-hover:opacity-80" />
-            <span className="text-[1.2rem] font-semibold tracking-tight text-[#011627] md:text-[1.3rem]">
-              OpenWork
-            </span>
           </Link>
 
-          <nav className="hidden items-center justify-center gap-8 text-[15px] font-medium md:flex">
+          <nav className="hidden items-center justify-start gap-7 pl-10 text-[14px] font-normal lg:flex">
+            <ProductsMenu currentHref={activeProductHref} />
             {navItems.map(item => (
               <Link
                 key={item.key}
@@ -75,10 +105,10 @@ export function SiteNav(props: Props) {
             ))}
           </nav>
 
-          <div className="flex items-center gap-4">
+          <div className="col-start-3 flex items-center gap-4">
             <a
               href="https://github.com/different-ai/openwork"
-              className="hidden items-center gap-2 rounded-full border border-gray-100 bg-white px-3.5 py-2 text-sm font-medium text-gray-500 shadow-[0_1px_2px_rgba(17,24,39,0.06)] transition-colors hover:text-[#011627] sm:flex"
+              className="hidden h-9 items-center gap-2 rounded-full border border-[var(--lp-border)] bg-white px-3.5 text-sm font-normal text-[var(--lp-muted)] transition-colors hover:text-[var(--lp-ink)] sm:flex"
               rel="noreferrer"
               target="_blank"
               aria-label="OpenWork GitHub stars"
@@ -93,15 +123,22 @@ export function SiteNav(props: Props) {
               </svg>
               {props.stars}
             </a>
-            <Link
-              href="/download"
-              className="hidden items-center gap-2 rounded-full bg-[#011627] px-5 py-2.5 text-sm font-medium text-white shadow-sm transition-colors hover:bg-[#102638] md:inline-flex"
-            >
-              Download
-            </Link>
+            {prioritizeDemo ? (
+              <a href={callHref} className={desktopPrimaryClass}>
+                Book a demo
+              </a>
+            ) : activeProductHref && mobilePrimaryHref !== "/download" ? (
+              <Link href={mobilePrimaryHref} className={desktopPrimaryClass}>
+                {mobilePrimaryLabel}
+              </Link>
+            ) : (
+              <DownloadLink className={desktopPrimaryClass}>
+                {activeProductHref ? mobilePrimaryLabel : "Download OpenWork"}
+              </DownloadLink>
+            )}
             <button
               type="button"
-              className="rounded-full p-2 text-[#011627] transition-colors hover:bg-white/70 md:hidden"
+              className="rounded-full p-2 text-[#011627] transition-colors hover:bg-white/70 lg:hidden"
               onClick={() => setMobileOpen(current => !current)}
               aria-expanded={mobileOpen}
               aria-label={
@@ -114,8 +151,27 @@ export function SiteNav(props: Props) {
         </div>
 
         {mobileOpen ? (
-          <div className="landing-shell mb-8 rounded-xl p-4 md:hidden">
+          <div className="mb-8 max-h-[calc(100dvh-100px)] overflow-y-auto rounded-xl bg-white p-4 shadow-[0_1px_3px_rgba(1,22,39,0.08)] lg:hidden">
             <div className="flex flex-col gap-1 text-[15px] font-medium text-gray-700">
+              <div className="px-4 pb-1 pt-2 text-[13px] font-normal text-[var(--lp-muted)]">
+                Products
+              </div>
+              {PRODUCT_MENU.map(product => (
+                <Link
+                  key={product.key}
+                  href={product.href}
+                  aria-current={product.href === activeProductHref ? "page" : undefined}
+                  className={`flex items-center gap-3 rounded-2xl px-4 py-3 text-[var(--lp-ink)] ${product.href === activeProductHref ? "bg-[var(--lp-tonal)]" : ""}`}
+                  onClick={() => setMobileOpen(false)}
+                >
+                  <product.icon size={16} strokeWidth={1.5} aria-hidden="true" />
+                  <span>
+                    {product.name}
+                    {product.key === "workbot" && <span className="block text-[13px] font-normal text-[var(--lp-muted)]">{product.line}</span>}
+                  </span>
+                </Link>
+              ))}
+              <div className="mx-4 my-2 border-t border-[var(--lp-border)]" />
               {navItems.map(item => (
                 <Link
                   key={item.key}
@@ -134,7 +190,7 @@ export function SiteNav(props: Props) {
             <div className="mt-4 flex flex-col gap-3">
               <Link
                 href={mobilePrimaryHref}
-                className="doc-button text-sm"
+                className={prioritizeDemo ? "secondary-button text-sm" : "doc-button text-sm"}
                 rel={mobilePrimaryExternal ? "noreferrer" : undefined}
                 target={mobilePrimaryExternal ? "_blank" : undefined}
                 onClick={() => setMobileOpen(false)}
@@ -143,11 +199,11 @@ export function SiteNav(props: Props) {
               </Link>
               <a
                 href={callHref}
-                className="secondary-button text-sm"
+                className={prioritizeDemo ? "doc-button text-sm" : "secondary-button text-sm"}
                 rel={callExternal ? "noreferrer" : undefined}
                 target={callExternal ? "_blank" : undefined}
               >
-                Book a call
+                Book a demo
               </a>
               <a
                 href="https://github.com/different-ai/openwork"
@@ -170,5 +226,134 @@ export function SiteNav(props: Props) {
         ) : null}
       </div>
     </header>
+  );
+}
+
+function ProductsMenu({ currentHref }: { currentHref?: string }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const openedByHover = useRef(false);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panelId = useId();
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        rootRef.current &&
+        event.target instanceof Node &&
+        !rootRef.current.contains(event.target)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpen(false);
+        buttonRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimer.current) clearTimeout(closeTimer.current);
+    };
+  }, []);
+
+  const cancelClose = () => {
+    if (closeTimer.current) {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+  };
+  const scheduleClose = () => {
+    cancelClose();
+    closeTimer.current = setTimeout(() => setOpen(false), 120);
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      className="relative"
+      onPointerEnter={event => {
+        if (event.pointerType !== "mouse") return;
+        cancelClose();
+        if (!open) openedByHover.current = true;
+        setOpen(true);
+      }}
+      onPointerLeave={event => {
+        if (event.pointerType !== "mouse") return;
+        scheduleClose();
+      }}
+      onBlur={event => {
+        if (
+          event.relatedTarget instanceof Node &&
+          rootRef.current?.contains(event.relatedTarget)
+        ) {
+          return;
+        }
+        setOpen(false);
+      }}
+    >
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={event => {
+          cancelClose();
+          const keepOpen = event.detail > 0 && openedByHover.current;
+          openedByHover.current = false;
+          setOpen(current => keepOpen || !current);
+        }}
+        className={`inline-flex items-center gap-1.5 rounded-md focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--lp-ink)] ${
+          currentHref || open
+            ? "text-[#011627]"
+            : "text-gray-600 transition-colors hover:text-[#011627]"
+        }`}
+      >
+        Products
+        <ChevronDown
+          size={14}
+          strokeWidth={1.75}
+          aria-hidden="true"
+          className={`transition-transform duration-150 ease-out motion-reduce:transition-none ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+      <div
+        id={panelId}
+        hidden={!open}
+        className="absolute left-[-18px] top-full z-30 pt-3"
+      >
+        <ul className="lp-products-menu max-h-[calc(100dvh-110px)] w-[420px] overflow-y-auto rounded-2xl bg-white p-2">
+          {PRODUCT_MENU.map(product => (
+            <li key={product.key} className={product.key === "desktop-app" ? "mb-1 border-b border-[var(--lp-border)] pb-1" : undefined}>
+              <Link
+                href={product.href}
+                aria-current={product.href === currentHref ? "page" : undefined}
+                onClick={() => setOpen(false)}
+                className={`flex items-center gap-3 rounded-[10px] px-2.5 py-2.5 text-[var(--lp-ink)] transition-colors duration-150 hover:bg-[#f5f7fa] focus-visible:bg-[#f5f7fa] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--lp-ink)] ${product.href === currentHref ? "bg-[#f5f7fa]" : ""}`}
+              >
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--lp-tonal)]">
+                  <product.icon size={16} strokeWidth={1.5} aria-hidden="true" />
+                </span>
+                <span className="flex-1 text-[14px] font-medium tracking-[-0.005em]">
+                  {product.name}
+                  <span className="mt-0.5 block text-[13px] font-normal text-[var(--lp-muted)]">{product.line}</span>
+                </span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
   );
 }

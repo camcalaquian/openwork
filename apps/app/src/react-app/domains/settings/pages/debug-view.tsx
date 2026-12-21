@@ -334,36 +334,6 @@ function RuntimeConfigOwnershipCard(props: {
         </pre>
       </details>
 
-      <div className={subCardClass}>
-        <div className="text-sm font-semibold tracking-[-0.1px] text-dls-text">
-          {t("settings.runtime_config_legacy_cleanup_title")}
-        </div>
-        {!props.status?.sweep ? (
-          <div className="text-[12px] text-dls-secondary">{t("settings.runtime_config_cleanup_pending")}</div>
-        ) : props.status.sweep.error ? (
-          <StatusBanner tone="error" message={props.status.sweep.error} />
-        ) : props.status.sweep.files.length === 0 ? (
-          <div className="text-[12px] text-dls-secondary">{t("settings.runtime_config_cleanup_no_files")}</div>
-        ) : (
-          <div className="divide-y divide-dls-border/60">
-            {props.status.sweep.files.map((file) => (
-              <div key={file.path} className="space-y-1 py-2 first:pt-0 last:pb-0">
-                <div className="truncate font-mono text-[11px] text-dls-text" title={file.path}>{file.path}</div>
-                <div className="text-[11px] text-dls-secondary">
-                  {file.removedKeys.length > 0
-                    ? t("settings.runtime_config_removed_keys", { keys: file.removedKeys.join(", ") })
-                    : t("settings.runtime_config_no_removed_keys")}
-                </div>
-                <div className="truncate text-[11px] text-dls-secondary" title={file.backupPath ?? undefined}>
-                  {file.backupPath
-                    ? t("settings.runtime_config_backup_path", { path: file.backupPath })
-                    : t("settings.runtime_config_no_backup")}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
     </div>
   );
 }
@@ -483,7 +453,6 @@ export function DebugView(props: DebugViewProps) {
   return (
     <>
     <section className="space-y-6 max-w-3xl w-full">
-      {/* Section: Runtime overview */}
       <div className={cardClass}>
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -542,7 +511,6 @@ export function DebugView(props: DebugViewProps) {
         error={props.runtimeConfigStatusError}
       />
 
-      {/* Section: Services */}
       <div className={cardClass}>
         <div className={sectionHeaderClass}>
           <div className={sectionTitleClass}>{t("settings.services_section_title")}</div>
@@ -641,7 +609,6 @@ export function DebugView(props: DebugViewProps) {
         </div>
       ) : null}
 
-      {/* Section: Diagnostics */}
       <div className={cardClass}>
         <div className={sectionHeaderClass}>
           <div className={sectionTitleClass}>{t("settings.openwork_diagnostics_title")}</div>
@@ -750,7 +717,6 @@ export function DebugView(props: DebugViewProps) {
         </div>
       </div>
 
-      {/* Section: Activity */}
       <div className={cardClass}>
         <div className={sectionHeaderClass}>
           <div className={sectionTitleClass}>{t("settings.activity_section_title")}</div>
@@ -831,7 +797,6 @@ export function DebugView(props: DebugViewProps) {
         </div>
       </div>
 
-      {/* Section: Developer log stream */}
       <div className={cardClass}>
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -859,7 +824,6 @@ export function DebugView(props: DebugViewProps) {
         {props.developerLogStatus ? <StatusBanner tone="info" message={props.developerLogStatus} /> : null}
       </div>
 
-      {/* Section: Tools */}
       <div className={cardClass}>
         <div className={sectionHeaderClass}>
           <div className={sectionTitleClass}>{t("settings.tools_section_title")}</div>
@@ -981,7 +945,6 @@ export function DebugView(props: DebugViewProps) {
         </div>
       </div>
 
-      {/* Section: Reset & recovery */}
       <div className={cardClass}>
         <div className={sectionHeaderClass}>
           <div className={sectionTitleClass}>{t("settings.recovery_section_title")}</div>
@@ -1024,7 +987,6 @@ export function DebugView(props: DebugViewProps) {
         {props.resetStatus ? <StatusBanner tone="info" message={props.resetStatus} /> : null}
       </div>
 
-      {/* Section: Electron alpha migration (debug only) */}
       {props.electronMigrationAvailable ? (
         <div className={cardClass}>
           <div className="flex items-start justify-between gap-3">
@@ -1142,7 +1104,6 @@ export function DebugView(props: DebugViewProps) {
         </div>
       ) : null}
 
-      {/* Section: Electron alpha updater (debug only) */}
       {props.electronAlphaUpdaterAvailable ? (
         <div className={cardClass}>
           <div className="flex items-start justify-between gap-3">
@@ -1195,7 +1156,6 @@ export function DebugView(props: DebugViewProps) {
         </div>
       ) : null}
 
-      {/* Section: Danger zone */}
       {isDesktop ? (
         <div className="space-y-3 rounded-2xl border border-red-7/30 bg-red-3/10 p-5">
           <div className={sectionHeaderClass}>

@@ -109,6 +109,7 @@ on:
       AUR_SSH_PRIVATE_KEY:
         required: false
 
+cache-mode: read
 permissions:
   contents: read
   actions: read
@@ -121,6 +122,10 @@ jobs:
   aur-validate:
     name: Validate AUR package (${{ inputs.arch }}, ${{ inputs.mode }})
     runs-on: ubuntu-22.04
+    # The AUR key belongs to this environment; no deployment is recorded.
+    environment:
+      name: aur
+      deployment: false
     container:
       image: archlinux:latest
     env:
@@ -181,7 +186,7 @@ jobs:
             xorg-server-xvfb
 
       - name: Checkout target ref
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.ref || github.ref_name }}
           fetch-depth: 0
@@ -232,7 +237,7 @@ jobs:
 
       - name: Download local workflow artifact
         if: env.ARTIFACT_SOURCE == 'local-build-artifact' && env.INPUT_ASSET_URL_X86_64 == ''
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ inputs.artifact_name || 'openwork-electron-linux-x64' }}
           run-id: ${{ inputs.artifact_run_id }}
@@ -377,7 +382,7 @@ jobs:
           pkg_file=$(ls -1 openwork-*.pkg.tar.* | head -n 1)
           pacman -U --noconfirm "$pkg_file"
 
-      - name: Smoke launch
+      - name: Validate installed launcher
         shell: bash
         run: |
           set -euo pipefail
@@ -388,25 +393,14 @@ jobs:
             exit 1
           fi
 
-          launch_bin=""
-          for candidate in \
-            "$(command -v openwork 2>/dev/null || true)" \
-            /usr/bin/openwork \
-            /opt/openwork/openwork \
-            /opt/openwork/openwork-desktop \
-            /opt/openwork/opencode
-          do
-            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-              launch_bin="$candidate"
-              break
-            fi
-          done
-
-          if [ -n "$launch_bin" ]; then
-            xvfb-run -a bash -lc '"$1" --help >/tmp/openwork-help.txt 2>&1 || "$1" --version >/tmp/openwork-version.txt 2>&1 || true' -- "$launch_bin"
-          else
-            echo "No runnable desktop binary found; install sanity check passed." 
+          if [ ! -x /usr/bin/openwork ]; then
+            echo "/usr/bin/openwork is missing or points at a non-executable target" >&2
+            ls -l /usr/bin/openwork >&2 || true
+            exit 1
           fi
+
+          test "$(readlink -f /usr/bin/openwork)" = /opt/openwork/openwork
+          echo "Installed launcher resolves to the expected executable. Desktop startup is not validated by this check." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish to AUR
         if: env.PUSH_TO_AUR == 'true'

@@ -5,19 +5,13 @@ import { brandIconCandidates } from "../../_lib/brand-icon";
 
 export type DenBrandMarkProps = {
   name: string;
-  /** Simple Icons slug, when the brand is known by name rather than by URL. */
   simpleIconSlug?: string;
-  /** Any URL owned by the brand (docs, console, API). Used for the favicon fallback. */
   serviceUrl?: string | null;
   iconUrl?: string;
   className?: string;
   imageClassName?: string;
 };
 
-/**
- * Brand tile that walks the shared icon ladder and ends on a monogram, so a
- * provider without a usable logo still reads as a deliberate mark.
- */
 export function DenBrandMark({
   name,
   simpleIconSlug,
@@ -30,8 +24,8 @@ export function DenBrandMark({
     () => brandIconCandidates({ iconUrl, simpleIconSlug, serviceUrl }),
     [iconUrl, simpleIconSlug, serviceUrl],
   );
-  const [failedCount, setFailedCount] = useState(0);
-  const src = candidates[failedCount];
+  const [failedUrls, setFailedUrls] = useState<string[]>([]);
+  const src = candidates.find((candidate) => !failedUrls.includes(candidate));
   const monogram = name.trim().charAt(0).toUpperCase();
 
   return (
@@ -43,7 +37,7 @@ export function DenBrandMark({
           alt=""
           aria-hidden
           loading="lazy"
-          onError={() => setFailedCount((count) => count + 1)}
+          onError={() => setFailedUrls((urls) => urls.includes(src) ? urls : [...urls, src])}
           className={`object-contain ${imageClassName}`}
         />
       ) : (

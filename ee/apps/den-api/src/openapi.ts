@@ -1,6 +1,7 @@
 import { type DenTypeIdName, typeId } from "@openwork-ee/utils/typeid"
 import { resolver } from "hono-openapi"
 import { z } from "zod"
+import { BILLING_PLAN_TIERS } from "@openwork/types/den/billing-plans"
 
 const TYPE_ID_EXAMPLE_SUFFIX = "01h2xcejqtf2nbrexx3vqjhp41"
 
@@ -53,7 +54,9 @@ const validationIssueSchema = z.object({
 
 export const invalidRequestSchema = z.object({
   error: z.literal("invalid_request"),
+  message: z.string().optional(),
   details: z.array(validationIssueSchema),
+  capability: z.string().optional(),
 }).meta({ ref: "InvalidRequestError" })
 
 export const unauthorizedSchema = z.object({
@@ -66,9 +69,25 @@ export const forbiddenSchema = z.object({
   message: z.string().optional(),
 }).meta({ ref: "ForbiddenError" })
 
+export const singleOrgModeSchema = z.object({
+  error: z.literal("single_org_mode"),
+  message: z.string(),
+}).meta({ ref: "SingleOrgModeError" })
+
+export const ssoRequiredSchema = z.object({
+  error: z.literal("sso_required"),
+  message: z.string(),
+  organizationId: z.string(),
+  organizationSlug: z.string(),
+  organizationName: z.string(),
+  signInPath: z.string(),
+  signInUrl: z.string().url(),
+}).meta({ ref: "SsoRequiredError" })
+
 export const enterprisePlanRequiredSchema = z.object({
   error: z.literal("enterprise_plan_required"),
   feature: z.string(),
+  plan: z.enum(BILLING_PLAN_TIERS).optional().describe("The cheapest plan that includes the feature."),
   message: z.string(),
 }).meta({ ref: "EnterprisePlanRequiredError" })
 
@@ -83,11 +102,28 @@ export const successSchema = z.object({
 
 export const emptyObjectSchema = z.object({}).passthrough().meta({ ref: "OpaqueObject" })
 
+export const okSchema = z.object({
+  ok: z.literal(true),
+}).meta({ ref: "OkResponse" })
+
+const binaryStringSchema = z.string().meta({ format: "binary" })
+
 export function jsonResponse(description: string, schema: z.ZodTypeAny) {
   return {
     description,
     content: {
       "application/json": {
+        schema: resolver(schema),
+      },
+    },
+  }
+}
+
+export function scimJsonResponse(description: string, schema: z.ZodTypeAny) {
+  return {
+    description,
+    content: {
+      "application/scim+json": {
         schema: resolver(schema),
       },
     },
@@ -113,6 +149,24 @@ export function textResponse(description: string) {
         schema: resolver(z.string()),
       },
     },
+  }
+}
+
+export function xmlResponse(description: string) {
+  return {
+    description,
+    content: {
+      "application/xml": {
+        schema: resolver(z.string()),
+      },
+    },
+  }
+}
+
+export function binaryResponse(description: string, mediaTypes: readonly string[]) {
+  return {
+    description,
+    content: Object.fromEntries(mediaTypes.map((mediaType) => [mediaType, { schema: resolver(binaryStringSchema) }])),
   }
 }
 

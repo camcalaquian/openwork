@@ -3,8 +3,6 @@ const DEVELOPMENT_CONDITIONS_REEXEC = "OPENWORK_DEN_DEVELOPMENT_CONDITIONS_REEXE
 export {}
 
 async function runWithDevelopmentConditions() {
-  // Clean dev/eval checkouts may not have workspace-package dist artifacts.
-  // Re-exec once so package exports resolve their TypeScript source entries.
   const { spawn } = await import("node:child_process")
   const child = spawn(
     process.execPath,

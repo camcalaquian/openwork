@@ -31,7 +31,7 @@ The information we collect depends on which part of our Service you use. We dist
 
 ### Website
 
-When you visit our Website, we collect anonymous usage data (such as pages visited, interactions, and general navigation patterns) through PostHog, a third-party analytics platform. When you subscribe to our newsletter, we collect your email address. When you create an account or subscribe to a paid plan, we may collect:
+When you visit our Website, we collect usage data (such as pages visited, interactions, and general navigation patterns) through PostHog, a third-party analytics platform. This data is anonymous unless you have allowed analytics cookies and then go from our Website to the Cloud Service and sign in. In that case, we link your earlier Website visits from that browser to your account, so that we can understand how people find and start using OpenWork. When you subscribe to our newsletter, we collect your email address. When you create an account or subscribe to a paid plan, we may collect:
 
 - Name / Username
 - Email address
@@ -53,11 +53,11 @@ This diagnostic data is submitted only with your affirmative action and does not
 
 ### Google Workspace integrations
 
-If you choose to connect Google Workspace to OpenWork, OpenWork requests only the Google OAuth scopes needed for the capabilities you enable. The initial Google Workspace integration uses Google OAuth to let OpenWork read your calendar events, create Gmail drafts for your review, and access only the specific Google Drive files that you select or create with OpenWork.
+If you choose to connect Google Workspace to OpenWork, OpenWork requests only the Google OAuth scopes needed for the capabilities you enable. Depending on your connection's permissions, these capabilities can include reading calendar events and Gmail messages, creating drafts for review, sending existing drafts, managing messages and labels, and reading or managing Drive files, documents, and spreadsheets. Additional management permissions are off by default; existing connections are not silently granted broader access.
 
-OpenWork uses Google Workspace data only to provide the user-facing features you request, such as preparing for a meeting, reading an explicitly selected Drive file, or creating a Gmail draft. OpenWork does not sell Google user data, use Google user data for advertising, or use Google user data to train generalized AI models. OpenWork does not expose a tool to automatically send email in the initial Google Workspace integration; Gmail access is used to create drafts that you can review in Gmail.
+OpenWork uses Google Workspace data only to provide the user-facing features you request, such as preparing for a meeting, reading an explicitly selected Drive file, or creating a Gmail draft. OpenWork does not sell Google user data, use Google user data for advertising, or use Google user data to train generalized AI models. Creating a Gmail draft does not send email. Sending an existing draft is a separate operation that requires the appropriate Google permissions and your authorization; permission to create or review a draft is not permission to send it.
 
-For the Desktop App, Google OAuth tokens are stored locally in the operating system's encrypted storage when available. For hosted or cloud-connected versions of OpenWork, Google OAuth tokens are stored in an encrypted token vault. You can disconnect Google Workspace from OpenWork to stop future access and remove stored OAuth credentials.
+Google Workspace connections, including those used by the Desktop App, are managed through OpenWork Cloud Connect, with Google OAuth tokens stored in an encrypted token vault. Workspace-file uploads read authorized files locally and transfer them through the Cloud backend using your connected account. You can manage or disconnect that account in OpenWork Cloud. The retired local Google Workspace integration is no longer used; removing its execution path does not delete historical local credentials, revoke Google access, or change existing Cloud connections.
 
 ### Cloud Service
 
@@ -68,7 +68,7 @@ The Cloud Service does not track or profile user behavior. Like the Desktop App,
 We collect Personal Data about you from the following categories of sources:
 
 - **Directly from you:** when you create an account, subscribe to a paid plan, subscribe to our newsletter, submit a bug report, or otherwise contact us.
-- **Automatically:** when you visit our Website, through cookies and similar technologies (PostHog analytics), and through operational telemetry in the Cloud Service.
+- **Automatically:** when you visit our Website, through cookies and similar technologies (PostHog analytics and the LinkedIn Insight Tag), and through operational telemetry in the Cloud Service.
 - **Third-party authentication providers:** when you sign in using Google or GitHub, we receive profile information (name, email, profile identifier) in accordance with the permissions you grant.
 - **Third-party payment processors:** when you subscribe to a paid plan, we receive transaction confirmation data from Polar.
 
@@ -78,7 +78,7 @@ Any of the information we collect from you may be used in one of the following w
 
 - To provide, operate, and maintain the Service
 - To process transactions and manage your subscription
-- To improve our Website based on anonymous analytics data
+- To improve our Website based on analytics data, and to understand how people who create an account found and started using the Service
 - To diagnose and resolve software defects using bug report diagnostic data
 - To monitor and ensure the reliability, security, and performance of our Cloud Service
 - To send newsletter communications to subscribers who have opted in
@@ -90,8 +90,8 @@ Any of the information we collect from you may be used in one of the following w
 We process personal data only where a valid legal ground applies under each applicable privacy regime:
 
 - **Performance of a Contract:** We process your data to provide, maintain, and support the Service you have requested under our Terms of Use, including account creation, subscription management, and customer support.
-- **Legitimate Interests:** We use personal data to secure the platform, detect fraud, monitor Cloud Service reliability through operational telemetry, and improve our Website based on anonymous analytics, where these interests are not outweighed by your privacy rights.
-- **Consent:** We rely on your consent for newsletter subscriptions, non-essential analytics cookies (PostHog), and customer audience targeting on advertising platforms. You may withdraw consent at any time without affecting the lawfulness of prior processing.
+- **Legitimate Interests:** We use personal data to secure the platform, detect fraud, monitor Cloud Service reliability through operational telemetry, and improve our Website and sign-up experience based on analytics, where these interests are not outweighed by your privacy rights.
+- **Consent:** We rely on your consent for newsletter subscriptions, non-essential analytics cookies (PostHog), advertising cookies (LinkedIn Insight Tag), and customer audience targeting on advertising platforms. You may withdraw consent at any time without affecting the lawfulness of prior processing.
 - **Legal Obligations:** We retain and disclose information as necessary to comply with applicable laws, regulations, court orders, or other legal duties.
 
 ## When does OpenWork use information from third parties?
@@ -106,7 +106,7 @@ We do not sell, rent, or trade your personal information to third parties for th
 
 We engage trusted third-party service providers ("sub-processors") to perform functions and provide services to us. Our current sub-processors are:
 
-- **PostHog** (analytics): collects anonymous website usage data on our behalf.
+- **PostHog** (analytics): collects website usage data on our behalf. This data is anonymous unless you allow analytics cookies and then sign in to the Cloud Service after visiting the Website from the same browser.
 - **Polar Software, Inc.** (payments): processes subscription billing and credit card transactions.
 - **Google** (authentication): provides OAuth sign-in services.
 - **GitHub** (authentication): provides OAuth sign-in services.
@@ -214,8 +214,11 @@ This Privacy Policy applies only to the Services. The Services may contain links
 We use "Cookies" to identify the areas of our Website that you have visited. A Cookie is a small piece of data stored on your computer or mobile device by your web browser. We deploy the following categories of cookies on our Website:
 
 - **Strictly Necessary Cookies:** These cookies support core functions such as sign-in, session management, and security. They are essential for the Website to function and do not require consent.
-- **Analytics and Performance Cookies:** We use PostHog to collect anonymous usage data (pages visited, interactions, navigation patterns) to measure feature adoption, diagnose errors, and improve the Website. These cookies are non-essential.
+- **Analytics and Performance Cookies:** We use PostHog to collect usage data (pages visited, interactions, navigation patterns) to measure feature adoption, diagnose errors, and improve the Website. This data is anonymous unless you later sign in to the Cloud Service from the same browser while these cookies are allowed. These cookies are non-essential. Visitors from the European Union, the European Economic Area, the United Kingdom and Switzerland are asked first: until they accept, PostHog counts page views without storing anything on their device. Visitors elsewhere get these cookies by default and can refuse them with "Cookie settings" in the Website footer.
 - **Functional Cookies:** These cookies remember your preferences (such as language or theme settings) to provide a more personalized experience.
+- **Advertising Cookies:** We use the LinkedIn Insight Tag to measure the results of our LinkedIn ads. It lets LinkedIn set cookies in your browser. Visitors from the European Union, the European Economic Area, the United Kingdom and Switzerland are asked first, and the tag loads only if they accept. Elsewhere, it loads by default. These cookies are non-essential.
+
+One choice in the cookie banner covers both analytics and advertising cookies. It is kept in a first-party cookie for about six months, and you can change it at any time with "Cookie settings" in the Website footer. For visitors outside those regions, a second first-party cookie remembers for the same period that they do not need to be asked.
 
 The Desktop App and Cloud Service do not use cookies for tracking or analytics purposes. We never place Personally Identifiable Information in Cookies.
 
@@ -247,7 +250,7 @@ We may display, include or make available third-party content (including data, i
 
 ### Cookies
 
-Our Website uses cookies in connection with PostHog analytics to collect anonymous usage data and to enhance the performance and functionality of the Website. These cookies are non-essential to the use of the Website. However, without these cookies, certain functionality may become unavailable or you would be required to enter your login details every time you visit the Website as we would not be able to remember that you had logged in previously. The Desktop App and Cloud Service do not use cookies for tracking or analytics purposes.
+Our Website uses cookies in connection with PostHog analytics to collect usage data, which is anonymous unless you later sign in to the Cloud Service from the same browser while these cookies are allowed, and to improve the performance and functionality of the Website. These cookies are non-essential to the use of the Website. Visitors from the European Union, the European Economic Area, the United Kingdom and Switzerland are asked before these cookies are set, and visitors elsewhere can refuse them with "Cookie settings" in the Website footer. Refusing them does not limit what you can do on the Website. The Desktop App and Cloud Service do not use cookies for tracking or analytics purposes.
 
 ### Local Storage
 

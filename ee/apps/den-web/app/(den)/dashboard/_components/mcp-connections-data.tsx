@@ -1,13 +1,19 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { getRequestError, requestJson } from "../../_lib/den-flow";
+import type { McpRegistrationStatus } from "@openwork/types/den/mcp-registration";
+import { z } from "zod";
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { DenRequestCanceledError, DenRequestTimeoutError, getRequestError, isReauthRequiredError, requestJson, requestResponse } from "../../_lib/den-flow";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
+import { useSensitiveMcpAction } from "./use-sensitive-mcp-action";
+import { memberApiKeyFailureMessage } from "./member-api-key";
 import {
   type ExternalMcpDiagnostic,
   parseExternalMcpDiagnostic,
 } from "./mcp-tool-error-attribution";
 import type { McpAuthorizationDebugDetails } from "./mcp-authorization-url";
+import { libraryQueryKeys } from "./library-data";
+import { type DiscoveryCheck, DISCOVERY_STREAM_ERROR, readDiscoveryStream } from "./connector-discovery-stream";
 
 const ORG_SCOPE_HEADER = "x-openwork-org-id";
 
@@ -24,7 +30,17 @@ function requireOrgId(orgId: string | null) {
 
 export type ExternalMcpAuthType = "oauth" | "apikey" | "none";
 export type ExternalMcpCredentialMode = "shared" | "per_member";
+export type ExternalMcpApiKeyAuthScheme = "bearer" | "token";
 export type ExternalMcpConnectionScope = "usable" | "manageable";
+
+export const DEFAULT_API_KEY_AUTH_SCHEME: ExternalMcpApiKeyAuthScheme = "bearer";
+
+export function apiKeyAuthSchemeInput(
+  authType: ExternalMcpAuthType,
+  apiKeyAuthScheme: ExternalMcpApiKeyAuthScheme,
+): { apiKeyAuthScheme?: ExternalMcpApiKeyAuthScheme } {
+  return authType === "apikey" ? { apiKeyAuthScheme } : {};
+}
 
 export type ExternalMcpAccessSummary = {
   orgWide: boolean;
@@ -37,15 +53,65 @@ export type ExternalMcpRequiredBy = {
   name: string;
 };
 
+export type ConnectionReadinessFailure = "sign_in_required" | "sign_in_rejected" | "setup_required" | "provider_setup_required" | "unavailable" | "timed_out" | "settings_changed" | "tools_unreadable";
+
+export type ConnectionReadiness = {
+  status: "ready" | "could_not_verify";
+  checkedAt: string;
+  lastSuccessfulAt: string | null;
+  reason: string | null;
+  failure?: ConnectionReadinessFailure | null;
+};
+
+const READINESS_CHECKS_BATCH_LIMIT = 50;
+
+export function useRefreshUncheckedConnections() {
+  const { orgId } = useOrgDashboard();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (connectionIds: string[]) => {
+      const { response, payload } = await requestJson("/v1/mcp-connections/readiness-checks", {
+        method: "POST",
+        headers: getOrgScopeHeaders(requireOrgId(orgId)),
+        body: JSON.stringify({ connectionIds: connectionIds.slice(0, READINESS_CHECKS_BATCH_LIMIT) }),
+      }, 60000);
+      if (!response.ok) throw getRequestError(payload, response, "Could not check connections. Try again.");
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.all }),
+  });
+}
+
+export function useCheckMcpConnection() {
+  const { orgId } = useOrgDashboard();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (connectionId: string) => {
+      const { response, payload } = await requestJson(`/v1/mcp-connections/${encodeURIComponent(connectionId)}/check`, {
+        method: "POST", headers: getOrgScopeHeaders(requireOrgId(orgId)),
+      }, 30000);
+      if (!response.ok) throw getRequestError(payload, response, "Could not check this connection. Try again.");
+      return z.object({ readiness: z.object({ status: z.enum(["ready", "could_not_verify"]), checkedAt: z.string(), reason: z.string().nullable() }) }).parse(payload).readiness;
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.all }),
+  });
+}
+
 export type ExternalMcpConnection = {
+  readiness?: ConnectionReadiness | null;
+  organizationReadiness?: ConnectionReadiness | null;
   id: string;
   name: string;
   url: string;
   authType: ExternalMcpAuthType;
   credentialMode: ExternalMcpCredentialMode;
+  apiKeyAuthScheme: ExternalMcpApiKeyAuthScheme;
+  requestHeaderNames?: string[];
+  exposeDirectly: boolean;
   connected: boolean;
   connectedAt: string | null;
   createdByName?: string | null;
+  createdByYou?: boolean;
+  canRemove?: boolean;
   updatedAt: string | null;
   connectedForMe: boolean;
   needsReconnect?: boolean;
@@ -69,16 +135,20 @@ export type ExternalMcpConnection = {
   setupRequired?: boolean;
   access: ExternalMcpAccessSummary | null;
   oauthClientId?: string | null;
+  oauthClientHasSecret?: boolean;
   oauthCallbackUrl?: string | null;
   oauthSharedCallbackUrl?: string | null;
   oauthClientMetadataUrl?: string | null;
   oauthCallbackMode?: "shared-v1" | "isolated-v1" | "legacy-v1" | null;
   oauthRegistrationSource?: "pre-registered" | "client-metadata" | "dynamic" | null;
+  manualOAuthEndpoints?: { authorizationEndpoint: string; tokenEndpoint: string } | null;
   authorizationServerIssuer?: string | null;
   requestedScopes?: string[];
+  requestSelectedScopesOnly?: boolean;
 };
 
 export type McpRequirementsDiscovery = {
+  publishedSignInAddresses?: Array<{ authorizationEndpoint: string; tokenEndpoint: string; advertisedIssuer: string; metadataIssuer: string }>;
   status: "ready" | "manual_action_required" | "unsupported" | "unreachable";
   server: {
     url: string;
@@ -101,6 +171,7 @@ export type McpRequirementsDiscovery = {
       tokenEndpointAuthMethodsSupported?: string[];
     }>;
     requiredScopes: string[];
+    resourceScopesSupported?: string[];
     recommendedScopes: string[];
     refreshSupport: "supported" | "not_advertised" | "unknown";
     availableRegistrationMethods: Array<"pre_registered" | "client_metadata" | "dynamic">;
@@ -142,6 +213,18 @@ export type ExternalMcpTool = {
     idempotentHint?: boolean;
     openWorldHint?: boolean;
   };
+};
+
+export type ExternalMcpToolPolicyView = {
+  allDisabled: boolean;
+  disabledTools: string[];
+  updatedBy: string | null;
+  updatedAt: string | null;
+};
+
+export type ExternalMcpToolCatalog = {
+  tools: ExternalMcpTool[];
+  policy: ExternalMcpToolPolicyView;
 };
 
 export type ExternalMcpToolRun = {
@@ -202,6 +285,18 @@ export class ExternalMcpToolRunError extends Error {
   }
 }
 
+export class ExternalMcpToolPolicyBlockedError extends ExternalMcpToolRunError {
+  readonly disabledBy: string | null;
+  readonly disabledAt: string | null;
+
+  constructor(message: string, disabledBy: string | null, disabledAt: string | null) {
+    super(message, null, null);
+    this.name = "ExternalMcpToolPolicyBlockedError";
+    this.disabledBy = disabledBy;
+    this.disabledAt = disabledAt;
+  }
+}
+
 export type ExternalMcpPreset = {
   presetId: string;
   displayName: string;
@@ -209,6 +304,12 @@ export type ExternalMcpPreset = {
   url: string;
   authType: ExternalMcpAuthType;
   requiresOAuthClient?: boolean;
+  defaultOAuthClientId?: string;
+  supportedAuthTypes?: ExternalMcpAuthType[];
+  defaultOAuthScopes?: string[];
+  optionalOAuthScopes?: string[];
+  oauthCallbackUrl?: string;
+  registrationStatus?: McpRegistrationStatus;
 };
 
 export type CreatedMcpConnection = ExternalMcpConnection & {
@@ -235,15 +336,47 @@ export const mcpConnectionQueryKeys = {
     [...mcpConnectionQueryKeys.all, "tools", orgId ?? "none", connectionId ?? "none"] as const,
   nativeProviderClient: (orgId?: string | null, providerId?: string | null) =>
     [...mcpConnectionQueryKeys.all, "native-provider-client", orgId ?? "none", providerId ?? "none"],
-  telegram: (orgId?: string | null) => [...mcpConnectionQueryKeys.all, "telegram", orgId ?? "none"] as const,
+  googleApiCheck: (orgId?: string | null, providerId?: string | null) =>
+    [...mcpConnectionQueryKeys.all, "google-api-check", orgId ?? "none", providerId ?? "none"],
 };
+
+function isExternalMcpTool(value: unknown): value is ExternalMcpTool {
+  if (!isRecord(value) || typeof value.name !== "string" || !isRecord(value.inputSchema)) return false;
+  if (value.title !== undefined && typeof value.title !== "string") return false;
+  if (value.description !== undefined && typeof value.description !== "string") return false;
+  if (value.outputSchema !== undefined && !isRecord(value.outputSchema)) return false;
+  const annotations = value.annotations;
+  if (annotations === undefined) return true;
+  if (!isRecord(annotations)) return false;
+  return ["title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"].every((key) => (
+    annotations[key] === undefined
+    || typeof annotations[key] === (key === "title" ? "string" : "boolean")
+  ));
+}
+
+function parseExternalMcpToolPolicy(value: unknown): ExternalMcpToolPolicyView | null {
+  if (
+    !isRecord(value)
+    || typeof value.allDisabled !== "boolean"
+    || !Array.isArray(value.disabledTools)
+    || !value.disabledTools.every((toolName) => typeof toolName === "string")
+    || (value.updatedBy !== null && typeof value.updatedBy !== "string")
+    || (value.updatedAt !== null && typeof value.updatedAt !== "string")
+  ) return null;
+  return {
+    allDisabled: value.allDisabled,
+    disabledTools: value.disabledTools,
+    updatedBy: value.updatedBy,
+    updatedAt: value.updatedAt,
+  };
+}
 
 export function useMcpConnectionTools(connectionId: string, enabled: boolean) {
   const { orgId } = useOrgDashboard();
   return useQuery({
     enabled: enabled && Boolean(orgId),
     queryKey: mcpConnectionQueryKeys.tools(orgId, connectionId),
-    queryFn: async (): Promise<ExternalMcpTool[]> => {
+    queryFn: async (): Promise<ExternalMcpToolCatalog> => {
       const { response, payload } = await requestJson(
         `/v1/mcp-connections/${encodeURIComponent(connectionId)}/tools`,
         { headers: getOrgScopeHeaders(requireOrgId(orgId)) },
@@ -252,18 +385,47 @@ export function useMcpConnectionTools(connectionId: string, enabled: boolean) {
       if (!response.ok) {
         throw getRequestError(payload, response, `Failed to inspect MCP tools (${response.status}).`);
       }
-      const record = payload as { tools?: ExternalMcpTool[] };
-      return record.tools ?? [];
+      if (!isRecord(payload) || !Array.isArray(payload.tools)) {
+        throw new Error("MCP tool catalog response was incomplete.");
+      }
+      const policy = parseExternalMcpToolPolicy(payload.policy);
+      if (!policy || !payload.tools.every(isExternalMcpTool)) {
+        throw new Error("MCP tool catalog response was incomplete.");
+      }
+      return { tools: payload.tools, policy };
     },
   });
 }
 
-// The den-api tool run is bounded by its 150s MCP tool lifecycle deadline;
-// give the request a little headroom so the server's structured failure
-// arrives instead of a client-side timeout.
+export function useUpdateMcpConnectionToolPolicy(connectionId: string) {
+  const queryClient = useQueryClient();
+  const { orgId } = useOrgDashboard();
+  return useMutation({
+    mutationFn: async (input: Pick<ExternalMcpToolPolicyView, "allDisabled" | "disabledTools">): Promise<ExternalMcpToolPolicyView> => {
+      const { response, payload } = await requestJson(
+        `/v1/mcp-connections/${encodeURIComponent(connectionId)}/tool-policy`,
+        {
+          method: "PUT",
+          headers: getOrgScopeHeaders(requireOrgId(orgId)),
+          body: JSON.stringify(input),
+        },
+        30000,
+      );
+      if (!response.ok) {
+        throw getRequestError(payload, response, `Failed to update MCP tool policy (${response.status}).`);
+      }
+      const policy = isRecord(payload) ? parseExternalMcpToolPolicy(payload.policy) : null;
+      if (!policy) throw new Error("MCP tool policy response was incomplete.");
+      return policy;
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.tools(orgId, connectionId) }),
+  });
+}
+
 const RUN_TOOL_REQUEST_TIMEOUT_MS = 160000;
 
 export function useRunMcpConnectionTool(connectionId: string) {
+  const queryClient = useQueryClient();
   const { orgId } = useOrgDashboard();
   return useMutation({
     mutationFn: async (input: { toolName: string; arguments: Record<string, unknown> }): Promise<ExternalMcpToolRun> => {
@@ -277,6 +439,13 @@ export function useRunMcpConnectionTool(connectionId: string) {
         RUN_TOOL_REQUEST_TIMEOUT_MS,
       );
       if (!response.ok) {
+        if (response.status === 403 && isRecord(payload) && payload.error === "policy_blocked") {
+          throw new ExternalMcpToolPolicyBlockedError(
+            typeof payload.message === "string" ? payload.message : "This tool is disabled by organization policy.",
+            typeof payload.disabledBy === "string" ? payload.disabledBy : null,
+            typeof payload.disabledAt === "string" ? payload.disabledAt : null,
+          );
+        }
         const requestError = getRequestError(payload, response, `Failed to run MCP tool (${response.status}).`);
         throw new ExternalMcpToolRunError(
           requestError.message,
@@ -296,12 +465,13 @@ export function useRunMcpConnectionTool(connectionId: string) {
         referenceId: payload.referenceId,
         durationMs: payload.durationMs,
         result: payload.result,
-        // A missing or unparseable inspection must not fail a tool run that
-        // succeeded (for example across a den-api/den-web deploy skew); the
-        // runner simply renders without the inspector panel.
         inspection: parseToolCallInspection(payload.inspection),
       };
     },
+    onSettled: () => Promise.all([
+      queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.all }),
+      queryClient.invalidateQueries({ queryKey: libraryQueryKeys.items }),
+    ]),
   });
 }
 
@@ -324,6 +494,18 @@ export class McpOAuthConfigurationRequiredError extends McpOAuthStartError {
     super(message, details);
     this.name = "McpOAuthConfigurationRequiredError";
   }
+}
+
+const MCP_OAUTH_START_UNREADABLE_MESSAGE =
+  "OpenWork could not read the answer from its API when starting the sign-in. The browser blocked the response or the request never completed. Try again; if it keeps happening, tell your workspace admin the time of this attempt.";
+
+function mcpOAuthStartUnreadableError(error: unknown): McpOAuthStartError {
+  const browserError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return new McpOAuthStartError(MCP_OAUTH_START_UNREADABLE_MESSAGE, {
+    httpStatus: "unavailable",
+    errorCode: "response_unreadable",
+    responseJson: JSON.stringify({ error: "response_unreadable", browserError }, null, 2),
+  });
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -352,6 +534,7 @@ function mcpOAuthStartDebugDetails(payload: unknown, httpStatus: number): McpAut
   return {
     httpStatus,
     ...(errorCode ? { errorCode } : {}),
+    ...(diagnostic?.code ? { diagnosticCode: diagnostic.code } : {}),
     ...(redirectUri ? { redirectUri } : {}),
     ...(clientMetadataUrl ? { clientMetadataUrl } : {}),
     ...(diagnostic?.referenceId ? { diagnosticReference: diagnostic.referenceId } : {}),
@@ -471,6 +654,7 @@ async function fetchConnections(scope: ExternalMcpConnectionScope, orgId: string
     requiredBy: parseRequiredBy(connection.requiredBy),
     identityManagedBy: parseRequiredBy(connection.identityManagedBy),
     updatedAt: typeof connection.updatedAt === "string" ? connection.updatedAt : null,
+    exposeDirectly: connection.exposeDirectly === true,
     ...(typeof connection.createdByName === "string" || connection.createdByName === null ? { createdByName: connection.createdByName } : {}),
     ...(typeof connection.needsReconnect === "boolean" ? { needsReconnect: connection.needsReconnect } : {}),
     ...(connection.credentialHealth === "unknown" || connection.credentialHealth === "ready" || connection.credentialHealth === "reconnect_required"
@@ -489,17 +673,20 @@ async function fetchConnections(scope: ExternalMcpConnectionScope, orgId: string
   }));
 }
 
-export function useMcpConnections(scope: ExternalMcpConnectionScope = "manageable") {
-  const { orgId } = useOrgDashboard();
-  return useQuery({
-    enabled: Boolean(orgId),
+export function mcpConnectionsQueryOptions(orgId: string | null, scope: ExternalMcpConnectionScope) {
+  return queryOptions({
     queryKey: mcpConnectionQueryKeys.list(orgId, scope),
     queryFn: () => fetchConnections(scope, requireOrgId(orgId)),
   });
 }
 
-export function useMcpConnectionPresets() {
-  return useQuery({
+export function useMcpConnections(scope: ExternalMcpConnectionScope = "manageable", options: { refetchOnMount?: "always"; enabled?: boolean } = {}) {
+  const { orgId } = useOrgDashboard();
+  return useQuery({ ...mcpConnectionsQueryOptions(orgId, scope), ...options, enabled: Boolean(orgId) && options.enabled !== false });
+}
+
+export function mcpConnectionPresetsQueryOptions() {
+  return queryOptions({
     queryKey: mcpConnectionQueryKeys.presets(),
     queryFn: async (): Promise<ExternalMcpPreset[]> => {
       const { response, payload } = await requestJson("/v1/mcp-connections/presets", {}, 15000);
@@ -509,7 +696,13 @@ export function useMcpConnectionPresets() {
       const record = payload as { presets?: ExternalMcpPreset[] };
       return record.presets ?? [];
     },
+    staleTime: Infinity,
+    gcTime: Infinity,
   });
+}
+
+export function useMcpConnectionPresets() {
+  return useQuery(mcpConnectionPresetsQueryOptions());
 }
 
 export type McpConnectionAccessInput = {
@@ -518,16 +711,22 @@ export type McpConnectionAccessInput = {
   teamIds: string[];
 };
 
+export type McpRequestHeaderInput = { name: string; value: string };
+
 export type CreateMcpConnectionInput = {
   name: string;
   url: string;
   authType: ExternalMcpAuthType;
   credentialMode: ExternalMcpCredentialMode;
+  exposeDirectly?: boolean;
   apiKey?: string;
+  apiKeyAuthScheme?: ExternalMcpApiKeyAuthScheme;
+  requestHeaders?: McpRequestHeaderInput[];
   oauthClient?: {
     clientId: string;
     clientSecret?: string;
   };
+  manualOAuthEndpoints?: { authorizationEndpoint: string; tokenEndpoint: string } | null;
   authorizationServerIssuer?: string | null;
   requestedScopes?: string[];
   access: McpConnectionAccessInput;
@@ -550,13 +749,17 @@ export type UpdateMcpConnectionInput = {
   url: string;
   authType: ExternalMcpAuthType;
   credentialMode: ExternalMcpCredentialMode;
+  exposeDirectly: boolean;
   apiKey?: string;
+  apiKeyAuthScheme?: ExternalMcpApiKeyAuthScheme;
   oauthClient?: {
     clientId: string;
     clientSecret?: string;
   };
+  manualOAuthEndpoints?: { authorizationEndpoint: string; tokenEndpoint: string } | null;
   authorizationServerIssuer?: string | null;
   requestedScopes?: string[];
+  requestSelectedScopesOnly?: boolean;
   access: McpConnectionAccessInput;
 };
 
@@ -572,11 +775,6 @@ export type McpConnectionResolution = {
   };
 };
 
-/**
- * Smart resolution for the add-connection flow: sends whatever the admin
- * typed (URL, bare host, or product name) and gets back a matched preset or
- * a probed endpoint with its requirements discovery inline.
- */
 export function useResolveMcpConnection() {
   const { orgId } = useOrgDashboard();
   return useMutation({
@@ -600,21 +798,54 @@ export function useResolveMcpConnection() {
 
 export function useDiscoverMcpConnectionRequirements() {
   const { orgId } = useOrgDashboard();
-  return useMutation({
-    mutationFn: async (url: string): Promise<McpRequirementsDiscovery> => {
-      const { response, payload } = await requestJson(
-        "/v1/mcp-connections/discover",
-        {
-          method: "POST",
-          headers: getOrgScopeHeaders(requireOrgId(orgId)),
-          body: JSON.stringify({ url }),
-        },
-        20000,
-      );
-      if (!response.ok) {
-        throw getRequestError(payload, response, `Failed to discover MCP requirements (${response.status}).`);
+  return useSensitiveMcpAction(orgId, {
+    replacePending: true,
+    mutationFn: async (input: string | {
+      url: string;
+      requestHeaders?: McpRequestHeaderInput[];
+      signal?: AbortSignal;
+      onCheck?: (check: DiscoveryCheck) => void;
+    }): Promise<McpRequirementsDiscovery> => {
+      const { url, requestHeaders, signal, onCheck } = typeof input === "string"
+        ? { url: input, requestHeaders: undefined, signal: undefined, onCheck: undefined }
+        : input;
+      const controller = new AbortController();
+      const abort = () => controller.abort(signal?.reason);
+      if (signal?.aborted) abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+      const deadline = setTimeout(() => controller.abort(), 20000);
+      try {
+        if (onCheck) {
+          const response = await requestResponse("/v1/mcp-connections/discover/stream", {
+            method: "POST",
+            headers: { ...getOrgScopeHeaders(requireOrgId(orgId)), Accept: "text/event-stream" },
+            body: JSON.stringify(requestHeaders?.length ? { url, requestHeaders } : { url }),
+            signal: controller.signal,
+          });
+          if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
+            return await readDiscoveryStream(response.body, onCheck, controller.signal);
+          }
+          if (response.status !== 404) throw new Error(DISCOVERY_STREAM_ERROR);
+          await response.body?.cancel();
+        }
+        const { response, payload } = await requestJson(
+          "/v1/mcp-connections/discover",
+          {
+            method: "POST",
+            headers: getOrgScopeHeaders(requireOrgId(orgId)),
+            body: JSON.stringify(requestHeaders?.length ? { url, requestHeaders } : { url }),
+            signal: controller.signal,
+          },
+          20000,
+        );
+        if (!response.ok) {
+          throw getRequestError(payload, response, `Failed to discover MCP requirements (${response.status}).`);
+        }
+        return payload as McpRequirementsDiscovery;
+      } finally {
+        clearTimeout(deadline);
+        signal?.removeEventListener("abort", abort);
       }
-      return payload as McpRequirementsDiscovery;
     },
   });
 }
@@ -628,7 +859,7 @@ export function useCreateMcpConnection() {
   const queryClient = useQueryClient();
   const { orgId, runReauthableAction } = useOrgDashboard();
 
-  return useMutation({
+  return useSensitiveMcpAction(orgId, {
     mutationFn: async (input: CreateMcpConnectionInput): Promise<CreatedMcpConnection> => {
       let created: CreatedMcpConnection | null = null;
       await runReauthableAction("create-mcp-connection", async () => {
@@ -655,7 +886,7 @@ export function useCreateNativeProviderConnection() {
   const queryClient = useQueryClient();
   const { orgId, runReauthableAction } = useOrgDashboard();
 
-  return useMutation({
+  return useSensitiveMcpAction(orgId, {
     mutationFn: async (input: CreateNativeProviderConnectionInput): Promise<CreatedMcpConnection> => {
       let created: CreatedMcpConnection | null = null;
       await runReauthableAction("create-mcp-connection", async () => {
@@ -686,7 +917,7 @@ export function useUpdateMcpConnection() {
   const queryClient = useQueryClient();
   const { orgId, runReauthableAction } = useOrgDashboard();
 
-  return useMutation({
+  return useSensitiveMcpAction(orgId, {
     mutationFn: async (input: UpdateMcpConnectionInput): Promise<UpdatedMcpConnection> => {
       let updated: UpdatedMcpConnection | null = null;
       await runReauthableAction("update-mcp-connection", async () => {
@@ -784,13 +1015,23 @@ export function useReplaceMcpConnectionAccess() {
 export function useStartMcpConnectionOAuth() {
   const { orgId } = useOrgDashboard();
 
-  return useMutation({
+  return useSensitiveMcpAction(orgId, {
+    authorizationId: (connectionId) => connectionId,
     mutationFn: async (connectionId: string): Promise<{ status: "connected" | "needs_auth"; authorizeUrl: string | null }> => {
-      const { response, payload } = await requestJson(
-        `/v1/mcp-connections/${encodeURIComponent(connectionId)}/connect/start`,
-        { headers: getOrgScopeHeaders(requireOrgId(orgId)) },
-        20000,
-      );
+      let response: Response;
+      let payload: unknown;
+      try {
+        ({ response, payload } = await requestJson(
+          `/v1/mcp-connections/${encodeURIComponent(connectionId)}/connect/start`,
+          { headers: getOrgScopeHeaders(requireOrgId(orgId)) },
+          20000,
+        ));
+      } catch (error) {
+        if (isReauthRequiredError(error) || error instanceof DenRequestTimeoutError || error instanceof DenRequestCanceledError) {
+          throw error;
+        }
+        throw mcpOAuthStartUnreadableError(error);
+      }
       if (!response.ok) {
         const details = mcpOAuthStartDebugDetails(payload, response.status);
         const requestError = getRequestError(payload, response, `Failed to start OAuth (${response.status}).`);
@@ -804,6 +1045,26 @@ export function useStartMcpConnectionOAuth() {
       }
       return payload as { status: "connected" | "needs_auth"; authorizeUrl: string | null };
     },
+  });
+}
+
+export function useSaveMyMcpCredential() {
+  const queryClient = useQueryClient();
+  const { orgId } = useOrgDashboard();
+
+  return useSensitiveMcpAction(orgId, {
+    mutationFn: async (input: { connectionId: string; apiKey: string }): Promise<void> => {
+      const response = await requestJson(
+        `/v1/mcp-connections/${encodeURIComponent(input.connectionId)}/my-credential`,
+        { method: "PUT", headers: getOrgScopeHeaders(requireOrgId(orgId)), body: JSON.stringify({ apiKey: input.apiKey }) },
+        15000,
+      ).then(({ response }) => response, () => null);
+      if (!response?.ok) throw new Error(memberApiKeyFailureMessage(response?.status));
+    },
+    onSuccess: () => Promise.all([
+      queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.all }),
+      queryClient.invalidateQueries({ queryKey: libraryQueryKeys.items }),
+    ]),
   });
 }
 
@@ -826,9 +1087,10 @@ export function useDisconnectMyProviderAccount() {
       }
       return connection.id;
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.all });
-    },
+    onSuccess: () => Promise.all([
+      queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.all }),
+      queryClient.invalidateQueries({ queryKey: libraryQueryKeys.items }),
+    ]),
   });
 }
 
@@ -923,16 +1185,11 @@ function parseNativeProviderClient(payload: unknown): NativeProviderClient {
   return { providerId, configured, clientId, tenantId, features, scopes, redirectUri };
 }
 
-/**
- * Native providers are configured with an org OAuth
- * client instead of a server URL. Saving one makes the provider appear in
- * the usable connections list for every granted member.
- */
 export function useSaveNativeProviderClient() {
   const queryClient = useQueryClient();
   const { orgId, runReauthableAction } = useOrgDashboard();
 
-  return useMutation({
+  return useSensitiveMcpAction(orgId, {
     mutationFn: async (input: SaveNativeProviderClientInput): Promise<void> => {
       await runReauthableAction("save-native-oauth-client", async () => {
         const clientId = input.clientId?.trim();
@@ -991,182 +1248,62 @@ export function useNativeProviderClient(providerId: string, enabled: boolean) {
   });
 }
 
-export type TelegramConnection = {
+export type GoogleApiCheckItem = {
   id: string;
-  status: "active" | "error";
-  connected: boolean;
-  bot: { id: string; username: string | null; displayName: string };
-  worker: { id: string; name: string; status: string };
-  webhook: { registered: boolean; lastReceivedAt: string | null; lastError: string | null };
-  pairing: {
-    paired: boolean;
-    chat: { username: string | null; firstName: string | null; pairedAt: string } | null;
-  };
-  createdAt: string;
-  updatedAt: string;
+  name: string;
+  features: string[];
+  status: "enabled" | "disabled" | "unknown";
+  enableUrl: string | null;
+  detail: string | null;
 };
+export type GoogleApiCheck = { checked: boolean; apis: GoogleApiCheckItem[] };
 
-export type TelegramPairing = {
-  url: string;
-  code: string;
-  expiresAt: string;
-};
-
-function requiredString(record: Record<string, unknown>, key: string): string {
-  const value = record[key];
-  if (typeof value !== "string") throw new Error("Telegram connection response was incomplete.");
-  return value;
-}
-
-function nullableString(record: Record<string, unknown>, key: string): string | null {
-  const value = record[key];
-  if (typeof value !== "string" && value !== null) throw new Error("Telegram connection response was incomplete.");
-  return value;
-}
-
-function parseTelegramConnectionValue(value: unknown): TelegramConnection {
-  if (!isRecord(value) || !isRecord(value.bot) || !isRecord(value.worker) || !isRecord(value.webhook) || !isRecord(value.pairing)) {
-    throw new Error("Telegram connection response was incomplete.");
+function parseGoogleApiCheck(payload: unknown): GoogleApiCheck {
+  if (!isRecord(payload) || typeof payload.checked !== "boolean" || !Array.isArray(payload.apis)) {
+    throw new Error("Google API check response was incomplete.");
   }
-  const { bot, worker, webhook, pairing } = value;
-  const chat = pairing.chat;
-  if (
-    (value.status !== "active" && value.status !== "error")
-    || typeof value.connected !== "boolean"
-    || typeof webhook.registered !== "boolean"
-    || typeof pairing.paired !== "boolean"
-    || (chat !== null && !isRecord(chat))
-  ) {
-    throw new Error("Telegram connection response was incomplete.");
-  }
-  return {
-    id: requiredString(value, "id"),
-    status: value.status,
-    connected: value.connected,
-    bot: {
-      id: requiredString(bot, "id"),
-      username: nullableString(bot, "username"),
-      displayName: requiredString(bot, "displayName"),
-    },
-    worker: {
-      id: requiredString(worker, "id"),
-      name: requiredString(worker, "name"),
-      status: requiredString(worker, "status"),
-    },
-    webhook: {
-      registered: webhook.registered,
-      lastReceivedAt: nullableString(webhook, "lastReceivedAt"),
-      lastError: nullableString(webhook, "lastError"),
-    },
-    pairing: {
-      paired: pairing.paired,
-      chat: chat === null ? null : {
-        username: nullableString(chat, "username"),
-        firstName: nullableString(chat, "firstName"),
-        pairedAt: requiredString(chat, "pairedAt"),
-      },
-    },
-    createdAt: requiredString(value, "createdAt"),
-    updatedAt: requiredString(value, "updatedAt"),
-  };
-}
-
-function parseTelegramConnectionPayload(payload: unknown): TelegramConnection | null {
-  if (!isRecord(payload) || !("connection" in payload)) {
-    throw new Error("Telegram connection response was incomplete.");
-  }
-  return payload.connection === null ? null : parseTelegramConnectionValue(payload.connection);
-}
-
-export function useTelegramConnection(enabled: boolean) {
-  const { orgId, runReauthableAction } = useOrgDashboard();
-  return useQuery({
-    enabled: enabled && Boolean(orgId),
-    queryKey: mcpConnectionQueryKeys.telegram(orgId),
-    retry: false,
-    queryFn: async (): Promise<TelegramConnection | null> => {
-      let connection: TelegramConnection | null = null;
-      let loaded = false;
-      await runReauthableAction("load-telegram-connection", async () => {
-        const { response, payload } = await requestJson(
-          "/v1/telegram/connection",
-          { headers: getOrgScopeHeaders(requireOrgId(orgId)) },
-          15000,
-        );
-        if (!response.ok) throw getRequestError(payload, response, `Failed to load Telegram (${response.status}).`);
-        connection = parseTelegramConnectionPayload(payload);
-        loaded = true;
-      });
-      if (!loaded) throw new Error("Telegram connection response was incomplete.");
-      return connection;
-    },
+  const apis = payload.apis.map((api): GoogleApiCheckItem => {
+    if (
+      !isRecord(api)
+      || typeof api.id !== "string"
+      || typeof api.name !== "string"
+      || !isStringArray(api.features)
+      || (api.status !== "enabled" && api.status !== "disabled" && api.status !== "unknown")
+      || (typeof api.enableUrl !== "string" && api.enableUrl !== null)
+      || (typeof api.detail !== "string" && api.detail !== null)
+    ) {
+      throw new Error("Google API check response was incomplete.");
+    }
+    return { id: api.id, name: api.name, features: api.features, status: api.status, enableUrl: api.enableUrl, detail: api.detail };
   });
+  return { checked: payload.checked, apis };
 }
 
-export function useSaveTelegramConnection() {
-  const queryClient = useQueryClient();
+export function useGoogleApiCheck(providerId: string) {
   const { orgId, runReauthableAction } = useOrgDashboard();
-  return useMutation({
-    mutationFn: async (input: { botToken: string; workerId: string }): Promise<TelegramConnection> => {
-      let connection: TelegramConnection | null = null;
-      await runReauthableAction("save-telegram-connection", async () => {
+
+  return useQuery({
+    enabled: false,
+    queryKey: mcpConnectionQueryKeys.googleApiCheck(orgId, providerId),
+    retry: false,
+    queryFn: async (): Promise<GoogleApiCheck> => {
+      let result: GoogleApiCheck | null = null;
+      await runReauthableAction("check-google-apis", async () => {
         const { response, payload } = await requestJson(
-          "/v1/telegram/connection",
-          { method: "PUT", headers: getOrgScopeHeaders(requireOrgId(orgId)), body: JSON.stringify(input) },
+          `/v1/oauth-providers/${encodeURIComponent(providerId)}/api-check`,
+          { headers: getOrgScopeHeaders(requireOrgId(orgId)) },
           30000,
         );
-        if (!response.ok) throw getRequestError(payload, response, `Failed to connect Telegram (${response.status}).`);
-        connection = parseTelegramConnectionPayload(payload);
+        if (!response.ok) {
+          throw getRequestError(payload, response, `Failed to check Google APIs (${response.status}).`);
+        }
+        result = parseGoogleApiCheck(payload);
       });
-      if (!connection) throw new Error("Telegram connection response was incomplete.");
-      return connection;
+      if (!result) {
+        throw new Error("Google API check response was incomplete.");
+      }
+      return result;
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.telegram(orgId) }),
-  });
-}
-
-export function useCreateTelegramPairing() {
-  const queryClient = useQueryClient();
-  const { orgId, runReauthableAction } = useOrgDashboard();
-  return useMutation({
-    mutationFn: async (): Promise<TelegramPairing> => {
-      let pairing: TelegramPairing | null = null;
-      await runReauthableAction("create-telegram-pairing", async () => {
-        const { response, payload } = await requestJson(
-          "/v1/telegram/connection/pairing",
-          { method: "POST", headers: getOrgScopeHeaders(requireOrgId(orgId)), body: JSON.stringify({}) },
-          15000,
-        );
-        if (!response.ok) throw getRequestError(payload, response, `Failed to create Telegram pairing (${response.status}).`);
-        if (!isRecord(payload) || !isRecord(payload.pairing)) throw new Error("Telegram pairing response was incomplete.");
-        pairing = {
-          url: requiredString(payload.pairing, "url"),
-          code: requiredString(payload.pairing, "code"),
-          expiresAt: requiredString(payload.pairing, "expiresAt"),
-        };
-      });
-      if (!pairing) throw new Error("Telegram pairing response was incomplete.");
-      return pairing;
-    },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.telegram(orgId) }),
-  });
-}
-
-export function useDeleteTelegramConnection() {
-  const queryClient = useQueryClient();
-  const { orgId, runReauthableAction } = useOrgDashboard();
-  return useMutation({
-    mutationFn: async (): Promise<void> => {
-      await runReauthableAction("delete-telegram-connection", async () => {
-        const { response, payload } = await requestJson(
-          "/v1/telegram/connection",
-          { method: "DELETE", headers: getOrgScopeHeaders(requireOrgId(orgId)) },
-          20000,
-        );
-        if (!response.ok) throw getRequestError(payload, response, `Failed to disconnect Telegram (${response.status}).`);
-      });
-    },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: mcpConnectionQueryKeys.telegram(orgId) }),
   });
 }
 

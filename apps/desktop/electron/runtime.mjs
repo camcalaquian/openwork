@@ -1,3 +1,4 @@
+import { startupPhase, withStartupPhase } from "./startup-log.mjs";
 import { randomUUID, X509Certificate } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
@@ -8,7 +9,17 @@ import path from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { pathToFileURL } from "node:url";
-import { desktopBootstrapPath, openworkEnvStorePath, openworkServerConfigPath, resolveWorkspaceOpencodeConfigPath } from "@openwork/paths";
+import {
+  deleteEnv,
+  desktopBootstrapPath,
+  envKey,
+  mergeEnv,
+  normalizeWorkspaceRootPath,
+  openworkEnvStorePath,
+  openworkServerConfigPath,
+  resolveWorkspaceOpencodeConfigPath,
+  setEnv,
+} from "@openwork/paths";
 import {
   dedupeCertificates,
   resolveSystemCaBundle,
@@ -27,8 +38,112 @@ const MAX_CHAIN_REPAIR_ORIGINS = 3;
 const CHAIN_REPAIR_TOTAL_TIMEOUT_MS = 20000;
 const CHAIN_REPAIR_SOCKET_TIMEOUT_MS = 8000;
 const CHAIN_REPAIR_FETCH_TIMEOUT_MS = 8000;
+const CERTIFICATE_VERIFY_USE_CHROMIUM = -3;
+const CERTIFICATE_VERIFY_OK = 0;
+const ERR_CERT_AUTHORITY_INVALID = -202;
+const MAX_CERTIFICATE_CHAIN_LENGTH = 10;
+const PEM_CERTIFICATE_PATTERN = /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g;
 /** @type {Map<string, X509Certificate | null>} */
 const chainRepairRootCache = new Map();
+
+/** @param {unknown} value */
+function parsePemCertificates(value) {
+  return String(value ?? "").match(PEM_CERTIFICATE_PATTERN) ?? [];
+}
+
+/** @param {string} value */
+function parseCertificate(value) {
+  try {
+    return new X509Certificate(value);
+  } catch {
+    return null;
+  }
+}
+
+/** @param {X509Certificate} certificate */
+function certificateIsCurrent(certificate, now = Date.now()) {
+  const validFrom = Date.parse(certificate.validFrom);
+  const validTo = Date.parse(certificate.validTo);
+  return Number.isFinite(validFrom) && Number.isFinite(validTo) && validFrom <= now && now <= validTo;
+}
+
+/** @param {X509Certificate} certificate @param {string | undefined} hostname */
+function certificateMatchesHostname(certificate, hostname) {
+  const value = String(hostname ?? "").trim();
+  if (!value) return false;
+  try {
+    return net.isIP(value) ? certificate.checkIP(value) !== undefined : certificate.checkHost(value) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** @param {X509Certificate} certificate */
+function certificateAllowsTlsServerAuthentication(certificate) {
+  return certificate.keyUsage?.some((usage) =>
+    usage === "1.3.6.1.5.5.7.3.1" || /server ?auth/i.test(usage)
+  ) === true;
+}
+
+/**
+ * @typedef {Object} ElectronCertificate
+ * @property {string} data
+ * @property {ElectronCertificate} [issuerCert]
+ */
+
+/** @param {ElectronCertificate | undefined} certificate */
+function presentedCertificateChain(certificate) {
+  const chain = [];
+  const seen = new Set();
+  let current = certificate;
+  while (current) {
+    if (chain.length >= MAX_CERTIFICATE_CHAIN_LENGTH || typeof current.data !== "string") return null;
+    const parsed = parseCertificate(current.data);
+    if (!parsed) return null;
+    const key = parsed.raw.toString("base64");
+    if (seen.has(key)) return null;
+    seen.add(key);
+    chain.push(parsed);
+    current = current.issuerCert;
+  }
+  return chain;
+}
+
+/** @param {ElectronCertificate | undefined} certificate @param {string | undefined} hostname @param {X509Certificate[]} trustedAnchors */
+function chainEndsAtTrustedAnchor(certificate, hostname, trustedAnchors) {
+  const chain = presentedCertificateChain(certificate);
+  if (!chain || chain.length === 0 || chain.some((entry) => !certificateIsCurrent(entry))) return false;
+  if (!certificateAllowsTlsServerAuthentication(chain[0])) return false;
+  if (!certificateMatchesHostname(chain[0], hostname)) return false;
+  for (let index = 0; index < chain.length - 1; index += 1) {
+    if (chain[index + 1].ca !== true) return false;
+    if (!chain[index].checkIssued(chain[index + 1]) || !chain[index].verify(chain[index + 1].publicKey)) return false;
+  }
+  const terminal = chain.at(-1);
+  if (!terminal) return false;
+  return trustedAnchors.some((anchor) =>
+    anchor.ca === true && terminal.checkIssued(anchor) && terminal.verify(anchor.publicKey)
+  );
+}
+
+/**
+ * @param {string[]} trustedCertificates
+ * @returns {(request: { verificationResult?: string, errorCode?: number, hostname?: string, certificate?: ElectronCertificate }, callback: (result: number) => void) => void}
+ */
+export function createSystemCaCertificateVerifyProc(trustedCertificates) {
+  const trustedAnchors = trustedCertificates.map(parseCertificate).filter((certificate) => certificate !== null);
+  return (request, callback) => {
+    const authorityInvalid = request.verificationResult
+      ? request.verificationResult === "net::ERR_CERT_AUTHORITY_INVALID"
+        && (request.errorCode === undefined || request.errorCode === ERR_CERT_AUTHORITY_INVALID)
+      : request.errorCode === ERR_CERT_AUTHORITY_INVALID;
+    if (authorityInvalid && chainEndsAtTrustedAnchor(request.certificate, request.hostname, trustedAnchors)) {
+      callback(CERTIFICATE_VERIFY_OK);
+      return;
+    }
+    callback(CERTIFICATE_VERIFY_USE_CHROMIUM);
+  };
+}
 
 function truncateOutput(value, limit = 8000) {
   const text = String(value ?? "");
@@ -40,30 +155,154 @@ function appendOutput(state, key, chunk) {
   state[key] = truncateOutput(next);
 }
 
-function normalizeWorkspaceKey(value) {
-  const trimmed = String(value ?? "").trim();
-  if (!trimmed) return "";
-  return path.resolve(trimmed).replace(/\\/g, "/").toLowerCase();
+function normalizeWorkspaceKey(value, platform = process.platform) {
+  try {
+    const normalized = normalizeWorkspaceRootPath(value, { platform });
+    if (!normalized) return "";
+    const paths = platform === "win32" ? path.win32 : path;
+    return paths.resolve(normalized).replace(/\\/g, "/").toLowerCase();
+  } catch {
+    return "";
+  }
 }
 
-export function prioritizeWorkspacePaths(preferredPath, workspacePaths = []) {
-  const preferred = String(preferredPath ?? "").trim();
+function normalizeServerCredentials(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const clientToken = typeof value.clientToken === "string" && value.clientToken.trim()
+    ? value.clientToken
+    : null;
+  const hostToken = typeof value.hostToken === "string" && value.hostToken.trim()
+    ? value.hostToken
+    : null;
+  if (!clientToken || !hostToken) return null;
+  return {
+    clientToken,
+    hostToken,
+    ownerToken: typeof value.ownerToken === "string" && value.ownerToken.trim()
+      ? value.ownerToken
+      : null,
+    updatedAt: typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt)
+      ? value.updatedAt
+      : 0,
+  };
+}
+
+export function migrateOpenworkServerTokenStore(value) {
+  const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const sourceWorkspaces = source.workspaces && typeof source.workspaces === "object" && !Array.isArray(source.workspaces)
+    ? source.workspaces
+    : {};
+  const workspaceEntries = Object.entries(sourceWorkspaces);
+  const legacyCredentials = workspaceEntries
+    .flatMap(([workspaceKey, entry]) => {
+      const credentials = normalizeServerCredentials(entry);
+      return credentials ? [{ workspaceKey, credentials }] : [];
+    })
+    .sort((left, right) => {
+      const updatedAtDifference = right.credentials.updatedAt - left.credentials.updatedAt;
+      if (updatedAtDifference !== 0) return updatedAtDifference;
+      return left.workspaceKey < right.workspaceKey ? -1 : left.workspaceKey > right.workspaceKey ? 1 : 0;
+    })[0]?.credentials;
+  const credentials = normalizeServerCredentials(source.credentials) ?? legacyCredentials ?? {
+    clientToken: randomUUID(),
+    hostToken: randomUUID(),
+    ownerToken: null,
+    updatedAt: nowMs(),
+  };
+  return { version: 2, credentials };
+}
+
+export function prioritizeWorkspacePaths(preferredPath, workspacePaths = [], options = {}) {
+  const platform = options.platform ?? process.platform;
   const paths = [];
   const seen = new Set();
   const add = (value) => {
-    const workspacePath = String(value ?? "").trim();
-    const key = normalizeWorkspaceKey(workspacePath);
+    let workspacePath;
+    try {
+      workspacePath = normalizeWorkspaceRootPath(value, { platform });
+    } catch {
+      return;
+    }
+    const key = normalizeWorkspaceKey(workspacePath, platform);
     if (!workspacePath || !key || seen.has(key)) return;
     paths.push(workspacePath);
     seen.add(key);
   };
-  add(preferred);
+  add(preferredPath);
   for (const workspacePath of workspacePaths) add(workspacePath);
   return paths;
 }
 
+function workspaceInaccessibleError(workspacePath, cause) {
+  if (cause && typeof cause === "object" && cause.code === "workspace_inaccessible") return cause;
+  const error = new Error(`Workspace path is not accessible: ${workspacePath}`, { cause });
+  Object.defineProperties(error, {
+    code: { value: "workspace_inaccessible", enumerable: true },
+    workspacePath: { value: workspacePath, enumerable: true },
+  });
+  return error;
+}
+
+export async function prepareRuntimeWorkspaceRoot(projectDir, options = {}) {
+  const rawProjectDir = String(projectDir ?? "").trim();
+  try {
+    const workspaceRoot = normalizeWorkspaceRootPath(rawProjectDir, {
+      platform: options.platform ?? process.platform,
+    });
+    if (!workspaceRoot) throw new Error("projectDir is required");
+    await (options.mkdirImpl ?? mkdir)(workspaceRoot, { recursive: true });
+    if (typeof options.ensureConfig === "function") {
+      await options.ensureConfig(workspaceRoot);
+    }
+    return workspaceRoot;
+  } catch (error) {
+    throw workspaceInaccessibleError(rawProjectDir, error);
+  }
+}
+
 export function resolveOpenworkServerConfigPath(env = process.env) {
   return openworkServerConfigPath({ env });
+}
+
+/**
+ * Files any earlier OpenWork Desktop run leaves behind. If none exist when the
+ * app starts, this is a brand-new install, not an update.
+ * @param {{ userDataDir: string, serverConfigPath: string, env?: NodeJS.ProcessEnv }} input
+ * @returns {string[]}
+ */
+export function openworkInstallMarkerPaths({ userDataDir, serverConfigPath, env = process.env }) {
+  const serverDir = path.dirname(serverConfigPath);
+  const runtimeDb = env.OPENWORK_RUNTIME_DB?.trim() ? path.resolve(env.OPENWORK_RUNTIME_DB.trim()) : path.join(serverDir, "runtime.sqlite");
+  return [
+    serverConfigPath,
+    runtimeDb,
+    path.join(path.dirname(runtimeDb), "engine-v2-preview.json"),
+    env.OPENWORK_SERVER_TOKEN_STORE_PATH?.trim() ? path.resolve(env.OPENWORK_SERVER_TOKEN_STORE_PATH.trim()) : path.join(userDataDir, "openwork-server-tokens.json"),
+    env.OPENWORK_SERVER_STATE_PATH?.trim() ? path.resolve(env.OPENWORK_SERVER_STATE_PATH.trim()) : path.join(userDataDir, "openwork-server-state.json"),
+    path.join(userDataDir, "openwork-workspaces.json"),
+    path.join(userDataDir, "workspace-state.json"),
+    path.join(userDataDir, "app-recovery.v1.json"),
+  ];
+}
+
+/**
+ * Migrate existing v1 installs in the background by default, independently of
+ * Den rollout policy. Explicit local engine/migration overrides always win.
+ * @returns {boolean | undefined}
+ */
+export function resolveDesktopEngineAutoUpgrade(env = process.env) {
+  if (env.OPENWORK_ENGINE_V2_PREVIEW?.trim() || env.OPENWORK_ENGINE_AUTO_UPGRADE !== undefined) return undefined;
+  return true;
+}
+
+/**
+ * Fresh installs can select v2 immediately; existing profiles migrate safely.
+ * @param {{ markerPaths: string[], exists?: (filePath: string) => boolean, env?: NodeJS.ProcessEnv }} input
+ * @returns {"v2" | undefined}
+ */
+export function resolveFreshInstallEngine({ markerPaths, exists = existsSync, env = process.env }) {
+  if (env.OPENWORK_ENGINE_V2_PREVIEW?.trim()) return undefined;
+  return markerPaths.some((filePath) => exists(filePath)) ? undefined : "v2";
 }
 
 export function seedWorkspacePathsForEmbeddedServer(workspacePaths, serverConfigExists) {
@@ -78,12 +317,68 @@ export function selectStickyOpenworkPortWorkspace(requestedWorkspacePaths = [], 
   return "";
 }
 
+export function resolveEvalLocalServerDelayMs(env = process.env) {
+  const delayMs = Number(env.OPENWORK_EVAL_LOCAL_SERVER_DELAY_MS);
+  return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+}
+
+// Saved variables never replace inherited ones. On Windows a saved `PATH` is
+// the inherited `Path`, so names compare case-insensitively there.
+export function reconcileInjectedUserEnv({
+  processEnv,
+  inheritedEnv,
+  userEnv,
+  previouslyInjectedKeys = new Set(),
+  platform = process.platform,
+}) {
+  const opts = { platform };
+  const inheritedKey = (key) => envKey(inheritedEnv, key, opts);
+  for (const key of previouslyInjectedKeys) {
+    if (envKey(userEnv, key, opts) !== undefined) continue;
+    const inherited = inheritedKey(key);
+    if (inherited !== undefined) {
+      setEnv(processEnv, key, inheritedEnv[inherited], opts);
+    } else {
+      deleteEnv(processEnv, key, opts);
+    }
+  }
+
+  for (const [key, value] of Object.entries(userEnv)) {
+    if (inheritedKey(key) !== undefined) continue;
+    setEnv(processEnv, key, value, opts);
+  }
+
+  return new Set(Object.keys(userEnv).filter((key) => inheritedKey(key) === undefined));
+}
+
 export function commandMatchesPackagedSidecar(command, sidecarDirs = []) {
   const value = String(command ?? "");
   if (!sidecarDirs.some((dir) => String(dir ?? "").trim() && value.includes(dir))) {
     return false;
   }
   return /(?:^|[/\\])opencode[^/\\\s]*\s+serve\b/.test(value);
+}
+
+/**
+ * Sidecars from this bundle that no other live instance owns. Another instance
+ * of the same bundle (a second profile, or concurrent packaged smoke checks)
+ * spawns its engine as a direct child of its own main process; killing that
+ * engine fails its startup with "OpenWork server did not finish starting".
+ *
+ * @param {{ pid: number, ppid: number, command: string }[]} rows `ps` rows
+ * @param {{ sidecarDirs?: string[], appExecutables?: (string | undefined)[], selfPid?: number }} [options]
+ * @returns {number[]}
+ */
+export function orphanedPackagedSidecarPids(rows, { sidecarDirs = [], appExecutables = [], selfPid } = {}) {
+  const executables = appExecutables.map((value) => String(value ?? "").trim()).filter(Boolean);
+  const isAppInstance = (command) =>
+    executables.some((executable) => command === executable || command.startsWith(`${executable} `));
+  const liveInstances = new Set(
+    rows.filter((row) => row.pid !== selfPid && isAppInstance(row.command)).map((row) => row.pid),
+  );
+  return rows
+    .filter((row) => commandMatchesPackagedSidecar(row.command, sidecarDirs) && !liveInstances.has(row.ppid))
+    .map((row) => row.pid);
 }
 
 export function embeddedServerImportUrl(embeddedPath) {
@@ -154,18 +449,30 @@ export function snapshotEngineState(state) {
   };
 }
 
+/**
+ * Where the in-process openwork-server persists its structured log. Packaged
+ * apps have no visible stdout, so without this file every engine rollover
+ * reason and reload trigger is lost. An explicit OPENWORK_SERVER_LOG_FILE wins.
+ */
+export function resolveOpenworkServerLogFile(userDataDir, env = process.env) {
+  const explicit = String(env.OPENWORK_SERVER_LOG_FILE ?? "").trim();
+  if (explicit) return explicit;
+  return path.join(userDataDir, "logs", "openwork-server.log");
+}
+
 function createOpenworkServerState() {
   return {
     child: null,
     childExited: true,
     inProcess: false,
-    remoteAccessEnabled: false,
+    logFilePath: null,
+    // Monotonic per-start identity assigned by startOpenworkServerInner.
+    // Sticky ports and persisted tokens make the connection details identical
+    // across restarts, so clients need this to observe a new server lifetime.
+    generation: null,
     host: null,
     port: null,
     baseUrl: null,
-    connectUrl: null,
-    mdnsUrl: null,
-    lanUrl: null,
     clientToken: null,
     ownerToken: null,
     hostToken: null,
@@ -177,28 +484,76 @@ function createOpenworkServerState() {
   };
 }
 
-function snapshotOpenworkServerState(state) {
+export function snapshotOpenworkServerState(state) {
   const child = state.childExited ? null : state.child;
   const running = state.inProcess || Boolean(child && child.exitCode === null && !child.killed);
   return {
     running,
-    remoteAccessEnabled: state.remoteAccessEnabled,
+    generation: typeof state.generation === "number" ? state.generation : null,
     host: state.host,
     port: state.port,
     baseUrl: state.baseUrl,
-    connectUrl: state.connectUrl,
-    mdnsUrl: state.mdnsUrl,
-    lanUrl: state.lanUrl,
     clientToken: state.clientToken,
     ownerToken: state.ownerToken,
     hostToken: state.hostToken,
     managedOpencodeBinPath: state.managedOpencodeBinPath,
     managedOpencodeBinSource: state.managedOpencodeBinSource,
+    logFilePath: state.logFilePath ?? null,
     pid: child?.pid ?? null,
     lastStdout: state.lastStdout,
     lastStderr: state.lastStderr,
     managedOpencodeExecution: state.managedOpencodeExecution,
   };
+}
+
+/**
+ * Decide whether an engineStart request keeps the running embedded server.
+ *
+ * The engine is multi-instance: it boots a per-directory instance on demand,
+ * so a request for a different workspace retargets the running runtime
+ * instead of restarting it. A restart here would abort every in-flight run,
+ * including sessions still working in the workspace being left. Only an
+ * explicit forceRestart gives up the running server.
+ */
+export function resolveOpenworkServerReuse({
+  forceRestart,
+  inProcess,
+  lifecycleState,
+  currentProjectDir,
+  requestedProjectDir,
+  platform,
+}) {
+  if (forceRestart === true) return { reuse: false, retarget: false };
+  if (inProcess !== true || lifecycleState !== "healthy") return { reuse: false, retarget: false };
+  const retarget =
+    normalizeWorkspaceKey(currentProjectDir, platform) !== normalizeWorkspaceKey(requestedProjectDir, platform);
+  return { reuse: true, retarget };
+}
+
+/**
+ * A failed server start must not leave the state objects describing the
+ * runtime it already stopped: snapshotOpenworkServerState would report
+ * running:true with a dead baseUrl and assertOpenworkServerReady would pass
+ * against it. Keeps accumulated output for diagnostics and the project dir so
+ * a retry via engineRestart still knows its workspace. The engine state only
+ * resets when this start owned the engine (manageOpencode) — an external
+ * engine keeps running regardless of the server's fate.
+ */
+export function resetRuntimeStatesAfterFailedServerStart(openworkServerStateRef, engineStateRef, options = {}) {
+  const serverStdout = openworkServerStateRef.lastStdout;
+  const serverStderr = openworkServerStateRef.lastStderr;
+  Object.assign(openworkServerStateRef, createOpenworkServerState());
+  openworkServerStateRef.lastStdout = serverStdout;
+  openworkServerStateRef.lastStderr = serverStderr;
+  if (options.manageOpencode === true) {
+    const engineStdout = engineStateRef.lastStdout;
+    const engineStderr = engineStateRef.lastStderr;
+    const projectDir = engineStateRef.projectDir;
+    Object.assign(engineStateRef, createEngineState());
+    engineStateRef.lastStdout = engineStdout;
+    engineStateRef.lastStderr = engineStderr;
+    engineStateRef.projectDir = projectDir;
+  }
 }
 
 function assertOpenworkServerReady(snapshot) {
@@ -232,50 +587,41 @@ async function readJsonFile(targetPath, fallback) {
   }
 }
 
-function selectLanAddress() {
-  const interfaces = os.networkInterfaces();
-  for (const entries of Object.values(interfaces)) {
-    for (const entry of entries ?? []) {
-      if (entry && entry.family === "IPv4" && entry.internal === false) {
-        return entry.address;
-      }
-    }
+function targetTriple(platform = process.platform, arch = process.arch) {
+  if (platform === "darwin") {
+    return arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
+  }
+  if (platform === "linux") {
+    return arch === "arm64" ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
+  }
+  if (platform === "win32") {
+    return arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
   }
   return null;
 }
 
-function buildConnectUrls(port) {
-  const hostname = os.hostname().trim();
-  const mdnsUrl = hostname ? `http://${hostname.replace(/\.local$/i, "")}.local:${port}` : null;
-  const lan = selectLanAddress();
-  const lanUrl = lan ? `http://${lan}:${port}` : null;
-  return {
-    connectUrl: lanUrl ?? mdnsUrl,
-    mdnsUrl,
-    lanUrl,
-  };
-}
-
-function targetTriple() {
-  if (process.platform === "darwin") {
-    return process.arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
-  }
-  if (process.platform === "linux") {
-    return process.arch === "arm64" ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
-  }
-  if (process.platform === "win32") {
-    return process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
-  }
-  return null;
-}
-
-function binaryFileNames(baseName) {
-  const ext = process.platform === "win32" ? ".exe" : "";
-  const triple = targetTriple();
+function binaryFileNames(baseName, platform = process.platform, arch = process.arch) {
+  const ext = platform === "win32" ? ".exe" : "";
+  const triple = targetTriple(platform, arch);
   return [
-    triple ? `${baseName}-${triple}${ext}` : null,
     `${baseName}${ext}`,
+    triple ? `${baseName}-${triple}${ext}` : null,
   ].filter(Boolean);
+}
+
+export function bundledEngineEnv(sidecarDirs, { required = false, platform = process.platform, arch = process.arch } = {}) {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {};
+  for (const [base, key] of [["opencode", "OPENWORK_OPENCODE_BIN"], ["opencode2", "OPENWORK_OPENCODE2_BIN"]]) {
+    const candidates = sidecarDirs.flatMap((directory) =>
+      binaryFileNames(base, platform, arch).map((name) => path.resolve(directory, name)));
+    const binary = candidates.find((candidate) => {
+      try { return statSync(candidate).isFile(); } catch { return false; }
+    });
+    if (binary) env[key] = binary;
+    else if (required) throw new Error(`Missing packaged engine ${base}. Checked: ${candidates.join(", ")}`);
+  }
+  return env;
 }
 
 function isDirectory(targetPath) {
@@ -331,7 +677,6 @@ function extraPathEntries() {
       path.join(home, ".bun", "bin"),
       path.join(home, ".cargo", "bin"),
       path.join(home, ".pyenv", "shims"),
-      path.join(home, ".local", "bin"),
     );
   }
 
@@ -347,7 +692,6 @@ function extraPathEntries() {
       path.join(home, ".bun", "bin"),
       path.join(home, ".cargo", "bin"),
       path.join(home, ".pyenv", "shims"),
-      path.join(home, ".local", "bin"),
     );
   }
 
@@ -361,10 +705,13 @@ function extraPathEntries() {
     );
   }
 
-  return candidates.filter((entry) => entry && isDirectory(entry));
+  // Tools installed while OpenWork is open (Claude Code's installer creates ~/.local/bin) are found without a
+  // restart only when their folder is already on PATH, so this one is listed before it exists.
+  return [...candidates.filter((entry) => entry && isDirectory(entry)), path.join(home, ".local", "bin")];
 }
 
-function enrichedPath(sidecarDirs, currentPath) {
+/** PATH with the folders tools are usually installed in, which an app started from the Finder or the Start menu lacks. */
+export function enrichedPath(sidecarDirs, currentPath) {
   const entries = [
     ...sidecarDirs.filter(isDirectory),
     ...extraPathEntries(),
@@ -424,18 +771,25 @@ async function fetchJson(url, options = {}, timeoutMs = 3000) {
   }
 }
 
-function resolveUserEnvFilePath() {
-  return openworkEnvStorePath();
+export function resolveUserEnvFilePath(env = process.env) {
+  return openworkEnvStorePath({ env });
 }
 
 const USER_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const USER_ENV_RESERVED_PREFIXES = ["OPENWORK_", "OPENCODE_"];
 
+// Windows reads `opencode_config` as OPENCODE_CONFIG, so reserved prefixes
+// match case-insensitively there.
+export function isReservedUserEnvKey(key, platform = process.platform) {
+  const name = platform === "win32" ? key.toUpperCase() : key;
+  return USER_ENV_RESERVED_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
 // Synchronous, best-effort; absent or malformed returns {}. Reserved prefixes
 // are stripped so a tampered file can never shadow OPENWORK_* / OPENCODE_*.
-function loadUserEnvFile() {
+function loadUserEnvFile(env = process.env) {
   try {
-    const raw = readFileSync(resolveUserEnvFilePath(), "utf8");
+    const raw = readFileSync(resolveUserEnvFilePath(env), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || !Array.isArray(parsed.variables)) return {};
     const out = {};
@@ -444,7 +798,7 @@ function loadUserEnvFile() {
       const { key, value } = entry;
       if (typeof key !== "string" || typeof value !== "string") continue;
       if (!USER_ENV_KEY_PATTERN.test(key)) continue;
-      if (USER_ENV_RESERVED_PREFIXES.some((p) => key.startsWith(p))) continue;
+      if (isReservedUserEnvKey(key)) continue;
       out[key] = value;
     }
     return out;
@@ -972,9 +1326,9 @@ async function repairIncompleteChains(options) {
 
 /**
  * @param {ResolveSystemCaEnvOptions} options
- * @returns {Promise<NodeJS.ProcessEnv>}
+ * @returns {Promise<{ childEnv: NodeJS.ProcessEnv, trustedCertificates: string[] }>}
  */
-export async function resolveSystemCaEnv({
+async function resolveSystemCa({
   tlsModule = tls,
   userDataDir,
   parentEnv = process.env,
@@ -989,7 +1343,12 @@ export async function resolveSystemCaEnv({
     if (typeof logInfo === "function") {
       logInfo("OpenWork runtime: NODE_EXTRA_CA_CERTS is already set; skipping system CA bundle export.");
     }
-    return {};
+    try {
+      const configuredPem = await readFile(String(env.NODE_EXTRA_CA_CERTS), "utf8");
+      return { childEnv: {}, trustedCertificates: parsePemCertificates(configuredPem) };
+    } catch {
+      return { childEnv: {}, trustedCertificates: [] };
+    }
   }
 
   try {
@@ -1027,7 +1386,7 @@ export async function resolveSystemCaEnv({
       repairedPems = [];
     }
     const certificates = dedupeCertificates([...bundle.certificates, ...repairedPems]);
-    if (certificates.length === 0) return {};
+    if (certificates.length === 0) return { childEnv: {}, trustedCertificates: bundle.certificates };
     if (typeof tlsModule?.getCACertificates === "function" && typeof tlsModule?.setDefaultCACertificates === "function") {
       try {
         const defaultCerts = tlsModule.getCACertificates("default");
@@ -1037,33 +1396,75 @@ export async function resolveSystemCaEnv({
       }
     }
     const pem = certificates.join("\n");
-    if (!pem) return {};
+    if (!pem) return { childEnv: {}, trustedCertificates: bundle.certificates };
     const bundlePath = path.join(userDataDir, "system-ca-bundle.pem");
     await mkdir(path.dirname(bundlePath), { recursive: true });
     await writeFile(bundlePath, `${pem}\n`, "utf8");
-    return { NODE_EXTRA_CA_CERTS: bundlePath };
+    return {
+      childEnv: { NODE_EXTRA_CA_CERTS: bundlePath },
+      trustedCertificates: bundle.certificates,
+    };
   } catch {
-    return {};
+    return { childEnv: {}, trustedCertificates: [] };
   }
+}
+
+export async function resolveSystemCaEnv(options) {
+  return (await resolveSystemCa(options)).childEnv;
 }
 
 /**
  * @param {NodeJS.ProcessEnv} [baseEnv]
  * @param {NodeJS.ProcessEnv} [caEnv]
  * @param {NodeJS.ProcessEnv} [extra]
+ * @param {NodeJS.Platform} [platform]
  * @returns {NodeJS.ProcessEnv}
  */
-export function mergeSystemCaChildEnv(baseEnv = {}, caEnv = {}, extra = {}) {
-  return {
-    ...baseEnv,
-    ...(Object.prototype.hasOwnProperty.call(baseEnv, "NODE_EXTRA_CA_CERTS") ? {} : caEnv),
-    ...extra,
-  };
+export function mergeSystemCaChildEnv(baseEnv = {}, caEnv = {}, extra = {}, platform = process.platform) {
+  const opts = { platform };
+  return mergeEnv([
+    baseEnv,
+    envKey(baseEnv, "NODE_EXTRA_CA_CERTS", opts) === undefined ? caEnv : {},
+    extra,
+  ], opts);
 }
 
-export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths }) {
+/** @param {unknown} raw @returns {string | undefined} */
+export function sandboxFeatureDenOrigin(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password || url.search || url.hash || !["/", "/api/den", "/api/den/"].includes(url.pathname)) return undefined;
+    const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) return undefined;
+    return url.origin;
+  } catch { return undefined; }
+}
+
+/** @returns {Promise<string | undefined>} */
+async function noConfiguredDenOrigin() { return undefined; }
+
+export function createRuntimeManager({
+  app,
+  desktopRoot,
+  listLocalWorkspacePaths,
+  trustedDenOrigin = noConfiguredDenOrigin,
+  onDesktopUpdateModeAnswered = async () => {},
+  engineSystemProxyEnv = undefined,
+  localManagedMcpVaultKey,
+  driveFileApproval = undefined,
+  anonymousInference = undefined,
+  workspaceMkdir = mkdir,
+  workspacePlatform = process.platform,
+}) {
+  const inheritedProcessEnv = { ...process.env };
+  let injectedUserEnvKeys = new Set();
   const engineState = createEngineState();
   const openworkServerState = createOpenworkServerState();
+  // Monotonic across this Electron process. Never reset with the server
+  // state: each successful server start must be observable as a new
+  // generation even when ports and tokens are reused.
+  let openworkServerGenerationCounter = 0;
 
   // Serialize engine lifecycle operations. Without this, concurrent renderer
   // invocations of engineStart/engineStop/engineRestart race: each call's
@@ -1087,23 +1488,36 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
   }
 
   const userDataDir = app.getPath("userData");
+  // Decided once, before this process writes any OpenWork state, so a server
+  // restart in the same session does not mistake its own files for an update.
+  const freshInstallEngine = resolveFreshInstallEngine({
+    markerPaths: openworkInstallMarkerPaths({ userDataDir, serverConfigPath: resolveOpenworkServerConfigPath(process.env) }),
+  });
   const sidecarDirs = [
     path.join(desktopRoot, "resources", "sidecars"),
     process.resourcesPath ? path.join(process.resourcesPath, "sidecars") : null,
     path.join(path.dirname(app.getPath("exe")), "sidecars"),
   ].filter(Boolean);
-  let systemCaEnvPromise = null;
+  let systemCaPromise = null;
 
-  function systemCaEnv() {
-    systemCaEnvPromise ??= resolveSystemCaEnv({ tlsModule: tls, userDataDir, parentEnv: process.env });
-    return systemCaEnvPromise;
+  function systemCa() {
+    systemCaPromise ??= withStartupPhase("ca.bundle", () => resolveSystemCa({
+      tlsModule: tls,
+      userDataDir,
+      parentEnv: mergeEnv([loadUserEnvFile(process.env), process.env]),
+    }));
+    return systemCaPromise;
   }
 
   function openworkServerTokenStorePath() {
+    const override = process.env.OPENWORK_SERVER_TOKEN_STORE_PATH?.trim();
+    if (override) return path.resolve(override);
     return path.join(userDataDir, "openwork-server-tokens.json");
   }
 
   function openworkServerStatePath() {
+    const override = process.env.OPENWORK_SERVER_STATE_PATH?.trim();
+    if (override) return path.resolve(override);
     return path.join(userDataDir, "openwork-server-state.json");
   }
 
@@ -1112,7 +1526,12 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
   }
 
   async function loadTokenStore() {
-    return readJsonFile(openworkServerTokenStorePath(), { version: 1, workspaces: {} });
+    const stored = await readJsonFile(openworkServerTokenStorePath(), { version: 1, workspaces: {} });
+    const migrated = migrateOpenworkServerTokenStore(stored);
+    if (JSON.stringify(stored) !== JSON.stringify(migrated)) {
+      await saveTokenStore(migrated);
+    }
+    return migrated;
   }
 
   async function saveTokenStore(store) {
@@ -1123,7 +1542,7 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
 
   async function loadPortState() {
     return readJsonFile(openworkServerStatePath(), {
-      version: 3,
+      version: 4,
       workspacePorts: {},
       preferredPort: null,
     });
@@ -1135,36 +1554,21 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     await writeFile(filePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
   }
 
-  async function loadOrCreateWorkspaceTokens(workspaceKey) {
+  async function loadServerCredentials() {
     const store = await loadTokenStore();
-    const normalized = normalizeWorkspaceKey(workspaceKey);
-    if (store.workspaces?.[normalized]) {
-      return store.workspaces[normalized];
-    }
-    const next = {
-      clientToken: randomUUID(),
-      hostToken: randomUUID(),
-      ownerToken: null,
-      updatedAt: nowMs(),
-    };
-    store.workspaces ??= {};
-    store.workspaces[normalized] = next;
-    await saveTokenStore(store);
-    return next;
+    return store.credentials;
   }
 
-  async function persistWorkspaceOwnerToken(workspaceKey, ownerToken) {
+  async function persistServerOwnerToken(ownerToken) {
     const store = await loadTokenStore();
-    const normalized = normalizeWorkspaceKey(workspaceKey);
-    if (!store.workspaces?.[normalized]) return;
-    store.workspaces[normalized].ownerToken = ownerToken;
-    store.workspaces[normalized].updatedAt = nowMs();
+    store.credentials.ownerToken = ownerToken;
+    store.credentials.updatedAt = nowMs();
     await saveTokenStore(store);
   }
 
   async function readPreferredOpenworkPort(workspaceKey) {
     const state = await loadPortState();
-    const normalized = normalizeWorkspaceKey(workspaceKey);
+    const normalized = normalizeWorkspaceKey(workspaceKey, workspacePlatform);
     if (normalized && state.workspacePorts?.[normalized]) {
       return state.workspacePorts[normalized];
     }
@@ -1173,8 +1577,8 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
 
   async function persistPreferredOpenworkPort(workspaceKey, port) {
     const state = await loadPortState();
-    const normalized = normalizeWorkspaceKey(workspaceKey);
-    state.version = 3;
+    const normalized = normalizeWorkspaceKey(workspaceKey, workspacePlatform);
+    state.version = 4;
     state.workspacePorts ??= {};
     if (normalized) {
       state.workspacePorts[normalized] = port;
@@ -1228,37 +1632,47 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     // User env is layered first so process.env + any caller overrides always
     // win. See apps/server/src/env-file.ts — all loaders must agree on path +
     // reserved-keys policy.
-    const baseEnv = {
-      ...loadUserEnvFile(),
-      ...process.env,
-      BUN_CONFIG_DNS_RESULT_ORDER: "verbatim",
-    };
-    const caEnv = Object.prototype.hasOwnProperty.call(baseEnv, "NODE_EXTRA_CA_CERTS") ? {} : await systemCaEnv();
+    const devPaths = process.env.OPENWORK_DEV_MODE === "1" && process.env.OPENWORK_DEV_SHARED_STATE !== "1"
+      ? await ensureDevModePaths()
+      : null;
+    const userEnvPathEnv = devPaths
+      ? mergeEnv([process.env, {
+          HOME: devPaths.homeDir,
+          USERPROFILE: devPaths.homeDir,
+          XDG_CONFIG_HOME: devPaths.xdgConfigHome,
+        }])
+      : process.env;
+    const userEnv = loadUserEnvFile(userEnvPathEnv);
+    injectedUserEnvKeys = reconcileInjectedUserEnv({
+      processEnv: process.env,
+      inheritedEnv: inheritedProcessEnv,
+      userEnv,
+      previouslyInjectedKeys: injectedUserEnvKeys,
+    });
+    // mergeEnv keeps one entry per Windows name, so a child never sees both a
+    // saved `PATH` and the inherited `Path` and picks one by spelling.
+    const baseEnv = mergeEnv([userEnv, process.env, { BUN_CONFIG_DNS_RESULT_ORDER: "verbatim" }]);
+    const caEnv = envKey(baseEnv, "NODE_EXTRA_CA_CERTS") === undefined ? (await systemCa()).childEnv : {};
     // Bun honors Node's NODE_EXTRA_CA_CERTS, so bundled Bun sidecars inherit
     // the exported OS trust store through the same child env variable.
     const env = mergeSystemCaChildEnv(baseEnv, caEnv, extra);
-    const pathKey =
-      Object.prototype.hasOwnProperty.call(env, "PATH") ||
-      !Object.prototype.hasOwnProperty.call(env, "Path")
-        ? "PATH"
-        : "Path";
+    const pathKey = envKey(env, "PATH") ?? "PATH";
     const pathEnv = enrichedPath(sidecarDirs, env[pathKey]);
     if (pathEnv) {
       env[pathKey] = pathEnv;
     }
-    if (process.env.OPENWORK_DEV_MODE === "1") {
-      const devPaths = await ensureDevModePaths();
-      env.OPENWORK_DEV_MODE = "1";
-      env.HOME = devPaths.homeDir;
-      env.USERPROFILE = devPaths.homeDir;
-      env.XDG_CONFIG_HOME = devPaths.xdgConfigHome;
-      env.XDG_DATA_HOME = devPaths.xdgDataHome;
-      env.XDG_CACHE_HOME = devPaths.xdgCacheHome;
-      env.XDG_STATE_HOME = devPaths.xdgStateHome;
-      env.OPENCODE_CONFIG_DIR = devPaths.opencodeConfigDir;
-      env.OPENCODE_TEST_HOME = devPaths.homeDir;
-    }
-    return env;
+    if (!devPaths) return env;
+    return mergeEnv([env, {
+      OPENWORK_DEV_MODE: "1",
+      HOME: devPaths.homeDir,
+      USERPROFILE: devPaths.homeDir,
+      XDG_CONFIG_HOME: devPaths.xdgConfigHome,
+      XDG_DATA_HOME: devPaths.xdgDataHome,
+      XDG_CACHE_HOME: devPaths.xdgCacheHome,
+      XDG_STATE_HOME: devPaths.xdgStateHome,
+      OPENCODE_CONFIG_DIR: devPaths.opencodeConfigDir,
+      OPENCODE_TEST_HOME: devPaths.homeDir,
+    }]);
   }
 
   function resolveBinaryInfo(baseName, extraPaths = []) {
@@ -1304,6 +1718,12 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
   }
 
   function resolveOpencodeBinary(opencodeBinPath) {
+    const end = startupPhase("engine.v1.resolve");
+    try { const result = resolveOpencodeBinaryInner(opencodeBinPath); end(); return result; }
+    catch (error) { end(true); throw error; }
+  }
+
+  function resolveOpencodeBinaryInner(opencodeBinPath) {
     const explicitPath = typeof opencodeBinPath === "string" ? opencodeBinPath.trim() : "";
     return explicitPath ? { path: explicitPath, source: "custom" } : resolveBinaryInfo("opencode");
   }
@@ -1400,61 +1820,6 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     };
   }
 
-  function engineDoctor(options = {}) {
-    const resolved = resolveOpencodeBinary(options?.opencodeBinPath);
-    if (!resolved?.path) {
-      return {
-        found: false,
-        inPath: false,
-        resolvedPath: null,
-        resolvedSource: null,
-        version: null,
-        supportsServe: false,
-        notes: ["OpenCode binary not found in bundled sidecars or PATH."],
-        serveHelpStatus: null,
-        serveHelpStdout: null,
-        serveHelpStderr: null,
-      };
-    }
-
-    const versionResult = spawnSync(resolved.path, ["--version"], { encoding: "utf8" });
-    const helpResult = spawnSync(resolved.path, ["serve", "--help"], { encoding: "utf8" });
-    const notes = [`Using ${resolved.source}: ${resolved.path}`];
-    if (versionResult.status !== 0) {
-      notes.push("OpenCode version probe failed.");
-    }
-    if (helpResult.status !== 0) {
-      notes.push("OpenCode serve --help probe failed.");
-    }
-
-    return {
-      found: true,
-      inPath: resolved.source === "path",
-      resolvedPath: resolved.path,
-      resolvedSource: resolved.source,
-      version: versionResult.stdout?.trim() || versionResult.stderr?.trim() || null,
-      supportsServe: helpResult.status === 0,
-      notes,
-      serveHelpStatus: typeof helpResult.status === "number" ? helpResult.status : null,
-      serveHelpStdout: helpResult.stdout?.trim() || null,
-      serveHelpStderr: helpResult.stderr?.trim() || null,
-    };
-  }
-
-  async function pinnedOpencodeInstallCommand() {
-    const constantsPath = path.resolve(desktopRoot, "../../constants.json");
-    const payload = JSON.parse(await readFile(constantsPath, "utf8"));
-    const version = String(payload?.opencodeVersion ?? "").trim().replace(/^v/, "");
-    if (!version) {
-      throw new Error("constants.json is missing opencodeVersion");
-    }
-    return `curl -fsSL https://opencode.ai/install | bash -s -- --version ${version} --no-modify-path`;
-  }
-
-  function processMatchesSidecar(command) {
-    return commandMatchesPackagedSidecar(command, sidecarDirs);
-  }
-
   function killProcessId(pid, signal = "SIGTERM") {
     if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) return;
     try {
@@ -1470,16 +1835,18 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     // Safety net: an unclean Electron quit can orphan sidecars. Packaged builds
     // should always own a fresh runtime per app launch, so remove any leftover
     // sidecars from this app bundle before choosing ports for the new runtime.
-    const result = spawnSync("ps", ["-Ao", "pid=,command="], { encoding: "utf8" });
-    const rows = String(result.stdout ?? "").split(/\r?\n/);
-    const pids = [];
-    for (const row of rows) {
-      const match = row.match(/^\s*(\d+)\s+(.+)$/);
+    const result = spawnSync("ps", ["-Ao", "pid=,ppid=,command="], { encoding: "utf8" });
+    const rows = [];
+    for (const row of String(result.stdout ?? "").split(/\r?\n/)) {
+      const match = row.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
       if (!match) continue;
-      const pid = Number(match[1]);
-      const command = match[2] ?? "";
-      if (processMatchesSidecar(command)) pids.push(pid);
+      rows.push({ pid: Number(match[1]), ppid: Number(match[2]), command: match[3] ?? "" });
     }
+    const pids = orphanedPackagedSidecarPids(rows, {
+      sidecarDirs,
+      appExecutables: [process.execPath, process.argv[0]],
+      selfPid: process.pid,
+    });
     for (const pid of pids) killProcessId(pid, "SIGTERM");
     if (pids.length > 0) {
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -1545,6 +1912,21 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
   let inProcessServer = null;
 
   async function startOpenworkServer(options) {
+    // The inner start stops any previous runtime before mutating state, so a
+    // throw below always happens with nothing left running.
+    try {
+      return await withStartupPhase("server.start", () => startOpenworkServerInner(options));
+    } catch (error) {
+      resetRuntimeStatesAfterFailedServerStart(openworkServerState, engineState, options);
+      throw error;
+    }
+  }
+
+  async function startOpenworkServerInner(options) {
+    const evalDelayMs = resolveEvalLocalServerDelayMs();
+    if (evalDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, evalDelayMs));
+    }
     const currentPort = openworkServerState.port;
     // Stop any previously running in-process server
     if (inProcessServer) {
@@ -1553,7 +1935,7 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     }
     await stopChild(openworkServerState);
 
-    const host = options.remoteAccessEnabled ? "0.0.0.0" : "127.0.0.1";
+    const host = "127.0.0.1";
 
     const managedOpencode = options.manageOpencode ? resolveOpencodeBinary(options.opencodeBinPath) : null;
     openworkServerState.managedOpencodeBinPath = managedOpencode?.path ?? null;
@@ -1563,8 +1945,12 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
       engineState.opencodeBinSource = managedOpencode?.source ?? null;
     }
 
-    // Inject user env vars so the server and managed OpenCode inherit them.
-    const serverEnv = await buildChildEnv({});
+    // The embedded server resolves v2 independently of v1. Give both engines
+    // absolute bundled paths before loading it, never a PATH/cache download.
+    // Keep triple-name support for dev and older packaged layouts.
+    const engineEnv = bundledEngineEnv(sidecarDirs, { required: app.isPackaged });
+    if (managedOpencode) engineEnv.OPENWORK_OPENCODE_BIN = managedOpencode.path;
+    const serverEnv = await buildChildEnv(engineEnv);
     Object.assign(process.env, serverEnv);
 
     // Once the embedded server has a persisted registry, it is the source of
@@ -1572,14 +1958,16 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     // the server config loader will ignore server.json and lose server-created
     // workspaces after restart.
     const serverConfigPath = resolveOpenworkServerConfigPath(process.env);
-    const requestedWorkspacePaths = (options.workspacePaths ?? []).filter((value) => value.trim().length > 0);
+    const requestedWorkspacePaths = prioritizeWorkspacePaths("", options.workspacePaths, {
+      platform: workspacePlatform,
+    });
     const workspacePaths = seedWorkspacePathsForEmbeddedServer(
       requestedWorkspacePaths,
       existsSync(serverConfigPath),
     );
     const activeWorkspace = selectStickyOpenworkPortWorkspace(requestedWorkspacePaths, workspacePaths);
     const portSelection = await resolveOpenworkPort(host, activeWorkspace, currentPort);
-    const tokens = await loadOrCreateWorkspaceTokens(activeWorkspace);
+    const tokens = await loadServerCredentials();
 
     // One call: resolve config, spawn managed OpenCode, start HTTP server.
     // Dev must prefer apps/server/dist; build output also stages a packaged
@@ -1596,15 +1984,22 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     if (!embeddedPath) {
       throw new Error(`Cannot find OpenWork embedded server bundle. Checked: ${candidates.join(", ")}`);
     }
+    // Must be set before the bundle loads: the server memoizes its file sink
+    // from process.env the first time it creates a logger.
+    const logFilePath = resolveOpenworkServerLogFile(userDataDir);
+    process.env.OPENWORK_SERVER_LOG_FILE = logFilePath;
+    openworkServerState.logFilePath = logFilePath;
     const { startEmbeddedServer } = await import(embeddedServerImportUrl(embeddedPath));
     // startEmbeddedServer falls back to an OS-assigned port if `port` races
     // into EADDRINUSE (see apps/server/src/serve-node.ts), so the bound port
     // below is authoritative.
     const handle = await startEmbeddedServer({
+      desktopWorkspaceMcpApps: true,
       host,
       port: portSelection.port,
       corsOrigins: ["*"],
       approvalMode: "auto",
+      driveFileApproval,
       configPath: serverConfigPath,
       workspaces: workspacePaths,
       token: tokens.clientToken,
@@ -1612,8 +2007,16 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
       opencodeBaseUrl: options.opencodeBaseUrl ?? undefined,
       opencodeDirectory: activeWorkspace || undefined,
       manageOpencode: options.manageOpencode === true,
+      resumeInterruptedTasks: true,
       opencodeBin: managedOpencode?.path ?? undefined,
       opencodeCwd: managedOpencodeWorkdir(),
+      localManagedMcpVaultKey,
+      anonymousInference,
+      freshInstallEngine,
+      engineAutoUpgrade: resolveDesktopEngineAutoUpgrade(),
+      trustedDenOrigin: await trustedDenOrigin(),
+      onDesktopUpdateModeAnswered,
+      engineSystemProxyEnv,
     });
     inProcessServer = handle;
     openworkServerState.managedOpencodeExecution = handle.managedOpencodeExecution ?? null;
@@ -1625,17 +2028,13 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     const baseUrl = handle.url;
 
     openworkServerState.inProcess = true;
-    openworkServerState.remoteAccessEnabled = options.remoteAccessEnabled;
+    openworkServerGenerationCounter += 1;
+    openworkServerState.generation = openworkServerGenerationCounter;
     openworkServerState.host = host;
     openworkServerState.port = boundPort;
     openworkServerState.baseUrl = baseUrl;
     openworkServerState.clientToken = tokens.clientToken;
     openworkServerState.hostToken = tokens.hostToken;
-
-    const connectUrls = options.remoteAccessEnabled ? buildConnectUrls(boundPort) : { connectUrl: null, mdnsUrl: null, lanUrl: null };
-    openworkServerState.connectUrl = connectUrls.connectUrl;
-    openworkServerState.mdnsUrl = connectUrls.mdnsUrl;
-    openworkServerState.lanUrl = connectUrls.lanUrl;
 
     // No health check needed -- startServer() resolves only after the listener is bound.
     let workspaceList = null;
@@ -1652,7 +2051,7 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     ownerToken ||= await issueOwnerToken(baseUrl, tokens.hostToken);
     openworkServerState.ownerToken = ownerToken;
     if (ownerToken) {
-      await persistWorkspaceOwnerToken(activeWorkspace, ownerToken);
+      await persistServerOwnerToken(ownerToken);
     }
     if (ownerToken) {
       try {
@@ -1703,6 +2102,16 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     lifecycleState = "idle";
   }
 
+  function settleAfterWorkspacePreparationFailure() {
+    if (snapshotOpenworkServerState(openworkServerState).running) {
+      lifecycleState = "healthy";
+      return;
+    }
+    Object.assign(engineState, createEngineState());
+    Object.assign(openworkServerState, createOpenworkServerState());
+    lifecycleState = "idle";
+  }
+
   async function ensureOpenwork(options) {
     let openworkServer;
     try {
@@ -1711,7 +2120,6 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
         opencodeBaseUrl: engineState.baseUrl,
         opencodeUsername: engineState.opencodeUsername,
         opencodePassword: engineState.opencodePassword,
-        remoteAccessEnabled: options.remoteAccessEnabled,
         manageOpencode: options.manageOpencode === true,
         opencodeBinPath: options.opencodeBinPath,
       });
@@ -1723,10 +2131,33 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     assertOpenworkServerReady(openworkServer);
   }
 
+  function adoptManagedEngineConnection() {
+    const config = inProcessServer?.config;
+    const baseUrl = String(config?.opencodeBaseUrl ?? "").trim();
+    if (!baseUrl || !inProcessServer?.managedOpencode?.isAlive?.()) return;
+    const url = new URL(baseUrl);
+    engineState.runtime = DIRECT_RUNTIME;
+    engineState.hostname = url.hostname;
+    engineState.port = Number(url.port) || null;
+    engineState.baseUrl = baseUrl;
+    engineState.opencodeUsername = config.opencodeUsername ?? null;
+    engineState.opencodePassword = config.opencodePassword ?? null;
+    engineState.execution = inProcessServer.managedOpencodeExecution ?? null;
+    engineState.child = null;
+    engineState.childExited = false;
+  }
+
   async function engineStart(projectDir, options = {}) {
-    const safeProjectDir = String(projectDir ?? "").trim();
-    if (!safeProjectDir) {
+    const rawProjectDir = String(projectDir ?? "").trim();
+    if (!rawProjectDir) {
       throw new Error("projectDir is required");
+    }
+    let safeProjectDir;
+    try {
+      safeProjectDir = normalizeWorkspaceRootPath(rawProjectDir, { platform: workspacePlatform });
+    } catch (error) {
+      settleAfterWorkspacePreparationFailure();
+      throw workspaceInaccessibleError(rawProjectDir, error);
     }
 
     // Reuse a healthy server instead of tearing it down. During boot the
@@ -1736,27 +2167,57 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     // prepareFreshRuntime (killing the freshly bound server) and then rebinds
     // the sticky preferred port, racing the not-yet-released socket into
     // EADDRINUSE and leaving the runtime in error -> boot screen.
-    const requestedRemoteAccess = options.openworkRemoteAccess === true;
-    if (
-      options.forceRestart !== true &&
-      openworkServerState.inProcess &&
-      lifecycleState === "healthy" &&
-      normalizeWorkspaceKey(engineState.projectDir) === normalizeWorkspaceKey(safeProjectDir) &&
-      openworkServerState.remoteAccessEnabled === requestedRemoteAccess
-    ) {
+    // resolveOpenworkServerReuse also spans workspace switches: requesting a
+    // different projectDir retargets the running runtime instead of killing
+    // the process and every in-flight run with it.
+    const reuseDecision = resolveOpenworkServerReuse({
+      forceRestart: options.forceRestart,
+      inProcess: openworkServerState.inProcess,
+      lifecycleState,
+      currentProjectDir: engineState.projectDir,
+      requestedProjectDir: safeProjectDir,
+      platform: workspacePlatform,
+    });
+    if (reuseDecision.reuse) {
       const existing = snapshotOpenworkServerState(openworkServerState);
       if (existing.running && existing.baseUrl && (existing.ownerToken || existing.clientToken)) {
+        if (reuseDecision.retarget) {
+          try {
+            safeProjectDir = await prepareRuntimeWorkspaceRoot(safeProjectDir, {
+              platform: workspacePlatform,
+              mkdirImpl: workspaceMkdir,
+              ensureConfig: ensureOpencodeConfig,
+            });
+          } catch (error) {
+            settleAfterWorkspacePreparationFailure();
+            throw error;
+          }
+          engineState.projectDir = safeProjectDir;
+          await persistPreferredOpenworkPort(safeProjectDir, openworkServerState.port);
+        }
+        // A server started before any workspace existed never learned its
+        // engine connection from a workspace; adopt it from the server.
+        if (!engineState.baseUrl) adoptManagedEngineConnection();
         return snapshotEngineState(engineState);
       }
     }
 
-    await mkdir(safeProjectDir, { recursive: true });
-    await ensureOpencodeConfig(safeProjectDir);
+    lifecycleState = "starting";
+    try {
+      safeProjectDir = await prepareRuntimeWorkspaceRoot(safeProjectDir, {
+        platform: workspacePlatform,
+        mkdirImpl: workspaceMkdir,
+        ensureConfig: ensureOpencodeConfig,
+      });
+    } catch (error) {
+      settleAfterWorkspacePreparationFailure();
+      throw error;
+    }
     await prepareFreshRuntime();
 
-    const workspacePaths = [safeProjectDir, ...((options.workspacePaths ?? []).filter(Boolean))].filter(
-      (value, index, list) => list.indexOf(value) === index,
-    );
+    const workspacePaths = prioritizeWorkspacePaths(safeProjectDir, options.workspacePaths, {
+      platform: workspacePlatform,
+    });
     const runtime = DIRECT_RUNTIME;
 
     try {
@@ -1769,7 +2230,6 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
       await ensureOpenwork({
         projectDir: safeProjectDir,
         workspacePaths,
-        remoteAccessEnabled: options.openworkRemoteAccess === true,
         manageOpencode: true,
         opencodeBinPath: options.opencodeBinPath,
       });
@@ -1790,23 +2250,26 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
   }
 
   async function engineRestart(options = {}) {
+    return withStartupPhase("engine.restart.requested", () => engineRestartInner(options), options.diagnosticsCause ?? "requested");
+  }
+
+  async function engineRestartInner(options = {}) {
     const projectDir = engineState.projectDir;
     if (!projectDir) {
       throw new Error("OpenCode is not configured for a local workspace");
     }
-    const openworkRemoteAccess = typeof options.openworkRemoteAccess === "boolean"
-      ? options.openworkRemoteAccess
-      : openworkServerState.remoteAccessEnabled;
     return engineStart(projectDir, {
       runtime: engineState.runtime,
       workspacePaths: [projectDir],
       opencodeEnableExa: options.opencodeEnableExa,
-      openworkRemoteAccess,
       forceRestart: true,
     });
   }
 
   async function engineInfo() {
+    if (inProcessServer?.managedOpencode) {
+      engineState.managedPid = inProcessServer.managedOpencode.pid ?? null;
+    }
     return { ...snapshotEngineState(engineState), lifecycleState };
   }
 
@@ -1814,6 +2277,7 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     return {
       lifecycleState,
       engine: await engineInfo(),
+      enginePool: inProcessServer?.managedOpencodePool?.() ?? null,
       openworkServer: snapshotOpenworkServerState(openworkServerState),
     };
   }
@@ -1823,44 +2287,30 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
   }
 
   async function openworkServerRestart(options = {}) {
-    const workspacePaths = prioritizeWorkspacePaths(engineState.projectDir, await listLocalWorkspacePaths());
+    return withStartupPhase("server.restart.requested", () => openworkServerRestartInner(options), options.diagnosticsCause ?? "requested");
+  }
+
+  async function openworkServerRestartInner(options = {}) {
+    const workspacePaths = prioritizeWorkspacePaths(engineState.projectDir, await listLocalWorkspacePaths(), {
+      platform: workspacePlatform,
+    });
     const shouldManageOpencode = Boolean(
       openworkServerState.managedOpencodeBinPath || engineState.opencodeBinPath || !engineState.baseUrl,
     );
-    return startOpenworkServer({
+    const info = await startOpenworkServer({
       workspacePaths,
       opencodeBaseUrl: shouldManageOpencode ? null : engineState.baseUrl,
       opencodeUsername: shouldManageOpencode ? null : engineState.opencodeUsername,
       opencodePassword: shouldManageOpencode ? null : engineState.opencodePassword,
-      remoteAccessEnabled: options.remoteAccessEnabled === true,
       manageOpencode: shouldManageOpencode,
       opencodeBinPath: engineState.opencodeBinPath ?? openworkServerState.managedOpencodeBinPath,
     });
-  }
-
-  async function engineInstall() {
-    if (process.platform === "win32") {
-      return {
-        ok: false,
-        status: -1,
-        stdout: "",
-        stderr:
-          "Guided install is not supported on Windows yet. Install the OpenWork-pinned OpenCode version manually, then restart OpenWork.",
-      };
-    }
-
-    const installDir = path.join(app.getPath("home"), ".opencode", "bin");
-    const command = await pinnedOpencodeInstallCommand();
-    const result = await runShellCommand("bash", ["-lc", command], {
-      env: { ...(await buildChildEnv()), OPENCODE_INSTALL_DIR: installDir },
-      timeoutMs: 180_000,
-    });
-    return {
-      ok: result.status === 0,
-      status: result.status,
-      stdout: result.stdout,
-      stderr: result.stderr,
-    };
+    // The server now runs its managed engine even before the first
+    // workspace exists. Report that runtime as healthy so a later
+    // engineStart(firstWorkspace) retargets it — the same join a workspace
+    // switch uses — instead of tearing the running engine down.
+    if (inProcessServer?.managedOpencode?.isAlive?.()) lifecycleState = "healthy";
+    return info;
   }
 
   async function opencodeMcpAuth(projectDir, serverName) {
@@ -1915,6 +2365,7 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
   }
 
   return {
+    systemCaCertificates: async () => (await systemCa()).trustedCertificates,
     engineStart: (projectDir, options) => withRuntimeLifecycle(() => engineStart(projectDir, options)),
     engineStop: () => withRuntimeLifecycle(() => engineStop()),
     engineRestart: (options) => withRuntimeLifecycle(() => engineRestart(options)),
@@ -1922,8 +2373,6 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     dispose: () => withRuntimeLifecycle(() => stopAllRuntimeChildren()),
     runtimeStatus,
     engineInfo,
-    engineDoctor,
-    engineInstall,
     openworkServerInfo,
     openworkServerRestart: (options) => withRuntimeLifecycle(() => openworkServerRestart(options)),
     opencodeMcpAuth,

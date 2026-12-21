@@ -1,8 +1,13 @@
+import * as fs from "node:fs"
+import * as http from "node:http"
+import * as https from "node:https"
+import { createSentryDelivery, observeSentryRequest, sentryTransportProtocol } from "@openwork-ee/utils/observability"
 import type { Context, Env, Hono, MiddlewareHandler } from "hono"
 import type { JsonObject, ObservabilityBackend, ObservabilityConfig, StructuredLogLevel } from "@openwork-ee/utils/observability"
 import { observabilityConfig } from "./config.js"
 import { normalizedHonoRoute } from "./hono-route.js"
 import { sanitizeExceptionForTelemetry, sanitizeFields, sanitizeText, stripUrlQuery } from "./safe-fields.js"
+import { currentScimDiagnosticFields, sampleScimDiagnosticTrace, sanitizeScimDiagnosticEvent, sanitizeScimDiagnosticLog, SCIM_DIAGNOSTIC_OP } from "./scim-diagnostics.js"
 
 type RuntimeState = {
   initialized: boolean
@@ -11,6 +16,7 @@ type RuntimeState = {
   honoMiddlewares: MiddlewareHandler[]
   honoMiddlewareFactory?: <E extends Env>(app: Hono<E>) => MiddlewareHandler<E>
   emitProviderLog?: (level: StructuredLogLevel, message: string, fields: JsonObject) => void
+  countOutcome?: (name: string, attributes: Record<string, string>) => void
   getTraceContext?: () => JsonObject | undefined
   captureException?: (error: unknown, fields?: JsonObject) => void
   attachRequestContext?: (fields: JsonObject) => void
@@ -111,6 +117,45 @@ function exporterOptions(endpoint: string | undefined) {
 
 function healthPath(path: string) {
   return path === "/health" || path === "/ready"
+}
+
+type SentryLogLevel = StructuredLogLevel | "off"
+
+const sentryLogLevelPriority: Record<StructuredLogLevel, number> = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+}
+
+function parseSentryLogLevel(): SentryLogLevel {
+  const value = process.env.SENTRY_LOG_LEVEL?.trim().toLowerCase()
+  if (!value) {
+    return "warn"
+  }
+
+  switch (value) {
+    case "debug":
+    case "info":
+    case "warn":
+    case "error":
+    case "off":
+      return value
+    default:
+      throw new Error("SENTRY_LOG_LEVEL must be one of debug, info, warn, error, off")
+  }
+}
+
+function shouldEmitSentryLog(level: StructuredLogLevel, configuredLevel: SentryLogLevel) {
+  if (configuredLevel === "off") {
+    return false
+  }
+  return sentryLogLevelPriority[level] >= sentryLogLevelPriority[configuredLevel]
+}
+
+function incomingHealthPath(urlPath: string) {
+  const path = urlPath.split(/[?#]/u, 1)[0]
+  return healthPath(path)
 }
 
 function stringField(fields: JsonObject, key: string) {
@@ -229,6 +274,18 @@ async function startOtel(state: RuntimeState) {
     logRecordProcessors,
   })
   sdk.start()
+  if (metricReaders.length > 0) {
+    const meter = api.metrics.getMeter("openwork.outcomes")
+    const counters = new Map<string, ReturnType<typeof meter.createCounter>>()
+    state.countOutcome = (name, attributes) => {
+      let counter = counters.get(name)
+      if (!counter) {
+        counter = meter.createCounter(name)
+        counters.set(name, counter)
+      }
+      counter.add(1, attributes)
+    }
+  }
 
   const providerLogger = apiLogs.logs.getLogger(observabilityConfig.serviceName)
 
@@ -504,17 +561,45 @@ async function startSentry(state: RuntimeState) {
   }
 
   const Sentry = await import("@sentry/hono/node")
+  const delivery = createSentryDelivery({
+    service: "den-api",
+    revision: process.env.RENDER_GIT_COMMIT,
+    now: () => performance.now(),
+    unixNow: () => Date.now(),
+    write: (line) => fs.writeSync(2, line + "\n"),
+  })
+  type TransportOptions = Parameters<typeof Sentry.makeNodeTransport>[0]
+  function transport(options: TransportOptions): ReturnType<typeof Sentry.makeNodeTransport> {
+    const protocol = options.httpModule ? undefined : sentryTransportProtocol(options.url)
+    if (!protocol) return delivery.wrap(Sentry.makeNodeTransport(options))
+
+    const nativeModule = protocol === "https:" ? https : http
+    const adapter: NonNullable<TransportOptions["httpModule"]> = {
+      request(opts, callback) {
+        const request = typeof opts === "string" || opts instanceof URL
+          ? nativeModule.request(opts, callback)
+          : nativeModule.request(opts, callback)
+        observeSentryRequest(request)
+        return request
+      },
+    }
+    return delivery.wrap(Sentry.makeNodeTransport({ ...options, httpModule: adapter }), true)
+  }
+
   const release = observabilityConfig.sentryBuild.values.SENTRY_RELEASE
   const environment = observabilityConfig.sentryBuild.values.SENTRY_ENVIRONMENT
   const dist = observabilityConfig.sentryBuild.values.SENTRY_DIST
+  const sentryLogLevel = parseSentryLogLevel()
+  const baselineSampleRate = observabilityConfig.sentry.tracesSampleRate
 
   Sentry.init({
     dsn: observabilityConfig.sentry.dsn,
-    tracesSampleRate: observabilityConfig.sentry.tracesSampleRate,
+    transport,
+    tracesSampler: (context) => sampleScimDiagnosticTrace(context, baselineSampleRate),
     release,
     environment,
     dist,
-    enableLogs: true,
+    enableLogs: sentryLogLevel !== "off",
     attachStacktrace: false,
     maxValueLength: 2_000,
     normalizeDepth: 4,
@@ -531,12 +616,47 @@ async function startSentry(state: RuntimeState) {
       frameContextLines: 0,
     },
     beforeSend: sanitizeSentryEvent,
-    beforeSendTransaction: sanitizeSentryEvent,
+    beforeSendTransaction: (event, hint) => {
+      const sanitized = sanitizeScimDiagnosticEvent(sanitizeSentryEvent(event))
+      if (event.contexts?.trace?.op === SCIM_DIAGNOSTIC_OP) {
+        hint.attachments = []
+        if (sanitized) {
+          sanitized.release = release
+          sanitized.environment = environment
+          sanitized.dist = dist
+        }
+      }
+      return sanitized
+    },
     beforeSendSpan: sanitizeSentrySpan,
-    beforeSendLog: sanitizeSentryLog,
+    beforeSendLog: (log) => {
+      const diagnostic = currentScimDiagnosticFields()
+      if (!diagnostic) return sanitizeSentryLog(log)
+      return sanitizeScimDiagnosticLog(sanitizeSentryLog(log),
+        [Sentry.getGlobalScope(), Sentry.getIsolationScope(), Sentry.getCurrentScope()]
+          .some((scope) => Object.keys(scope.getScopeData().attributes ?? {}).length > 0))
+    },
     beforeBreadcrumb: (breadcrumb) => sanitizeSentryBreadcrumb(breadcrumb),
+    integrations(defaults) {
+      return [
+        ...defaults.filter((integration) => integration.name !== "Http" && integration.name !== "NodeFetch"),
+        Sentry.nativeNodeFetchIntegration({
+          ignoreOutgoingRequests: (url) => URL.parse(url)?.hostname === "hooks.slack.com",
+        }),
+        Sentry.httpIntegration({
+          ignoreIncomingRequests: (urlPath) => incomingHealthPath(urlPath),
+        }),
+      ]
+    },
   })
 
+  delivery.startReporting((tick, ms) => {
+    const timer = setInterval(tick, ms)
+    timer.unref()
+    return () => clearInterval(timer)
+  })
+
+  state.countOutcome = (name, attributes) => Sentry.metrics.count(name, 1, { attributes })
   state.honoMiddlewareFactory = (app) => {
     const sentryMiddleware = Sentry.sentry(app)
     return async (c, next) => {
@@ -549,6 +669,10 @@ async function startSentry(state: RuntimeState) {
     }
   }
   state.emitProviderLog = (level, message, fields) => {
+    if (!shouldEmitSentryLog(level, sentryLogLevel)) {
+      return
+    }
+
     switch (level) {
       case "debug":
         Sentry.logger.debug(message, fields)
@@ -564,9 +688,9 @@ async function startSentry(state: RuntimeState) {
         return
     }
   }
-  state.shutdown = async () => {
-    await Sentry.close(2_000)
-  }
+  const shutdownTimeoutMs = 2_000
+  state.shutdown = () => delivery.observeShutdown("close", shutdownTimeoutMs, () => Sentry.close(shutdownTimeoutMs))
+    .then(() => undefined)
   state.getTraceContext = () => {
     try {
       return parseSentryTraceHeader(Sentry.getTraceData()["sentry-trace"])

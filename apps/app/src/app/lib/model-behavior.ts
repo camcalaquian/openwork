@@ -1,6 +1,7 @@
 import type { ProviderListItem } from "../types";
 import type { ModelBehaviorOption } from "../types";
 import { t } from "../../i18n";
+import { FAST_DEFAULT_VARIANT, FAST_VARIANT_PREFIX, fastVariantId } from "@openwork/types/cloud-model-fast";
 
 type ProviderModel = ProviderListItem["models"][string];
 
@@ -14,47 +15,39 @@ const WELL_KNOWN_VARIANT_ORDER = [
   "max",
 ] as const;
 
-const VARIANT_DEFAULT_TARGET = 3;
-const VARIANT_DEFAULT_SCORE: Record<string, number> = {
-  none: 0,
-  minimal: 1,
-  low: 2,
-  medium: VARIANT_DEFAULT_TARGET,
-  high: 4,
-  xhigh: 5,
-  max: 6,
-};
-
 function defaultBehaviorOption(): ModelBehaviorOption {
   return {
     value: null,
-    label: t("settings.provider_default_label"),
+    label: t("settings.default_label"),
     description: t("settings.provider_default_desc"),
   };
 }
 
 export const normalizeModelBehaviorValue = (value: string | null) => {
-  if (!value) return null;
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) return null;
-  if (
-    normalized === "balance" ||
-    normalized === "balanced" ||
-    normalized === "default" ||
-    normalized === "provider-default"
-  ) {
-    return null;
-  }
-  return normalized;
+  return value?.trim() ? value : null;
 };
 
-const getVariantKeys = (model: ProviderModel) => {
-  const keys = Object.keys(model.variants ?? {}).flatMap((key) => {
-    const normalized = normalizeModelBehaviorValue(key);
-    return normalized ? [normalized] : [];
-  });
-  return Array.from(new Set(keys));
-};
+const getVariantKeys = (model: ProviderModel | undefined) => Object.entries(model?.variants ?? {})
+  .filter(([, value]) => value.disabled !== true).map(([key]) => key);
+
+export const FAST_PRICING_WARNING = "Fast uses priority processing at higher pricing. Effort is unchanged.";
+
+export function getModelBehaviorControls<T extends Pick<ModelBehaviorOption, "value">>(options: readonly T[], value: string | null) {
+  const hasFast = options.some((option) => option.value === FAST_DEFAULT_VARIANT);
+  const standard = options.filter((option) => !hasFast || !option.value?.startsWith(FAST_VARIANT_PREFIX));
+  const fastBase = hasFast ? standard.find((option) => fastVariantId(option.value) === value) : undefined;
+  const base = fastBase ?? standard.find((option) => option.value === value);
+  const counterpart = base && options.find((option) => option.value === fastVariantId(base.value));
+  return {
+    hasFast,
+    fast: fastBase !== undefined,
+    toggleValue: counterpart ? (fastBase ? base?.value : counterpart.value) : undefined,
+    options: fastBase ? standard.flatMap((option) => {
+      const fastOption = options.find((entry) => entry.value === fastVariantId(option.value));
+      return fastOption ? [{ ...option, value: fastOption.value }] : [];
+    }) : standard,
+  };
+}
 
 const sortVariantKeys = (keys: string[]) =>
   keys.slice().sort((a, b) => {
@@ -67,30 +60,6 @@ const sortVariantKeys = (keys: string[]) =>
     }
     return a.localeCompare(b);
   });
-
-const getDefaultVariantKey = (keys: string[]) => {
-  let selected: string | null = null;
-  let selectedScore: number | null = null;
-
-  for (const key of keys) {
-    const score = VARIANT_DEFAULT_SCORE[key];
-    if (score == null) continue;
-    if (selectedScore == null) {
-      selected = key;
-      selectedScore = score;
-      continue;
-    }
-
-    const distance = Math.abs(score - VARIANT_DEFAULT_TARGET);
-    const selectedDistance = Math.abs(selectedScore - VARIANT_DEFAULT_TARGET);
-    if (distance < selectedDistance || (distance === selectedDistance && score > selectedScore)) {
-      selected = key;
-      selectedScore = score;
-    }
-  }
-
-  return selected ?? keys[0] ?? null;
-};
 
 const providerFamily = (providerID: string, providerName?: string | null) => {
   const normalizedId = providerID.trim().toLowerCase();
@@ -108,7 +77,7 @@ const providerFamily = (providerID: string, providerName?: string | null) => {
 
 const getBehaviorTitle = (
   providerID: string,
-  model: ProviderModel,
+  model: ProviderModel | undefined,
   variantKeys: string[],
   providerName?: string | null,
 ) => {
@@ -125,16 +94,31 @@ const getBehaviorTitle = (
     }
     return t("app.model_behavior_title");
   }
-  if (model.capabilities?.reasoning) return t("model_behavior.title_builtin_reasoning");
+  if (model?.capabilities?.reasoning) return t("model_behavior.title_builtin_reasoning");
   return t("model_behavior.title_standard_generation");
 };
 
 const getVariantLabel = (key: string) => key.charAt(0).toUpperCase() + key.slice(1);
 
-export const formatGenericBehaviorLabel = (value: string | null) => {
-  const normalized = normalizeModelBehaviorValue(value);
-  if (!normalized) return defaultBehaviorOption().label;
-  return getVariantLabel(normalized);
+export const nextModelBehaviorValue = (
+  options: readonly Pick<ModelBehaviorOption, "value">[],
+  current: string | null,
+) => {
+  const values = getModelBehaviorControls(options, current).options.map((option) => option.value);
+  if (values.length < 2) return null;
+  const currentIndex = values.indexOf(current);
+  return values[(currentIndex + 1) % values.length] ?? null;
+};
+
+export const previousModelBehaviorValue = (
+  options: readonly Pick<ModelBehaviorOption, "value">[],
+  current: string | null,
+) => {
+  const values = getModelBehaviorControls(options, current).options.map((option) => option.value);
+  if (values.length < 2) return null;
+  const currentIndex = values.indexOf(current);
+  if (currentIndex === -1) return values[values.length - 1] ?? null;
+  return values[(currentIndex - 1 + values.length) % values.length] ?? null;
 };
 
 const getVariantDescription = (
@@ -161,23 +145,26 @@ const getVariantDescription = (
 
 export const getModelBehaviorOptions = (
   providerID: string,
-  model: ProviderModel,
+  model: ProviderModel | undefined,
   providerName?: string | null,
 ): ModelBehaviorOption[] => {
   const variantKeys = sortVariantKeys(getVariantKeys(model));
-  if (!variantKeys.length) return [];
-  return variantKeys.map((key) => {
+  const hasFast = variantKeys.includes(FAST_DEFAULT_VARIANT);
+  return [defaultBehaviorOption(), ...variantKeys.map((key) => {
+    const baseKey = hasFast ? [null, ...variantKeys.filter((entry) => !entry.startsWith(FAST_VARIANT_PREFIX))]
+      .find((entry) => fastVariantId(entry) === key) : undefined;
+    if (baseKey !== undefined) {
+      const label = baseKey === null ? defaultBehaviorOption().label : getVariantLabel(baseKey);
+      return { value: key, label: `${label} + Fast`, description: FAST_PRICING_WARNING };
+    }
     const label = getVariantLabel(key);
     return {
       value: key,
       label,
       description: getVariantDescription(providerID, key, label, providerName),
     };
-  });
+  })];
 };
-
-const getDefaultModelBehaviorValue = (model: ProviderModel) =>
-  getDefaultVariantKey(sortVariantKeys(getVariantKeys(model)));
 
 export const sanitizeModelBehaviorValue = (
   providerID: string,
@@ -185,50 +172,33 @@ export const sanitizeModelBehaviorValue = (
   value: string | null,
   providerName?: string | null,
 ) => {
-  const normalized = normalizeModelBehaviorValue(value);
-  if (!normalized) return null;
-  return getModelBehaviorOptions(providerID, model, providerName).some((option) => option.value === normalized)
-    ? normalized
+  return getModelBehaviorOptions(providerID, model, providerName).some((option) => option.value === value)
+    ? value
     : null;
+};
+
+export const getModelBehaviorSelection = (
+  suppliedOptions: readonly { value: string | null; label: string; description?: string }[],
+  value: string | null,
+) => {
+  const options = [defaultBehaviorOption(), ...suppliedOptions.filter((option) => option.value !== null)
+    .map((option) => ({ ...option, description: option.description ?? "" }))];
+  const selected = options.find((option) => option.value === value);
+  return {
+    value,
+    label: selected?.label ?? `${JSON.stringify(value)} (not in current catalog)`,
+    description: selected?.description ?? "This saved setting is not listed in the current model configuration. It is kept unchanged; choose Default or a listed setting to replace it.",
+    options,
+  };
 };
 
 export const getModelBehaviorSummary = (
   providerID: string,
-  model: ProviderModel,
+  model: ProviderModel | undefined,
   value: string | null,
   providerName?: string | null,
 ) => {
   const options = getModelBehaviorOptions(providerID, model, providerName);
-  const sanitized = sanitizeModelBehaviorValue(providerID, model, value, providerName);
-  const selectedValue = sanitized ?? getDefaultModelBehaviorValue(model);
-  const selected = options.find((option) => option.value === selectedValue) ?? options[0] ?? null;
   const title = getBehaviorTitle(providerID, model, getVariantKeys(model), providerName);
-
-  if (options.length > 0) {
-    return {
-      title,
-      label: selected?.label ?? defaultBehaviorOption().label,
-      description: selected?.description ?? defaultBehaviorOption().description,
-      value: selected?.value ?? null,
-      options,
-    };
-  }
-
-  if (model.capabilities?.reasoning) {
-    return {
-      title,
-      label: t("model_behavior.label_builtin"),
-      description: t("model_behavior.desc_builtin"),
-      value: null,
-      options,
-    };
-  }
-
-  return {
-    title,
-    label: t("model_behavior.label_standard"),
-    description: t("model_behavior.desc_standard"),
-    value: null,
-    options,
-  };
+  return { title, ...getModelBehaviorSelection(options, value) };
 };

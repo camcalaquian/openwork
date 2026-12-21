@@ -3,9 +3,12 @@ import type { JsonObject, JsonStdoutLogger, StructuredLogLevel } from "@openwork
 
 import { getDenWebServiceName } from "./server-config";
 import { scrubLogFields, scrubText } from "./scrub";
+import { scimProxyFailureMessage } from "./scim-proxy-failure";
+import type { ScimProxyFailureFields } from "./scim-proxy-failure";
 
 export type StructuredLogSink = {
   log: (level: StructuredLogLevel, message: string, fields?: JsonObject) => void;
+  captureScimProxyFailure?: (fields: ScimProxyFailureFields) => void;
 };
 
 type RetainedTelemetrySdk = {
@@ -25,6 +28,7 @@ type DenWebObservabilityState = {
   retainedTelemetrySdk?: RetainedTelemetrySdk;
   telemetryShutdownHandlersRegistered?: boolean;
   telemetryShutdownPromise?: Promise<void>;
+  scimFailureWindow?: { startedAt: number; reports: number };
 };
 
 declare global {
@@ -52,6 +56,26 @@ function getObservabilityState(): DenWebObservabilityState {
 
 export function setStructuredLogSink(nextSink: StructuredLogSink): void {
   getObservabilityState().sink = nextSink;
+}
+
+export function reportScimProxyFailure(fields: ScimProxyFailureFields): void {
+  const state = getObservabilityState();
+  try {
+    const logSink = state.sink.captureScimProxyFailure ? jsonStdoutSink() : state.sink;
+    logSink.log("error", scimProxyFailureMessage, fields);
+  } catch {
+  }
+  if (state.sink.captureScimProxyFailure === undefined) return;
+  const now = Date.now();
+  if (!state.scimFailureWindow || now - state.scimFailureWindow.startedAt >= 60_000 || now < state.scimFailureWindow.startedAt) {
+    state.scimFailureWindow = { startedAt: now, reports: 0 };
+  }
+  if (state.scimFailureWindow.reports >= 5) return;
+  state.scimFailureWindow.reports += 1;
+  try {
+    state.sink.captureScimProxyFailure(fields);
+  } catch {
+  }
 }
 
 export function useJsonStdoutStructuredLogSink(): void {
@@ -99,14 +123,12 @@ async function bestEffortShutdown(sdk: RetainedTelemetrySdk, timeoutMs: number):
     try {
       await withShutdownTimeout(sdk.forceFlush(), timeoutMs);
     } catch {
-      // Best effort only; shutdown should still run after flush failures.
     }
   }
 
   try {
     await withShutdownTimeout(sdk.shutdown(), timeoutMs);
   } catch {
-    // Best effort only; callers should not crash during process shutdown.
   }
 }
 

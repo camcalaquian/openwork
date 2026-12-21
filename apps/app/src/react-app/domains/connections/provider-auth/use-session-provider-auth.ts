@@ -1,7 +1,3 @@
-// Session-route wiring for the provider-auth store: a stable store instance
-// fed by a latest-values ref, lifecycle (start/dispose), Zen-restriction sync,
-// workspace-change resync, the post-onboarding auto-open latch, and cloud
-// provider auto-sync. Extracted verbatim from session-route.tsx.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { ProviderListResponse } from "@opencode-ai/sdk/v2/client";
 
@@ -15,8 +11,14 @@ import { useCloudProviderAutoSync } from "@/react-app/domains/cloud/use-cloud-pr
 import { useReloadCoordinator } from "@/react-app/shell/reload-coordinator";
 import { type RouteWorkspace, workspaceLabel } from "@/react-app/shell/route-workspaces";
 import { reconcilePolicyDisabledProviders } from "@/react-app/domains/connections/policy-provider-reconcile";
-import { shouldWaitForCloudProviderSyncBeforePolicyReconcile } from "./managed-models-recovery";
+import {
+  shouldWaitForCloudProviderSyncBeforePolicyReconcile,
+  type OrganizationModelsRefreshReason,
+} from "./managed-models-recovery";
+import { createSessionOpenworkServer, type SessionServerEndpoint } from "./session-openwork-server";
 import { createProviderAuthStore, useProviderAuthStoreSnapshot } from "./store";
+import { useLiveProviderSync } from "./use-live-provider-sync";
+import { resyncAfterGatewaySignIn, skipsLegacyProviderRefresh } from "./live-provider-sync";
 
 const emptyWorkspaceDisplay: WorkspaceDisplay = {
   id: "",
@@ -37,6 +39,9 @@ export type UseSessionProviderAuthInput = {
   selectedWorkspaceEndpoint: ResolvedWorkspaceEndpoint | null;
   selectedWorkspaceRoot: string;
   selectedWorkspaceId: string;
+  engineRootServer?: SessionServerEndpoint | null;
+  localServerHostToken?: string;
+  localServerGeneration?: number | null;
   setProviders: (value: ProviderListItem[]) => void;
   setProviderDefaults: (value: Record<string, string>) => void;
   setProviderConnectedIds: (value: string[]) => void;
@@ -55,12 +60,21 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
     selectedWorkspaceEndpoint,
     selectedWorkspaceRoot,
     selectedWorkspaceId,
+    engineRootServer,
+    localServerHostToken,
+    localServerGeneration,
     setProviders,
     setProviderDefaults,
     setProviderConnectedIds,
     setDisabledProviderIds,
   } = input;
   const denAuth = useDenAuth();
+  const liveProviderSync = useLiveProviderSync(
+    selectedWorkspaceEndpoint?.client ?? engineRootServer?.client ?? null,
+    opencodeBaseUrl,
+  );
+  const liveProviderSyncRef = useRef(liveProviderSync);
+  liveProviderSyncRef.current = liveProviderSync;
   const checkDesktopRestriction = useCheckDesktopRestriction();
   const reloadCoordinator = useReloadCoordinator();
   const { markReloadRequired } = reloadCoordinator;
@@ -78,6 +92,9 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
     selectedWorkspace,
     selectedWorkspaceEndpoint,
     selectedWorkspaceRoot,
+    engineRootServer,
+    localServerHostToken,
+    localServerGeneration,
   });
   stateRef.current = {
     opencodeClient,
@@ -89,15 +106,16 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
     selectedWorkspace,
     selectedWorkspaceEndpoint,
     selectedWorkspaceRoot,
+    engineRootServer,
+    localServerHostToken,
+    localServerGeneration,
   };
 
-  // Depend on the stable callback, not the coordinator object: the context
-  // value identity changes on every reload flip, and recreating this store
-  // triggers a spurious cloud provider sync pass that amplified the
-  // dispose/create loop.
   const store = useMemo(
     () =>
       createProviderAuthStore({
+        nativeOpenworkClient: () => stateRef.current.selectedWorkspaceEndpoint?.client ?? null,
+        nativeWorkspaceId: () => stateRef.current.selectedWorkspaceEndpoint?.workspaceId ?? null,
         client: () => stateRef.current.opencodeClient,
         providers: () => stateRef.current.providers,
         providerDefaults: () => stateRef.current.providerDefaults,
@@ -114,17 +132,11 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
             : emptyWorkspaceDisplay,
         selectedWorkspaceRoot: () => stateRef.current.selectedWorkspaceRoot,
         runtimeWorkspaceId: () => stateRef.current.selectedWorkspaceEndpoint?.workspaceId ?? null,
-        openworkServer: {
-          getSnapshot: () => ({
-            openworkServerStatus: stateRef.current.selectedWorkspaceEndpoint ? "connected" : "disconnected",
-            openworkServerClient: stateRef.current.selectedWorkspaceEndpoint?.client ?? null,
-            openworkServerCapabilities: stateRef.current.selectedWorkspaceEndpoint
-              ? {
-                  config: { read: true, write: true },
-                }
-              : null,
-          }),
-        },
+        openworkServer: createSessionOpenworkServer({
+          endpoint: () => stateRef.current.selectedWorkspaceEndpoint ?? stateRef.current.engineRootServer ?? null,
+          hostToken: () => stateRef.current.localServerHostToken ?? "",
+          generation: () => stateRef.current.localServerGeneration ?? null,
+        }),
         setProviders,
         setProviderDefaults,
         setProviderConnectedIds,
@@ -154,12 +166,13 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
     return {
       client: opencodeClient,
       workspaceId: selectedWorkspaceEndpoint?.workspaceId ?? null,
+      engineRoot: Boolean(engineRootServer),
       workspaceRoot: selectedWorkspaceRoot,
       denBaseUrl: settings.baseUrl,
       activeOrgId: settings.activeOrgId?.trim() ?? "",
       signedIn: denAuth.isSignedIn && Boolean(settings.authToken?.trim()),
     };
-  }, [denAuth.isSignedIn, denSettingsVersion, opencodeClient, selectedWorkspaceEndpoint?.workspaceId, selectedWorkspaceRoot]);
+  }, [denAuth.isSignedIn, denSettingsVersion, engineRootServer, opencodeClient, selectedWorkspaceEndpoint?.workspaceId, selectedWorkspaceRoot]);
   const [completedCloudProviderSync, setCompletedCloudProviderSync] = useState<{
     context: typeof cloudProviderSyncContext;
     providerList: ProviderListResponse | null;
@@ -169,15 +182,27 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
       ? completedCloudProviderSync
       : null;
   const cloudProviderSyncReady = Boolean(currentCloudProviderSync);
-  const loadCloudProviderSync = useCallback(async (reason: "app_launch" | "manual") => {
-    await store.runCloudProviderSync(reason);
+  const loadCloudProviderSync = useCallback(async (reason: OrganizationModelsRefreshReason) => {
+    const result = await store.runCloudProviderSync(reason);
+    if (liveProviderSyncRef.current || result?.outcome === "handled_live") return null;
     return store.refreshProviders({ force: true });
   }, [store]);
-  const refreshCloudProviderSync = useCallback(async (reason: "manual") => {
+  const refreshCloudProviderSync = useCallback(async (reason: OrganizationModelsRefreshReason) => {
+    if (skipsLegacyProviderRefresh(reason, liveProviderSyncRef.current)) return null;
     const providerList = await loadCloudProviderSync(reason);
     setCompletedCloudProviderSync({ context: cloudProviderSyncContext, providerList });
     return providerList;
   }, [cloudProviderSyncContext, loadCloudProviderSync]);
+  const resyncGatewaySignIn = useCallback(() => resyncAfterGatewaySignIn({
+    runSync: () => store.runCloudProviderSync("manual", { refreshGatewayCatalog: true }),
+    refreshProviders: async () => {
+      const providerList = await store.refreshProviders({ force: true });
+      if (!liveProviderSyncRef.current) setCompletedCloudProviderSync({ context: cloudProviderSyncContext, providerList });
+    },
+    gatewayUsageProviderScope: () => store.getSnapshot().gatewayUsageProviderScope,
+  }), [cloudProviderSyncContext, store]);
+
+  useEffect(() => { store.syncFromOptions(); }, [store]);
 
   useEffect(() => {
     store.start();
@@ -243,17 +268,22 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
     store.syncFromOptions();
   }, [
     opencodeClient,
+    localServerHostToken,
+    localServerGeneration,
     selectedWorkspace?.id,
     selectedWorkspace?.workspaceType,
+    selectedWorkspaceEndpoint?.baseUrl,
+    selectedWorkspaceEndpoint?.token,
     selectedWorkspaceEndpoint?.workspaceId,
     selectedWorkspaceRoot,
+    engineRootServer?.baseUrl,
     store,
   ]);
 
   useEffect(() => {
     if (
       !cloudProviderSyncContext.client ||
-      !cloudProviderSyncContext.workspaceId ||
+      !(cloudProviderSyncContext.workspaceId || cloudProviderSyncContext.engineRoot) ||
       !cloudProviderSyncContext.signedIn ||
       !cloudProviderSyncContext.activeOrgId
     ) return;
@@ -269,12 +299,9 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
     };
   }, [cloudProviderSyncContext, loadCloudProviderSync]);
 
-  // After onboarding, auto-open the provider modal if no providers are connected.
-  // The welcome route appends ?onboarding=1 to the session URL after workspace creation.
   useEffect(() => {
     const hash = window.location.hash;
     if (!hash.includes("onboarding=1")) return;
-    // Strip the param so it doesn't re-trigger.
     window.location.hash = hash.replace(/[?&]onboarding=1/, "");
     onboardingProviderAuthPendingRef.current = true;
   }, []);
@@ -287,16 +314,16 @@ export function useSessionProviderAuth(input: UseSessionProviderAuthInput) {
     void store.openProviderAuthModal({ returnFocusTarget: "composer" });
   }, [selectedWorkspaceEndpoint, store]);
 
-  // Session is where forced sign-in lands. Keep org-managed cloud providers in
-  // sync here so sign-in applies opencode.json changes before Settings opens.
-  useCloudProviderAutoSync(store.runCloudProviderSync);
+  useCloudProviderAutoSync(refreshCloudProviderSync);
   const snapshot = useProviderAuthStoreSnapshot(store);
 
   return {
     store,
     snapshot,
     cloudProviderSyncReady,
-    cloudProviderList: currentCloudProviderSync?.providerList ?? null,
+    cloudProviderList: liveProviderSync ? null : currentCloudProviderSync?.providerList ?? null,
     refreshCloudProviderSync,
+    resyncGatewaySignIn,
+    liveProviderSync,
   };
 }

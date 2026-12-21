@@ -7,7 +7,6 @@ export const TYPE_ID_SUFFIX_LENGTH = 26
 
 const BASE32_REGEX = /^[0-9a-hjkmnp-tv-z]+$/
 
-// TypeID prefixes are persisted in DB rows; append new entries instead of changing existing values.
 export const idTypesMapNameToPrefix = {
   request: "req",
   user: "usr",
@@ -18,6 +17,7 @@ export const idTypesMapNameToPrefix = {
   rateLimit: "rli",
   org: "org",
   organization: "org",
+  organizationGrant: "ogr",
   orgMembership: "om",
   member: "om",
   invitation: "inv",
@@ -43,6 +43,7 @@ export const idTypesMapNameToPrefix = {
   llmProvider: "lpr",
   llmProviderModel: "lpm",
   llmProviderAccess: "lpa",
+  llmProviderMemberCredential: "lpc",
   desktopPolicy: "dpo",
   desktopPolicyMember: "dpm",
   organizationRole: "orl",
@@ -50,6 +51,8 @@ export const idTypesMapNameToPrefix = {
   scimProvider: "scp",
   scimGroup: "scg",
   scimGroupMember: "sgm",
+  scimGroupRole: "sgr",
+  scimGroupRoleGrant: "sgg",
   scimUserTombstone: "sut",
   ssoConnection: "ssc",
   ssoProvider: "ssp",
@@ -71,8 +74,20 @@ export const idTypesMapNameToPrefix = {
   worker: "wrk",
   workerInstance: "wki",
   daytonaSandbox: "dts",
+  cloudRuntimeInstance: "cri",
   workerToken: "wkt",
   workerBundle: "wkb",
+  automation: "atm",
+  automationRevision: "atv",
+  automationRun: "atr",
+  automationRunEvent: "ate",
+  automationThread: "ath",
+  remoteSessionCommand: "rsc",
+  remoteSessionRequest: "rsr",
+  codemodeRun: "cmr",
+  workflowRun: "wfr",
+  artifactView: "arv",
+  artifactViewRevision: "avr",
   auditEvent: "aev",
   telemetryEvent: "tev",
   telemetrySessionDimension: "tsd",
@@ -84,12 +99,98 @@ export const idTypesMapNameToPrefix = {
   externalMcpConnection: "emc",
   externalMcpConnectionAccessGrant: "emg",
   pluginMcpRequirementBinding: "pmr",
-  telegramConnection: "tgc",
-  telegramPairing: "tgp",
-  telegramChatBinding: "tgb",
-  telegramUpdate: "tgu",
-  memory: "mem",
-  memctx: "mctx",
+
+
+  tempFile: "tmpf",
+  inferenceProvider: "ipr",
+  inferenceProviderModel: "ipm",
+  inferenceProviderCredential: "ipc",
+  inferenceProviderAccess: "ipa",
+  inferenceProviderOauthState: "ipos",
+  inferenceRequestLog: "irl",
+  inferenceUsageRollup: "iur",
+  gatewayKey: "gky",
+  gatewayApiKey: "gak",
+  gatewayModelGroup: "gmg",
+  gatewayModelGroupModel: "gmm",
+  gatewayCredentialSet: "gcs",
+  organizationWebOrigin: "owo",
+  deviceCode: "dvc",
+  workspaceClaimCode: "wcc",
+  auditOperation: "aop",
+  auditEventResource: "aer",
+  auditUsageFact: "auf",
+  platformAuditEvent: "pae",
+  permissionSet: "pms",
+  permissionSetPermission: "psp",
+  permissionSetTeam: "pst",
+  permissionSetMember: "psm",
+  capabilityUsageEvent: "cue",
+  capabilityUsageRollup: "cur",
+  agentPermissionPolicy: "agp",
+  agentPermissionSetting: "aps",
+  orgDefaultModel: "odm",
+  autoRouter: "aur",
+  autoRouterModel: "arm",
+  autoRouterTask: "art",
+  autoRouterAccess: "ara",
+  headlessResumeGrant: "hrsg",
+  desktopStartupReport: "dsr",
+  accountFollowUpAction: "afa",
+  orgPrompt: "osp",
+  orgPromptAccess: "ospa",
+  sandboxOrganization: "sbx",
+  mcpRegistrationStatus: "mrs",
+  mcpRegistrationEvent: "mre",
+  featureIntroState: "fis",
+  configChangeRequest: "ccr",
+  configBlobAlias: "cba",
+  configBlobExport: "cbe",
+  configApplyRun: "car",
+  denInstance: "dni",
+  workbotTeamSetting: "wts",
+  workbotUsageDay: "wud",
+  harnessFeedbackGroup: "hfg",
+  harnessFeedbackReport: "hfr",
+  supportTriageThread: "stt",
+  remoteDevice: "rdv",
+  remoteDeviceEvent: "rde",
+  computerAccess: "cpa",
+  computerGrant: "cpg",
+  cloudComputerGrant: "ccg",
+  cloudComputerTeamGrant: "cctg",
+  computerCommand: "cpc",
+  automationShare: "ats",
+  personalAgent: "pga",
+  personalAgentRevision: "pgv",
+  personalAgentShare: "pgs",
+  personalAgentRequest: "pgq",
+  personalAgentChat: "pgc",
+  personalAgentChatTurn: "pgct",
+  personalAgentEvent: "pge",
+  personalAgentAudience: "pgu",
+  personalAgentSharedLogin: "pgl",
+  personalAgentSlackChannel: "pgk",
+  recordPermission: "rcp",
+  managedOpencodeConfig: "moc",
+  managedOpencodeConfigAssignment: "moa",
+  managedOpencodeConfigDelivery: "mod",
+  listener: "lsn",
+  listenerDelivery: "lsd",
+  memberNotification: "ntf",
+  toolPermissionRule: "tpr",
+  toolApproval: "tpa",
+  cloudCodingInstallation: "cdi",
+  cloudCodingRepository: "cdr",
+  cloudCodingAccessGrant: "cdg",
+  cloudCodingGithubLink: "cdl",
+  cloudCodingTask: "cdt",
+  cloudCodingPushApproval: "cda",
+  cloudCodingPullRequest: "cdp",
+  orgSecret: "sec",
+  orgSecretGrant: "secg",
+  orgSecretRule: "secr",
+  orgSecretUse: "secu",
 } as const
 
 export const denTypeIdPrefixes = idTypesMapNameToPrefix
@@ -112,21 +213,33 @@ type TypeIdSchema<T extends IdTypePrefixNames> = z.ZodType<TypeId<T>, string>
 
 const schemaCache = new Map<IdTypePrefixNames, z.ZodType<string, string>>()
 
+function acceptedTypeIdPrefixes(name: IdTypePrefixNames): readonly string[] {
+  const prefix = idTypesMapNameToPrefix[name]
+  return name === "workflowRun" ? [prefix, idTypesMapNameToPrefix.codemodeRun] : [prefix]
+}
+
+function isTypeIdPrefix(prefix: string): prefix is keyof IdTypesMapPrefixToName {
+  return Object.hasOwn(idTypesMapPrefixToName, prefix)
+}
+
 const buildTypeIdSchema = <const T extends IdTypePrefixNames>(prefix: T): TypeIdSchema<T> => {
   const expectedPrefix = idTypesMapNameToPrefix[prefix]
   const expectedLength = TYPE_ID_SUFFIX_LENGTH + expectedPrefix.length + 1
+  const acceptedPrefixes = acceptedTypeIdPrefixes(prefix)
 
   return z
     .string()
     .length(expectedLength, {
       message: `TypeID must be ${expectedLength} characters (${expectedPrefix}_<26 char suffix>)`,
     })
-    .startsWith(`${expectedPrefix}_`, {
-      message: `TypeID must start with '${expectedPrefix}_'`,
-    })
+    .refine(
+      (input) => acceptedPrefixes.some((acceptedPrefix) => input.startsWith(`${acceptedPrefix}_`)),
+      { message: `TypeID must start with '${expectedPrefix}_'` },
+    )
     .refine(
       (input) => {
-        const suffix = input.slice(expectedPrefix.length + 1)
+        const separator = input.indexOf("_")
+        const suffix = input.slice(separator + 1)
         return BASE32_REGEX.test(suffix)
       },
       { message: "TypeID suffix contains invalid base32 characters" },
@@ -163,20 +276,20 @@ const validateTypeId = <const T extends IdTypePrefixNames>(
   data: unknown,
 ): data is TypeId<T> => typeIdZodSchema(prefix).safeParse(data).success
 
-const inferTypeId = <T extends keyof IdTypesMapPrefixToName>(
+function inferTypeId<T extends keyof IdTypesMapPrefixToName>(
   input: `${T}_${string}`,
-): IdTypesMapPrefixToName[T] => {
+): IdTypesMapPrefixToName[T]
+function inferTypeId(input: string): DenTypeIdName
+function inferTypeId(input: string): DenTypeIdName {
   const parsed = TypeID.fromString(input)
-  const prefix = parsed.getType() as T
-  const typeName = idTypesMapPrefixToName[prefix]
-
-  if (typeName === undefined) {
+  const rawPrefix = parsed.getType()
+  if (!isTypeIdPrefix(rawPrefix)) {
     throw new Error(
-      `Unknown TypeID prefix '${prefix}'. Registered prefixes: ${Object.keys(idTypesMapPrefixToName).join(", ")}`,
+      `Unknown TypeID prefix '${rawPrefix}'. Registered prefixes: ${Object.keys(idTypesMapPrefixToName).join(", ")}`,
     )
   }
 
-  return typeName
+  return idTypesMapPrefixToName[rawPrefix]
 }
 
 const typeIdFromString = <const T extends IdTypePrefixNames>(
@@ -187,7 +300,7 @@ const typeIdFromString = <const T extends IdTypePrefixNames>(
   const expectedPrefix = idTypesMapNameToPrefix[typeName]
   const actualPrefix = parsed.getType()
 
-  if (actualPrefix !== expectedPrefix) {
+  if (!acceptedTypeIdPrefixes(typeName).includes(actualPrefix)) {
     throw new Error(
       `TypeID prefix mismatch: expected '${expectedPrefix}' but got '${actualPrefix}'`,
     )

@@ -1,4 +1,5 @@
 /** @jsxImportSource react */
+import { formatRelativeTime } from "@/app/utils";
 import type { CloudImportedPlugin, CloudImportedProvider } from "../../../../app/cloud/import-state";
 import type {
   DenOrgMarketplaceResolved,
@@ -36,16 +37,37 @@ import {
 } from "../settings-list";
 import { t } from "@/i18n";
 import { useCloudSession } from "./cloud-session-provider";
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { AudienceRow, ProviderActions } from "../pages/audience-rows";
+import { ArrowUpRight, Lock, RefreshCcw, Users } from "lucide-react";
+import { shareLockedLine, type OrganizationShareEmptyState } from "../provider-share/device-provider-share";
+import { OrganizationMark, ProviderList, ProviderMeta, ProviderRow, ProviderStatus, ProviderTile } from "../pages/provider-rows";
 
-type ResourceActionKind = "import" | "remove" | "sync";
+export type CloudProviderRowStatus =
+  | "connected"
+  | "credential_unverified"
+  | "credential_rejected"
+  | "syncing"
+  | "error"
+  | "conflict"
+  | "blocked"
+  | "needs_credential"
+  | "needs_server"
+  | "unavailable";
 
 export type CloudProviderRow = {
   key: string;
   cloudProviderId: string;
   provider: DenOrgLlmProvider | null;
   imported: CloudImportedProvider | null;
-  status: "available" | "imported" | "out_of_sync" | "removed_from_cloud";
+  status: CloudProviderRowStatus;
   name: string;
+  detail: string;
+  metaId?: string;
+  sourceProviderId?: string | null;
+  modelCountLabel?: string | null;
+  access?: string | null;
+  credentialReady?: boolean;
 };
 
 export type CloudPluginRow = {
@@ -59,7 +81,7 @@ const statusBadgeVariants = cva("", {
   variants: {
     tone: {
       ready: "border-green-7/30 bg-green-3/20 text-green-11",
-      warning: "border-amber-7/30 bg-amber-3/20 text-amber-11",
+      warning: "border-dls-border bg-dls-hover text-dls-text",
       error: "border-red-7/30 bg-red-3/20 text-red-11",
       neutral: "border-gray-6/60 bg-gray-3/20 text-gray-11",
     },
@@ -80,6 +102,31 @@ function resourceStatusTone(status: string) {
       return "error" as const;
     default:
       return "neutral" as const;
+  }
+}
+
+function cloudProviderStatusLabel(status: CloudProviderRowStatus) {
+  switch (status) {
+    case "credential_unverified":
+      return "Not checked yet";
+    case "credential_rejected":
+      return "Key not accepted";
+    case "connected":
+      return t("den.cloud_provider_connected");
+    case "syncing":
+      return t("den.cloud_provider_syncing");
+    case "error":
+      return t("den.cloud_provider_error");
+    case "conflict":
+      return t("den.cloud_provider_conflict");
+    case "blocked":
+      return t("den.cloud_provider_blocked");
+    case "needs_credential":
+      return t("den.cloud_provider_needs_credential");
+    case "needs_server":
+      return t("den.cloud_provider_needs_server");
+    case "unavailable":
+      return t("den.cloud_provider_imports_unavailable");
   }
 }
 
@@ -144,349 +191,212 @@ function MarketplacePluginListItem({
         onClick={() => void onImportPlugin(row.marketplaceId, row.plugin)}
         disabled={actionId !== null}
       >
-        {actionBusy ? t("den.importing") : row.status === "available" ? t("den.import_provider") : t("den.sync")}
+        {actionBusy ? t("den.importing_plugin") : row.status === "available" ? t("den.import_plugin") : t("den.sync")}
       </Button>
     </SettingsListItem>
   );
 }
 
+export type OpenWorkModelsToggle =
+  | { managed?: false; turnedOff: boolean; busy: boolean; onToggle: (enabled: boolean) => void | Promise<void> }
+  | { managed: true };
+
 interface CloudProviderListItemProps {
   actionId: string | null;
-  actionKind: ResourceActionKind | null;
   row: CloudProviderRow;
-  onImport: (cloudProviderId: string, providerName: string) => void | Promise<void>;
-  onRemove?: (cloudProviderId: string, providerName: string) => void | Promise<void>;
-  onSync: (cloudProviderId: string, providerName: string) => void | Promise<void>;
+  onRetry: (cloudProviderId: string) => void | Promise<void>;
+  openWorkModelsToggle?: OpenWorkModelsToggle;
+  organizationName?: string;
 }
 
-function CloudProviderListItem({ actionId, actionKind, row, onImport, onRemove, onSync }: CloudProviderListItemProps) {
+function cloudProviderRowStatus(status: CloudProviderRowStatus) {
+  switch (status) {
+    case "connected":
+      return <ProviderStatus tone="ready">Ready to use</ProviderStatus>;
+    case "error":
+    case "conflict":
+      return <ProviderStatus tone="error">{cloudProviderStatusLabel(status)}</ProviderStatus>;
+    case "blocked":
+      return <ProviderStatus tone="locked">{cloudProviderStatusLabel(status)}</ProviderStatus>;
+    case "credential_rejected":
+    case "needs_credential":
+    case "needs_server":
+      return <ProviderStatus tone="attention">{cloudProviderStatusLabel(status)}</ProviderStatus>;
+    default:
+      return <ProviderStatus tone="neutral">{cloudProviderStatusLabel(status)}</ProviderStatus>;
+  }
+}
+
+function CloudProviderListItem({ actionId, row, onRetry, openWorkModelsToggle, organizationName }: CloudProviderListItemProps) {
   const actionBusy = actionId === row.cloudProviderId;
-  const actionLabel = !actionBusy
-    ? null
-    : actionKind === "import"
-      ? t("den.importing")
-      : actionKind === "sync"
-        ? t("den.syncing")
-        : t("den.removing");
-  const source = row.provider?.source === "custom" ? "custom" : "managed";
-  const modelCount = row.provider?.models.length ?? 0;
-  const cloudProviderDetail = modelCount === 0
-    ? `All Models · ${source} provider`
-    : t("den.cloud_provider_detail", { count: modelCount, source });
-  const cloudProviderSyncDetail = modelCount === 0
-    ? `Cloud provider changed. Sync the All Models ${source} config into this workspace.`
-    : t("den.cloud_provider_sync_detail", { count: modelCount, source });
+  const status = actionBusy ? "syncing" : row.status;
+  const providerId = row.sourceProviderId ?? row.imported?.sourceProviderId ?? row.provider?.providerId ?? "";
+  const aside = row.access
+    ? <><Users className="size-4" strokeWidth={1.5} aria-hidden />{row.access}</>
+    : row.modelCountLabel ? <span className="tabular-nums">{row.modelCountLabel}</span> : null;
+  const toggle = row.provider?.source === "openwork" ? openWorkModelsToggle : undefined;
+
+  if (toggle?.managed) {
+    return (
+      <ProviderRow
+        testId="org-openwork-models-provider"
+        scope="organization"
+        tile={<ProviderTile providerId={providerId} name={row.name} />}
+        name={row.name}
+        status={cloudProviderRowStatus(status)}
+        meta={<ProviderMeta id={row.metaId} parts={[row.detail, organizationName ? `Managed by ${organizationName}` : "Managed by your organization"]} />}
+        aside={aside}
+      />
+    );
+  }
+
+  if (toggle) {
+    return (
+      <ProviderRow
+        testId="org-openwork-models-provider"
+        scope="organization"
+        tile={<ProviderTile providerId={providerId} name={row.name} />}
+        name={row.name}
+        status={toggle.turnedOff ? <ProviderStatus tone="neutral">Turned off</ProviderStatus> : cloudProviderRowStatus(status)}
+        meta={<ProviderMeta id={row.metaId} parts={[toggle.turnedOff ? "Turned off on this device" : row.detail]} />}
+        aside={aside}
+        actions={<Button variant="ghost" disabled={toggle.busy} onClick={() => void toggle.onToggle(toggle.turnedOff)}>{toggle.turnedOff ? "Turn on" : "Turn off"}</Button>}
+      />
+    );
+  }
 
   return (
-    <SettingsListItem>
-      <SettingsListItemContent>
-        <SettingsListTitle>
-          <SettingsListItemTitle>{row.name}</SettingsListItemTitle>
-          {row.status !== "available" ? (
-            <SettingsPill className={statusBadgeVariants({ tone: resourceStatusTone(row.status) })}>
-              {row.status === "imported"
-                ? t("den.imported_badge")
-                : row.status === "out_of_sync"
-                  ? t("den.out_of_sync_badge")
-                  : t("den.removed_from_cloud_badge")}
-            </SettingsPill>
-          ) : null}
-        </SettingsListTitle>
-        <SettingsListItemDescription>
-          {[
-            row.provider?.providerId ?? row.imported?.providerId,
-            row.provider?.hasApiKey ? t("den.credentials_ready_badge") : null,
-            row.status === "removed_from_cloud"
-              ? t("den.cloud_provider_removed_detail", {
-                  providerId: row.imported?.providerId ?? row.name,
-                })
-              : row.status === "out_of_sync"
-                ? cloudProviderSyncDetail
-                : cloudProviderDetail,
-          ].filter(Boolean).join(" · ")}
-        </SettingsListItemDescription>
-      </SettingsListItemContent>
-      <SettingsListItemActions>
-        {row.status === "out_of_sync" && row.provider ? (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void onSync(row.cloudProviderId, row.name)}
-            disabled={actionId !== null}
-          >
-            {actionBusy && actionKind === "sync" ? t("den.syncing") : t("den.sync")}
-          </Button>
-        ) : null}
-        {row.status === "available" && row.provider ? (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void onImport(row.cloudProviderId, row.name)}
-            disabled={actionId !== null}
-          >
-            {actionBusy ? actionLabel : t("den.import_provider")}
-          </Button>
-        ) : null}
-        {row.status !== "available" && onRemove ? (
-          <Button
-            variant="destructive"
-            size="sm"
-            onClick={() => void onRemove(row.cloudProviderId, row.name)}
-            disabled={actionId !== null}
-          >
-            {actionBusy ? actionLabel : row.status === "removed_from_cloud" ? t("den.uninstall") : t("common.remove")}
-          </Button>
-        ) : null}
-      </SettingsListItemActions>
-    </SettingsListItem>
-  );
-}
-
-export interface MarketplacePluginsSectionProps {
-  actionError: string | null;
-  actionId: string | null;
-  activeMarketplaceId: string | null;
-  busy: boolean;
-  marketplaces: DenOrgMarketplaceResolved[];
-  rowsByMarketplace: Record<string, CloudPluginRow[]>;
-  statusError: string | null;
-  onImportPlugin: (marketplaceId: string | null, plugin: DenOrgPlugin) => void | Promise<void>;
-  onRefresh: () => void | Promise<void>;
-  onSelectMarketplace: (marketplaceId: string) => void;
-}
-
-export function MarketplacePluginsSection({
-  actionError,
-  actionId,
-  activeMarketplaceId,
-  busy,
-  marketplaces,
-  rowsByMarketplace,
-  statusError,
-  onImportPlugin,
-  onRefresh,
-  onSelectMarketplace,
-}: MarketplacePluginsSectionProps) {
-  const { hasActiveOrg } = useCloudSession();
-  const [searchQuery, setSearchQuery] = React.useState("");
-  const selectedMarketplace =
-    marketplaces.find((entry) => entry.marketplace.id === activeMarketplaceId) ?? marketplaces[0] ?? null;
-  const selectedRows = selectedMarketplace ? rowsByMarketplace[selectedMarketplace.marketplace.id] ?? [] : [];
-  const visibleRows = useSearch({ items: selectedRows, keys: pluginSearchKeys, query: searchQuery });
-  const pluginGroups = [
-    { value: "available", label: "Available", rows: visibleRows.filter((row) => row.status === "available") },
-    { value: "out_of_sync", label: t("den.out_of_sync_badge"), rows: visibleRows.filter((row) => row.status === "out_of_sync") },
-    { value: "imported", label: t("den.imported_badge"), rows: visibleRows.filter((row) => row.status === "imported") },
-  ].filter((group) => group.rows.length > 0);
-
-  return (
-    <SettingsSection>
-      <SettingsSectionHeader>
-        <SettingsSectionHeaderContent>
-          <SettingsSectionHeaderTitle>
-            Marketplaces & Plugins
-          </SettingsSectionHeaderTitle>
-          <SettingsSectionHeaderDescription>
-            Browse organization marketplaces and import plugin files into this workspace.
-          </SettingsSectionHeaderDescription>
-        </SettingsSectionHeaderContent>
-        <SettingsSectionHeaderActions>
-          <RefreshButton
-            busy={busy}
-            disabled={[busy, !hasActiveOrg].some(Boolean)}
-            onRefresh={onRefresh}
-          >
-            {t("den.refresh")}
-          </RefreshButton>
-        </SettingsSectionHeaderActions>
-      </SettingsSectionHeader>
-
-      {actionError ?? statusError ? (
-        <SettingsNotice tone="error">{actionError ?? statusError}</SettingsNotice>
-      ) : null}
-
-      {!busy && marketplaces.length === 0 ? (
-        <SettingsListEmptyState>
-          {hasActiveOrg ? "No marketplaces are available yet." : "Choose an organization to view marketplaces."}
-        </SettingsListEmptyState>
-      ) : null}
-
-      {marketplaces.length > 0 ? (
-        <Tabs
-          value={selectedMarketplace?.marketplace.id}
-          onValueChange={onSelectMarketplace}
-          className="gap-y-3"
+    <ProviderRow
+      scope="organization"
+      tile={<ProviderTile providerId={providerId} name={row.name} />}
+      name={row.name}
+      status={cloudProviderRowStatus(status)}
+      meta={<ProviderMeta id={row.metaId} parts={[row.detail]} />}
+      aside={aside}
+      actions={status === "credential_rejected" ? <span className="text-xs text-muted-foreground">Contact your admin</span> : row.status === "error" && row.provider ? (
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void onRetry(row.cloudProviderId)}
+          disabled={actionId !== null}
         >
-          <TabsList className="max-w-full justify-start overflow-x-auto">
-            {marketplaces.map((entry) => (
-              <TabsTrigger
-                key={entry.marketplace.id}
-                value={entry.marketplace.id}
-                className="flex-none"
-              >
-                {entry.marketplace.name}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-
-          <Field>
-            <FieldLabel className="sr-only" htmlFor="marketplace-plugin-search">
-              Search
-            </FieldLabel>
-            <SettingsListSearchInput
-              id="marketplace-plugin-search"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.currentTarget.value)}
-            />
-            <FieldDescription className="sr-only">Search for a plugin.</FieldDescription>
-          </Field>
-
-          <TabsContent value={selectedMarketplace?.marketplace.id}>
-            {visibleRows.length > 0 ? (
-              <Accordion multiple defaultValue={["available", "out_of_sync"]}>
-                {pluginGroups.map((group) => (
-                  <AccordionItem key={group.value} value={group.value}>
-                    <AccordionTrigger className="items-center hover:no-underline group gap-x-3">
-                      <span className="group-hover:underline">{group.label}</span>
-                      <SettingsPill>{group.rows.length}</SettingsPill>
-                    </AccordionTrigger>
-                    <AccordionContent className="px-1.5 pb-1.5">
-                      <SettingsList>
-                        {group.rows.map((row) => (
-                          <MarketplacePluginListItem
-                            key={row.plugin.id}
-                            actionId={actionId}
-                            row={row}
-                            onImportPlugin={onImportPlugin}
-                          />
-                        ))}
-                      </SettingsList>
-                    </AccordionContent>
-                  </AccordionItem>
-                ))}
-              </Accordion>
-            ) : null}
-
-            {selectedRows.length > 0 && visibleRows.length === 0 ? (
-              <SettingsListEmptyState>No plugins match your search.</SettingsListEmptyState>
-            ) : null}
-
-            {selectedMarketplace && selectedRows.length === 0 ? (
-              <SettingsListEmptyState>This marketplace does not have plugins yet.</SettingsListEmptyState>
-            ) : null}
-          </TabsContent>
-        </Tabs>
+          {actionBusy ? t("den.cloud_provider_syncing") : t("den.cloud_provider_retry")}
+        </Button>
       ) : null}
-    </SettingsSection>
+    />
   );
 }
 
 export interface CloudProvidersSectionProps {
+  audience?: boolean;
+  shareEmptyState?: OrganizationShareEmptyState;
   actionError: string | null;
   actionId: string | null;
-  actionKind: ResourceActionKind | null;
   busy: boolean;
   rows: CloudProviderRow[];
-  onImport: (cloudProviderId: string, providerName: string) => void | Promise<void>;
   onRefresh: () => void | Promise<void>;
-  onRemove?: (cloudProviderId: string, providerName: string) => void | Promise<void>;
-  onSync: (cloudProviderId: string, providerName: string) => void | Promise<void>;
+  onRetry: (cloudProviderId: string) => void | Promise<void>;
+  onOpenDen?: () => void;
+  onManageGateway?: () => void;
+  onManageProvider?: (id: string) => void;
+  onOpenModelConnections?: () => void;
+  lastVerifiedAt?: string | number | null;
+  additionalRows?: React.ReactNode;
+  additionalProviderIds?: readonly string[];
+  waitingRows?: readonly CloudProviderRow[];
+  openWorkModelsToggle?: OpenWorkModelsToggle;
 }
 
-export function CloudProvidersSection({
-  actionError,
-  actionId,
-  actionKind,
-  busy,
-  rows,
-  onImport,
-  onRefresh,
-  onRemove,
-  onSync,
-}: CloudProvidersSectionProps) {
-  const { hasActiveOrg } = useCloudSession();
-  const [searchQuery, setSearchQuery] = React.useState("");
-  const visibleRows = useSearch({ items: rows, keys: nameSearchKeys, query: searchQuery });
-  const providerGroups = [
-    { value: "available", label: "Available", rows: visibleRows.filter((row) => row.status === "available") },
-    { value: "out_of_sync", label: t("den.out_of_sync_badge"), rows: visibleRows.filter((row) => row.status === "out_of_sync") },
-    { value: "imported", label: t("den.imported_badge"), rows: visibleRows.filter((row) => row.status === "imported") },
-    { value: "removed_from_cloud", label: t("den.removed_from_cloud_badge"), rows: visibleRows.filter((row) => row.status === "removed_from_cloud") },
-  ].filter((group) => group.rows.length > 0);
+export function OrganizationShareEmpty({ state, organizationName, onOpenDen }: {
+  state: NonNullable<OrganizationShareEmptyState>;
+  organizationName: string;
+  onOpenDen?: () => void;
+}) {
+  if (state.kind === "locked") {
+    return <p data-testid="organization-share-empty" data-state="locked" className="flex items-center gap-2 rounded-2xl border border-dashed border-dls-border px-5 py-4 text-sm text-muted-foreground">
+      <Lock className="size-4 shrink-0" strokeWidth={1.5} aria-hidden />
+      <span>{shareLockedLine(state.managerName, organizationName)}</span>
+    </p>;
+  }
+  return <div data-testid="organization-share-empty" data-state={state.kind} className="flex flex-col gap-3 rounded-2xl border border-dashed border-dls-border px-5 py-4 sm:flex-row sm:items-center">
+    <p className="min-w-0 flex-1 text-sm text-muted-foreground">
+      {state.kind === "share"
+        ? `Nothing shared with ${organizationName} yet. Teammates can't use the keys on this device.`
+        : `Nothing shared with ${organizationName} yet.`}
+    </p>
+    {state.kind === "add" && onOpenDen ? <Button variant="outline" className="shrink-0 self-start sm:self-center" onClick={onOpenDen}>Add a provider<ArrowUpRight className="size-3.5" aria-hidden /></Button> : null}
+  </div>;
+}
 
-  return (
-    <SettingsSection>
-      <SettingsSectionHeader>
-        <SettingsSectionHeaderContent>
-          <SettingsSectionHeaderTitle>
-            {t("den.cloud_providers_title")}
-          </SettingsSectionHeaderTitle>
-          <SettingsSectionHeaderDescription>{t("den.cloud_providers_hint")}</SettingsSectionHeaderDescription>
-        </SettingsSectionHeaderContent>
-        <SettingsSectionHeaderActions>
-          <RefreshButton
-            busy={busy}
-            disabled={[busy, !hasActiveOrg].some(Boolean)}
-            onRefresh={onRefresh}
-          >
-            {t("den.refresh")}
-          </RefreshButton>
-        </SettingsSectionHeaderActions>
-      </SettingsSectionHeader>
-
+export function CloudProvidersSection({ audience, actionError, actionId, busy, rows, waitingRows = [], onRefresh, onRetry, onOpenDen, onManageGateway = onOpenDen, onManageProvider, onOpenModelConnections, lastVerifiedAt, additionalRows, additionalProviderIds = [], shareEmptyState, openWorkModelsToggle }: CloudProvidersSectionProps) {
+  const { hasActiveOrg, activeOrgName } = useCloudSession();
+  const organizationName = activeOrgName || "your organization";
+  const verified = lastVerifiedAt ? new Date(lastVerifiedAt) : null;
+  const timestamp = verified && Number.isFinite(verified.getTime()) ? formatRelativeTime(verified.getTime()) : null;
+  const providerCount = new Set([...rows, ...waitingRows].map((row) => row.cloudProviderId).concat(additionalProviderIds)).size;
+  const credentialCount = rows.filter((row) => row.credentialReady).length;
+  if (audience) {
+    const visible = [...rows, ...waitingRows].filter(row => row.provider?.source !== "openwork" && row.imported?.source !== "openwork" && row.metaId !== "openwork");
+    const count = visible.length + additionalProviderIds.length;
+    const entireTeam = visible.length > 0 && !additionalProviderIds.length && visible.every(row => row.provider?.access?.allMembers);
+    return <section className="space-y-3" aria-labelledby="ai-providers-organization">
+      <div className="flex items-center justify-between">
+        <h2 id="ai-providers-organization" className="text-base font-medium">{entireTeam ? "My entire organization" : "My organization"}</h2>
+        <ProviderActions label="organization providers">
+          <DropdownMenuItem disabled={busy || !hasActiveOrg} onClick={() => void onRefresh()}>Sync now</DropdownMenuItem>
+          {onOpenModelConnections ? <DropdownMenuItem onClick={onOpenModelConnections}>My model connections</DropdownMenuItem> : null}
+          {onOpenDen ? <DropdownMenuItem onClick={onManageGateway}>Manage in AI Gateway</DropdownMenuItem> : null}
+          {openWorkModelsToggle && !openWorkModelsToggle.managed ? <DropdownMenuItem disabled={openWorkModelsToggle.busy} onClick={() => void openWorkModelsToggle.onToggle(openWorkModelsToggle.turnedOff)}>{openWorkModelsToggle.turnedOff ? "Turn on OpenWork Models" : "Turn off OpenWork Models"}</DropdownMenuItem> : null}
+        </ProviderActions>
+      </div>
       {actionError ? <SettingsNotice tone="error">{actionError}</SettingsNotice> : null}
-
-      {!busy && rows.length === 0 ? (
-        <SettingsListEmptyState>
-          {hasActiveOrg ? t("den.no_cloud_providers") : t("den.choose_org_for_providers")}
-        </SettingsListEmptyState>
-      ) : null}
-
-      {rows.length > 0 ? (
-        <>
-          <Field>
-            <FieldLabel className="sr-only" htmlFor="cloud-provider-search">
-              Search
-            </FieldLabel>
-            <SettingsListSearchInput
-              id="cloud-provider-search"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.currentTarget.value)}
-            />
-            <FieldDescription className="sr-only">Search for a provider.</FieldDescription>
-          </Field>
-
-          {visibleRows.length > 0 ? (
-            <Accordion multiple defaultValue={["available", "imported", "out_of_sync"]}>
-              {providerGroups.map((group) => (
-                <AccordionItem key={group.value} value={group.value}>
-                  <AccordionTrigger className="items-center hover:no-underline group gap-x-3">
-                    <span className="group-hover:underline">{group.label}</span>
-                    <SettingsPill>{group.rows.length}</SettingsPill>
-                  </AccordionTrigger>
-                  <AccordionContent className="px-1.5 pb-1.5">
-                    <SettingsList>
-                      {group.rows.map((row) => (
-                        <CloudProviderListItem
-                          key={row.key}
-                          actionId={actionId}
-                          actionKind={actionKind}
-                          row={row}
-                          onImport={onImport}
-                          onRemove={onRemove}
-                          onSync={onSync}
-                        />
-                      ))}
-                    </SettingsList>
-                  </AccordionContent>
-                </AccordionItem>
-              ))}
-            </Accordion>
-          ) : (
-            <SettingsListEmptyState>No providers match your search.</SettingsListEmptyState>
-          )}
-        </>
-      ) : null}
-    </SettingsSection>
-  );
+      {!count ? <p className="text-muted-foreground" role="status">{busy ? "Loading organization providers…" : !hasActiveOrg ? t("den.choose_org_for_providers") : shareEmptyState?.kind === "locked" ? shareLockedLine(shareEmptyState.managerName, organizationName) : "No providers shared with you yet."}</p> : <ProviderList>
+        {visible.map(row => {
+          const id = row.sourceProviderId ?? row.imported?.sourceProviderId ?? row.provider?.providerId ?? "";
+          const access = row.provider?.access?.allMembers ? `Everyone at ${organizationName}` : row.access || `Managed by ${organizationName}`;
+          const normal = row.status === "connected" || row.status === "credential_unverified";
+          return <AudienceRow key={row.key} team id={id} name={row.name} state={normal ? access : cloudProviderStatusLabel(row.status)}>
+            {row.status === "error" && row.provider ? <Button variant="outline" size="sm" disabled={actionId !== null} onClick={() => void onRetry(row.cloudProviderId)}>Retry</Button> : null}
+            {onOpenDen ? <ProviderActions label={row.name}>
+              {onManageProvider && row.cloudProviderId.startsWith("ipr_")
+                ? <DropdownMenuItem onClick={() => onManageProvider(row.cloudProviderId)}>Manage models and access</DropdownMenuItem>
+                : <DropdownMenuItem onClick={onManageGateway}>Manage in AI Gateway</DropdownMenuItem>}
+            </ProviderActions> : null}
+          </AudienceRow>;
+        })}
+        {additionalRows}
+      </ProviderList>}
+    </section>;
+  }
+  const renderRow = (row: CloudProviderRow) => <CloudProviderListItem key={row.key} actionId={actionId} row={row} onRetry={onRetry} openWorkModelsToggle={openWorkModelsToggle} organizationName={activeOrgName} />;
+  return <section className="flex flex-col gap-3" aria-labelledby="ai-providers-organization">
+    <div className="space-y-1">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          {activeOrgName ? <OrganizationMark name={activeOrgName} /> : null}
+          <h2 id="ai-providers-organization" className="min-w-0 truncate text-base font-medium text-dls-text">From {organizationName}</h2>
+          <span className="shrink-0 rounded-full bg-blue-3 px-2 py-0.5 text-xs font-medium text-blue-11">Managed in Den</span>
+        </div>
+        <div className="-mr-2 flex shrink-0 items-center gap-1">
+          {onOpenModelConnections ? <Button variant="ghost" size="sm" onClick={onOpenModelConnections}>My model connections</Button> : null}
+          {onOpenDen ? <Button variant="ghost" size="sm" onClick={onOpenDen}>Open in Den<ArrowUpRight className="size-3.5" aria-hidden /></Button> : null}
+        </div>
+      </div>
+      <p className="text-sm text-muted-foreground">Your organization pays for and manages these. Members call them through the OpenWork Gateway; upstream credentials never reach this device.</p>
+    </div>
+    {actionError ? <SettingsNotice tone="error">{actionError}</SettingsNotice> : null}
+    {busy && !providerCount ? <div role="status" aria-label="Loading organization providers" className="grid gap-2">{[0, 1].map((key) => <div key={key} className="h-16 animate-pulse rounded-2xl bg-muted" />)}</div> : null}
+    {!busy && !providerCount ? hasActiveOrg && shareEmptyState
+      ? <OrganizationShareEmpty state={shareEmptyState} organizationName={organizationName} onOpenDen={onManageGateway} />
+      : <SettingsListEmptyState>{hasActiveOrg ? t("den.no_cloud_providers") : t("den.choose_org_for_providers")}</SettingsListEmptyState> : null}
+    {providerCount ? <ProviderList>
+      {rows.map(renderRow)}
+      {additionalRows}
+      {waitingRows.map(renderRow)}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-dls-surface-muted px-4 py-2.5 text-xs text-muted-foreground">
+        <span className="inline-flex items-center gap-2"><RefreshCcw className="size-3.5" aria-hidden />{timestamp ? `Synced with Den ${timestamp}` : "Not synced with Den yet"} · {providerCount === 1 ? "1 provider" : `${providerCount} providers`}, {credentialCount === 1 ? "1 credential" : `${credentialCount} credentials`}</span>
+        <Button variant="ghost" size="sm" disabled={busy || !hasActiveOrg} onClick={() => void onRefresh()}>{busy ? "Syncing…" : "Sync now"}</Button>
+      </div>
+    </ProviderList> : null}
+  </section>;
 }

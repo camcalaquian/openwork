@@ -1,4 +1,6 @@
 import { truncateText } from "./binary-content.js"
+import { Parser } from "htmlparser2"
+import { sanitizeGmailQuoteHtml, type GmailDraftQuote } from "./gmail.js"
 
 export { truncateText } from "./binary-content.js"
 
@@ -14,15 +16,24 @@ export type GoogleWorkspaceAttachmentData = {
   dataBase64: string
 }
 
-export type GoogleWorkspaceGmailMessage = {
+type GmailMessageMetadata = {
   id: string
   threadId: string
+  internalDate: number | null
   from: string
   to: string
+  cc: string
+  bcc: string
+  replyTo: string
   subject: string
   date: string
   snippet: string
+  labelIds: string[]
+}
+
+export type GoogleWorkspaceGmailMessage = GmailMessageMetadata & {
   body: string
+  bodyTruncated: boolean
   attachments: GoogleWorkspaceAttachment[]
 }
 
@@ -37,6 +48,8 @@ export type GoogleWorkspaceCalendarEvent = {
   htmlLink: string
   attendees: string[]
   meetLink: string | null
+  recurringEventId: string | null
+  recurrence: string[] | null
 }
 
 export type GoogleWorkspaceDriveFile = {
@@ -62,12 +75,14 @@ export type GoogleWorkspaceDrivePermission = {
 type GmailBodyState = {
   plain: string | null
   html: string | null
+  htmlSource?: string
   attachments: GoogleWorkspaceAttachment[]
 }
 
 const GMAIL_QUOTE_BODY_LIMIT = 10_000
-const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-const UTC_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+const GMAIL_HTML_INPUT_BYTE_LIMIT = 1_000_000
+const GMAIL_MESSAGE_BODY_LIMIT = 100_000
+const HTML_BLOCK_ELEMENTS = new Set(["div", "p", "blockquote", "section", "article", "header", "footer", "address", "pre", "ul", "ol", "li", "table", "tr", "h1", "h2", "h3", "h4", "h5", "h6"])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -93,27 +108,52 @@ function readNumber(record: Record<string, unknown>, key: string): number | null
   return typeof value === "number" && Number.isFinite(value) ? value : null
 }
 
-function decodeBase64Url(value: string): string {
+function decodeBase64Url(value: string, byteLimit?: number): string {
   try {
-    return Buffer.from(value, "base64url").toString("utf8")
+    const encoded = byteLimit === undefined ? value : value.slice(0, Math.floor(byteLimit / 3) * 4)
+    return Buffer.from(encoded, "base64url").toString("utf8")
   } catch {
     return ""
   }
 }
 
-function stripHtml(value: string): string {
-  return value
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/g, "'")
+function withoutDeclaredHtmlEntities(value: string): string {
+  const lower = value.toLowerCase()
+  const declaration = lower.indexOf("<!entity")
+  if (declaration === -1) return value
+  const end = lower.indexOf("]>", declaration)
+  return end === -1 ? "" : value.slice(end + 2)
+}
+
+function htmlToPlainText(value: string, preserveBlocks = false): string {
+  let text = ""
+  let omittedDepth = 0
+  const parser = new Parser({
+    onopentag(name) {
+      if (omittedDepth > 0) {
+        omittedDepth += 1
+      } else if (name === "script" || name === "style") {
+        text += " "
+        omittedDepth = 1
+      } else {
+        text += name === "br" || (preserveBlocks && HTML_BLOCK_ELEMENTS.has(name)) ? "\n" : " "
+      }
+    },
+    ontext(content) {
+      if (omittedDepth === 0) text += content
+    },
+    onclosetag(name) {
+      if (omittedDepth > 0) {
+        omittedDepth -= 1
+        if (omittedDepth === 0) text += " "
+      } else {
+        text += name === "p" || (preserveBlocks && HTML_BLOCK_ELEMENTS.has(name)) ? "\n" : " "
+      }
+    },
+  }, { decodeEntities: true })
+  parser.end(withoutDeclaredHtmlEntities(value))
+  return text
+    .replaceAll("\u00a0", " ")
     .replace(/[ \t\f\v]+/g, " ")
     .replace(/\n\s+/g, "\n")
     .trim()
@@ -139,7 +179,8 @@ function collectGmailPart(part: Record<string, unknown>, state: GmailBodyState) 
       state.plain = decodeBase64Url(data)
     }
     if (data && mimeType === "text/html" && state.html === null) {
-      state.html = stripHtml(decodeBase64Url(data))
+      state.htmlSource = decodeBase64Url(data, GMAIL_HTML_INPUT_BYTE_LIMIT)
+      state.html = htmlToPlainText(state.htmlSource)
     }
   }
 
@@ -163,10 +204,13 @@ function readGmailHeaders(payload: Record<string, unknown>) {
   return headers
 }
 
-export function extractGmailThreadReplyContext(json: unknown): { lastMessageId: string; references: string } | null {
+function lastNonDraftGmailMessage(json: unknown): unknown {
   const root = isRecord(json) ? json : {}
-  const messages = readArray(root, "messages")
-  const lastMessage = messages.at(-1)
+  return readArray(root, "messages").slice().reverse().find((message) => isRecord(message) && !readArray(message, "labelIds").includes("DRAFT"))
+}
+
+export function extractGmailThreadReplyContext(json: unknown): { lastMessageId: string; references: string } | null {
+  const lastMessage = lastNonDraftGmailMessage(json)
   if (!isRecord(lastMessage)) return null
 
   const payload = readRecord(lastMessage, "payload")
@@ -180,28 +224,48 @@ export function extractGmailThreadReplyContext(json: unknown): { lastMessageId: 
   return { lastMessageId, references }
 }
 
-function formatGmailQuoteDate(value: string): string {
+function formatGmailQuoteDate(value: string, timeZone?: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return `${UTC_WEEKDAYS[date.getUTCDay()]}, ${String(date.getUTCDate()).padStart(2, "0")} ${UTC_MONTHS[date.getUTCMonth()]} ${date.getUTCFullYear()} at ${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")} UTC`
+  const offset = value.match(/([+-]\d{2})(\d{2})(?:\s*\([^)]*\))?\s*$/)
+  const obsoleteZone = value.match(/\b(UT|GMT|[ECMP][SD]T)\s*$/i)?.[1]?.toUpperCase()
+  const namedOffsets: Record<string, string> = { UT: "+00:00", GMT: "+00:00", EST: "-05:00", EDT: "-04:00", CST: "-06:00", CDT: "-05:00", MST: "-07:00", MDT: "-06:00", PST: "-08:00", PDT: "-07:00" }
+  const zone = timeZone ?? (offset ? `${offset[1]}:${offset[2]}` : namedOffsets[obsoleteZone ?? ""])
+  if (!zone) return value
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone, weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", hour12: true,
+  })
+  const parts = new Map(formatter.formatToParts(date).map((part) => [part.type, part.value]))
+  return `${parts.get("weekday")}, ${parts.get("month")} ${parts.get("day")}, ${parts.get("year")} at ${parts.get("hour")}:${parts.get("minute")} ${parts.get("dayPeriod")}`
+}
+
+function escapeQuoteHtml(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
 }
 
 export function gmailBodyHasQuotedHistory(body: string): boolean {
   return /^>\s?/m.test(body) && /^.*wrote:\s*$/m.test(body)
 }
 
-export function buildGmailQuoteBlock(input: { from: string; date: string; body: string }): string {
-  const header = input.date ? `On ${formatGmailQuoteDate(input.date)}, ${input.from} wrote:` : `${input.from} wrote:`
+export function buildGmailQuote(input: { from: string; date: string; body: string; html?: string; timeZone?: string }): GmailDraftQuote {
+  const mailbox = input.from.match(/^\s*(.*?)\s*<([^<>\s]+@[^<>\s]+)>\s*$/)
+  const name = mailbox?.[1]?.replace(/^"(.*)"$/, "$1")
+  const email = mailbox?.[2] ?? (/^[^<>\s]+@[^<>\s]+$/.test(input.from) ? input.from : undefined)
+  const sender = email ? `${name ? `${name} ` : ""}<${email}>` : input.from
+  const senderHtml = email ? `${name ? `${escapeQuoteHtml(name)} ` : ""}&lt;<a href="mailto:${escapeQuoteHtml(email)}">${escapeQuoteHtml(email)}</a>&gt;` : escapeQuoteHtml(sender)
+  const date = input.date ? formatGmailQuoteDate(input.date, input.timeZone) : ""
+  const prefix = date ? `On ${date} ` : ""
+  const attribution = sender ? `${prefix}${sender} wrote:` : "Original message:"
+  const attributionHtml = sender ? `${escapeQuoteHtml(prefix)}${senderHtml} wrote:` : "Original message:"
   const truncated = input.body.length > GMAIL_QUOTE_BODY_LIMIT
-  const quotedLines = input.body.slice(0, GMAIL_QUOTE_BODY_LIMIT).replace(/\r\n?/g, "\n").split("\n").map((line) => `> ${line}`)
-  if (truncated) quotedLines.push("> [message trimmed]")
-  return [header, ...quotedLines].join("\n")
+  const body = input.body.slice(0, GMAIL_QUOTE_BODY_LIMIT).replace(/\r\n?/g, "\n")
+  const safeHtml = input.html ? sanitizeGmailQuoteHtml(input.html) || undefined : undefined
+  const html = safeHtml === undefined ? undefined : sanitizeGmailQuoteHtml(safeHtml.slice(0, GMAIL_QUOTE_BODY_LIMIT)) + (safeHtml.length > GMAIL_QUOTE_BODY_LIMIT ? "<div>[message trimmed]</div>" : "")
+  return { attribution, attributionHtml, body: truncated ? `${body}\n[message trimmed]` : body, html }
 }
 
-export function extractGmailThreadQuoteInput(json: unknown): { from: string; date: string; body: string } | null {
-  const root = isRecord(json) ? json : {}
-  const messages = readArray(root, "messages")
-  const lastMessage = messages.at(-1)
+export function extractGmailThreadQuoteInput(json: unknown): { from: string; date: string; body: string; html?: string } | null {
+  const lastMessage = lastNonDraftGmailMessage(json)
   if (!isRecord(lastMessage)) return null
 
   const payload = readRecord(lastMessage, "payload")
@@ -210,12 +274,15 @@ export function extractGmailThreadQuoteInput(json: unknown): { from: string; dat
   const headers = readGmailHeaders(payload)
   const state: GmailBodyState = { plain: null, html: null, attachments: [] }
   collectGmailPart(payload, state)
-  if (!state.plain) return null
+  const html = state.htmlSource ? sanitizeGmailQuoteHtml(state.htmlSource) : undefined
+  const body = state.plain || (html ? htmlToPlainText(html, true) : "")
+  if (!body && !html) return null
 
   return {
     from: headers.get("from") ?? "",
     date: headers.get("date") ?? "",
-    body: state.plain,
+    body,
+    html,
   }
 }
 
@@ -242,32 +309,46 @@ export function buildDriveMultipartUpload(input: { metadata: GoogleWorkspaceDriv
   return body
 }
 
-export function extractGmailMessage(payloadJson: unknown): GoogleWorkspaceGmailMessage {
-  const message = isRecord(payloadJson) ? payloadJson : {}
-  const payload = readRecord(message, "payload") ?? {}
+function extractGmailMessageMetadata(message: Record<string, unknown>, payload: Record<string, unknown>): GmailMessageMetadata {
   const headers = readGmailHeaders(payload)
-  const state: GmailBodyState = { plain: null, html: null, attachments: [] }
-  collectGmailPart(payload, state)
-  const snippet = readString(message, "snippet")
-  const body = truncateText(state.plain ?? state.html ?? snippet, 100_000).text
-
+  const timestamp = readString(message, "internalDate")
+  const internalDate = /^\d+$/.test(timestamp) ? Number(timestamp) : NaN
   return {
     id: readString(message, "id"),
     threadId: readString(message, "threadId"),
+    internalDate: Number.isSafeInteger(internalDate) ? internalDate : null,
     from: headers.get("from") ?? "",
     to: headers.get("to") ?? "",
+    cc: headers.get("cc") ?? "",
+    bcc: headers.get("bcc") ?? "",
+    replyTo: headers.get("reply-to") ?? "",
     subject: headers.get("subject") ?? "",
     date: headers.get("date") ?? "",
-    snippet,
-    body,
-    attachments: state.attachments,
+    snippet: readString(message, "snippet"),
+    labelIds: readArray(message, "labelIds").filter((label): label is string => typeof label === "string"),
   }
 }
 
-/**
- * Gmail's attachments.get returns base64url data. Normalize to standard
- * base64 so callers can decode the bytes locally with any base64 decoder.
- */
+export function extractGmailThreadMetadata(json: unknown, threadId: string) {
+  const thread = isRecord(json) ? json : {}
+  const messages = readArray(thread, "messages")
+    .filter(isRecord)
+    .map((message) => extractGmailMessageMetadata(message, readRecord(message, "payload") ?? {}))
+    .sort((a, b) => (a.internalDate ?? Infinity) - (b.internalDate ?? Infinity))
+  const historyId = readString(thread, "historyId")
+  return { threadId, ...(historyId ? { historyId } : {}), messages }
+}
+
+export function extractGmailMessage(payloadJson: unknown): GoogleWorkspaceGmailMessage {
+  const message = isRecord(payloadJson) ? payloadJson : {}
+  const payload = readRecord(message, "payload") ?? {}
+  const metadata = extractGmailMessageMetadata(message, payload)
+  const state: GmailBodyState = { plain: null, html: null, attachments: [] }
+  collectGmailPart(payload, state)
+  const body = truncateText(state.plain ?? state.html ?? metadata.snippet, GMAIL_MESSAGE_BODY_LIMIT)
+  return { ...metadata, body: body.text, bodyTruncated: body.truncated, attachments: state.attachments }
+}
+
 export function extractGmailAttachmentData(json: unknown): GoogleWorkspaceAttachmentData | null {
   const root = isRecord(json) ? json : {}
   const data = readString(root, "data")
@@ -338,6 +419,8 @@ export function extractCalendarEvents(json: unknown): GoogleWorkspaceCalendarEve
       htmlLink: readString(item, "htmlLink"),
       attendees,
       meetLink: calendarEventMeetLink(item),
+      recurringEventId: readString(item, "recurringEventId") || null,
+      recurrence: Array.isArray(item.recurrence) ? item.recurrence.filter((line): line is string => typeof line === "string") : null,
     })
   }
   return events

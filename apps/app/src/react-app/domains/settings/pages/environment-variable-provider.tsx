@@ -40,7 +40,6 @@ function validateKey(key: string): string | null {
 
 type UseEnvironmentVariableListOptions = {
   client: OpenworkServerClient | null;
-  isRemoteWorkspace: boolean;
   runtimeKey?: string | null;
 };
 
@@ -52,13 +51,13 @@ export function useEnvironmentVariableList(options: UseEnvironmentVariableListOp
   return useQuery({
     queryKey: environmentUserEnvQueryKey(options.runtimeKey),
     queryFn: async () => {
-      if (!options.client || options.isRemoteWorkspace) {
+      if (!options.client) {
         return { items: [] };
       }
 
       return options.client.listUserEnv();
     },
-    enabled: options.client !== null && !options.isRemoteWorkspace,
+    enabled: options.client !== null,
     refetchOnWindowFocus: false,
   });
 }
@@ -108,6 +107,7 @@ export function EnvironmentVariableProvider({ children, client, runtimeKey, onAp
       if (!client) return false;
       return (await client.getUserEnvStatus(runtimeKey)).pendingChanges;
     },
+    enabled: client !== null,
     staleTime: 10_000,
     refetchOnWindowFocus: false,
   });
@@ -190,7 +190,7 @@ export function EnvironmentVariableProvider({ children, client, runtimeKey, onAp
   const value = useMemo<EnvironmentVariableContextValue>(() => ({
     canModify: client !== null,
     canApplyChanges: onApplyChanges !== undefined,
-    isPendingChanges: data === true,
+    isPendingChanges: client !== null && data === true,
     applyAsync,
     modifyAsync,
     removeAsync,
@@ -268,10 +268,4 @@ export function useIsEnvironmentVariableChangesPending() {
   const { isPendingChanges } = useEnvironmentVariableContext();
 
   return isPendingChanges;
-}
-
-export function useEnvironmentVariableAvailability() {
-  const { canModify, canApplyChanges } = useEnvironmentVariableContext();
-
-  return { canModify, canApplyChanges };
 }

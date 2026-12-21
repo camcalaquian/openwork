@@ -3,6 +3,7 @@ import { useCallback, useEffect, useReducer, type ReactNode } from "react";
 
 import { isDesktopRuntime } from "../../app/utils";
 import { useBootState } from "./boot-state";
+import { StartupScreen } from "./startup-screen";
 
 type ArchitectureInfo = {
   appArch: string;
@@ -94,12 +95,12 @@ export function ArchitectureMismatchGate({ children }: ArchitectureMismatchGateP
     void window.__OPENWORK_ELECTRON__?.shell?.openExternal?.(info.releaseUrl);
   }, [info?.releaseUrl]);
 
-  if (!checked) return null;
+  if (!checked) return <StartupScreen message="Checking this OpenWork installation" />;
   if (!info?.mismatch) return <>{children}</>;
 
   return (
-    <main className="min-h-screen bg-[#05070c] text-white">
-      <div className="mx-auto flex min-h-screen w-full max-w-5xl items-center px-6 py-12">
+    <main className="min-h-dvh bg-[#05070c] text-white">
+      <div className="mx-auto flex min-h-dvh w-full max-w-5xl items-center px-6 py-12">
         <section className="w-full overflow-hidden rounded-[32px] border border-white/10 bg-white/[0.04] shadow-2xl shadow-black/40">
           <div className="grid gap-0 lg:grid-cols-[1.05fr_0.95fr]">
             <div className="space-y-8 p-8 sm:p-10 lg:p-12">

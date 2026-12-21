@@ -1,14 +1,21 @@
 import {
   DEFAULT_DEN_BASE_URL,
+  HOSTED_DEFAULT_DEN_BASE_URL,
   normalizeDenBaseUrl,
   readDenBootstrapConfig,
   resolveDenBaseUrls,
   setDenBootstrapConfig,
   writeDenSettings,
 } from "@/app/lib/den";
+import { normalizeOrganizationServerInput } from "@/app/lib/organization-server-input";
+
+function normalizeControlPlaneInput(value: string) {
+  const serverOrigin = normalizeOrganizationServerInput(value);
+  return serverOrigin ? normalizeDenBaseUrl(serverOrigin) : null;
+}
 
 export function isValidControlPlaneUrl(value: string) {
-  return normalizeDenBaseUrl(value) !== null;
+  return normalizeControlPlaneInput(value) !== null;
 }
 
 export function isDefaultControlPlaneUrl(value: string, defaultBaseUrl = DEFAULT_DEN_BASE_URL) {
@@ -20,26 +27,21 @@ export function isDefaultControlPlaneUrl(value: string, defaultBaseUrl = DEFAULT
 export function displayCustomControlPlaneUrl(value: string) {
   const normalized = normalizeDenBaseUrl(value);
   if (!normalized) return value;
-  return isDefaultControlPlaneUrl(normalized) ? "" : resolveDenBaseUrls(normalized).baseUrl;
+  const standardHostedDefault = isDefaultControlPlaneUrl(DEFAULT_DEN_BASE_URL, HOSTED_DEFAULT_DEN_BASE_URL);
+  return standardHostedDefault && isDefaultControlPlaneUrl(normalized, HOSTED_DEFAULT_DEN_BASE_URL)
+    ? ""
+    : resolveDenBaseUrls(normalized).baseUrl;
 }
 
-export function formatControlPlaneHost(value: string) {
-  const baseUrl = resolveDenBaseUrls(value).baseUrl;
-  try {
-    return new URL(baseUrl).host;
-  } catch {
-    return baseUrl;
-  }
-}
+export { formatControlPlaneHost } from "@/react-app/infra/control-plane-display";
 
 export async function saveControlPlaneUrl(value: string) {
-  const normalized = normalizeDenBaseUrl(value);
+  const normalized = normalizeControlPlaneInput(value);
   if (!normalized) return null;
 
-  const resolved = resolveDenBaseUrls(normalized);
   const bootstrap = readDenBootstrapConfig();
   const persisted = await setDenBootstrapConfig({
-    baseUrl: resolved.baseUrl,
+    baseUrl: normalized,
     requireSignin: bootstrap.requireSignin,
     requireActivation: bootstrap.requireActivation,
   });
@@ -52,7 +54,7 @@ export async function saveControlPlaneUrl(value: string) {
       activeOrgSlug: null,
       activeOrgName: null,
     },
-    { persistBootstrap: false },
+    { persistBootstrap: false, intentionalActiveOrgClear: true },
   );
 
   return persisted;

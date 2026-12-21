@@ -1,15 +1,15 @@
 /** @jsxImportSource react */
-import { useState, type ComponentProps, type ReactNode } from "react";
-import { CircleAlert, Cpu, Database, Info, RefreshCcw, Server } from "lucide-react";
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { Cpu, RefreshCcw, Server } from "lucide-react";
 
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import type { OpenworkCloudMcpHealth, OpenworkRuntimeConfigStatus, OpenworkServerStatus } from "@/app/lib/openwork-server";
-import { sanitizeCloudMcpHealthDiagnostic, sanitizeDiagnosticRecord } from "@/app/lib/diagnostic-sanitizer";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import type { OpenworkServerClient, OpenworkRuntimeConfigStatus } from "@/app/lib/openwork-server";
+import { sanitizeDiagnosticRecord } from "@/app/lib/diagnostic-sanitizer";
 import {
   DEFAULT_DEN_API_BASE_URL,
   DEFAULT_DEN_BASE_URL,
@@ -21,10 +21,14 @@ import {
   describeDenEndpointSource,
   type DenEndpointSource,
 } from "@/app/lib/den-endpoint-sources";
-import { isDesktopRuntime } from "@/app/utils";
+import { useOpencodeEngineControls } from "@/react-app/shell/opencode-engine-controls";
+import { desktopBridge } from "@/app/lib/desktop";
+import { isDesktopRuntime, isElectronRuntime, isMacPlatform } from "@/app/utils";
 import { t } from "@/i18n";
 import { ControlPlaneUrlEditor } from "../cloud/control-plane-url-editor";
 import { usePlatform } from "../../../kernel/platform";
+import { useFeatureFlagsPreferences } from "../state/feature-flags-preferences";
+import { useDesktopRestriction } from "../../cloud/desktop-config-provider";
 import {
   displayCustomControlPlaneUrl,
   isValidControlPlaneUrl,
@@ -200,7 +204,7 @@ export function AdvancedOrganizationServerSection(props: AdvancedOrganizationSer
   };
 
   return (
-    <LayoutSection>
+    <LayoutSection id="advanced-organization-server">
       <LayoutSectionHeader>
         <LayoutSectionTitle>{t("settings.organization_server_title")}</LayoutSectionTitle>
         <LayoutSectionDescription>{t("settings.organization_server_desc")}</LayoutSectionDescription>
@@ -297,7 +301,7 @@ interface AdvancedRuntimeSectionProps {
 
 export function AdvancedRuntimeSection(props: AdvancedRuntimeSectionProps) {
   return (
-    <LayoutSection>
+    <LayoutSection id="advanced-runtime">
       <LayoutSectionHeader>
         <LayoutSectionTitle>{t("settings.runtime_title")}</LayoutSectionTitle>
         <LayoutSectionDescription>{t("settings.runtime_desc")}</LayoutSectionDescription>
@@ -325,169 +329,13 @@ export function AdvancedRuntimeSection(props: AdvancedRuntimeSectionProps) {
   );
 }
 
-function DiagnosticRow(props: { label: string; value: string }) {
-  return (
-    <div className="grid gap-1 rounded-lg border border-gray-6 bg-gray-2/50 p-2 sm:grid-cols-[12rem_minmax(0,1fr)]">
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-8">{props.label}</div>
-      <div className="min-w-0 break-all font-mono text-[11px] text-gray-12">{props.value}</div>
-    </div>
-  );
-}
-
-function joinList(values: string[]): string {
-  return values.length ? values.join(", ") : "none";
-}
-
-function formatMaybe(value: string | number | boolean | null | undefined): string {
-  if (value === null || value === undefined || value === "") return "unknown";
-  return String(value);
-}
-
-function formatMetadataRecord(value: Record<string, string | number | boolean | null> | null | undefined): string {
-  if (!value || Object.keys(value).length === 0) return "none";
-  return Object.entries(value).map(([key, nested]) => `${key}=${formatMaybe(nested)}`).join(", ");
-}
-
-function formatSupportedFeatures(features: OpenworkCloudMcpHealth["compatibility"]["supportedFeatures"]): string {
-  return Object.entries(features).map(([key, enabled]) => `${key}:${enabled ? "yes" : "no"}`).join(", ");
-}
-
-function formatPluginHashes(hashes: OpenworkCloudMcpHealth["compatibility"]["pluginFileHashes"]): string {
-  if (hashes.length === 0) return "none";
-  return hashes.map((hash) => `${hash.name}=${hash.sha256 ? hash.sha256.slice(0, 12) : `unavailable${hash.error ? ` (${hash.error})` : ""}`}`).join(", ");
-}
-
-function formatMcpToolExposure(input: { checked: boolean; includesMcpTools: boolean | null; present: string[]; missing: string[]; limitation?: string }): string {
-  if (!input.checked) return "not checked";
-  const includes = input.includesMcpTools === null ? "unknown" : input.includesMcpTools ? "yes" : "no";
-  return `includes MCP tools: ${includes}; present ${joinList(input.present)}; missing ${joinList(input.missing)}${input.limitation ? `; limitation: ${input.limitation}` : ""}`;
-}
-
-interface AdvancedCloudMcpDiagnosticsSectionProps {
-  cloudMcpHealth: OpenworkCloudMcpHealth | null;
-  onRefresh: () => Promise<OpenworkCloudMcpHealth | null>;
-}
-
-export function AdvancedCloudMcpDiagnosticsSection(props: AdvancedCloudMcpDiagnosticsSectionProps) {
-  const [busy, setBusy] = useState(false);
-  const [copyStatus, setCopyStatus] = useState<string | null>(null);
-  const safeHealth = sanitizeCloudMcpHealthDiagnostic(props.cloudMcpHealth);
-  const projection = props.cloudMcpHealth?.tools.providerProjection;
-  const compatibility = props.cloudMcpHealth?.compatibility;
-
-  const refresh = async () => {
-    setBusy(true);
-    setCopyStatus(null);
-    try {
-      await props.onRefresh();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const copy = async () => {
-    const payload = JSON.stringify({ cloudMcpHealth: safeHealth }, null, 2);
-    await navigator.clipboard.writeText(payload);
-    setCopyStatus("Copied sanitized Cloud diagnostic.");
-  };
-
-  return (
-    <LayoutSection>
-      <LayoutSectionHeader>
-        <LayoutSectionTitle>Agent access diagnostics</LayoutSectionTitle>
-        <LayoutSectionDescription>
-          Technical details for OpenWork Cloud MCP delivery. Tokens and Authorization headers are redacted before display or copy.
-        </LayoutSectionDescription>
-      </LayoutSectionHeader>
-
-      <LayoutSectionItem>
-        <LayoutSectionItemHeader>
-          <LayoutSectionItemTitle>OpenWork Cloud MCP health</LayoutSectionItemTitle>
-          <LayoutSectionItemDescription>
-            Use this when support needs exact runtime state. The main Connect card stays user-facing.
-          </LayoutSectionItemDescription>
-          <LayoutSectionItemHeaderActions>
-            <Button type="button" variant="outline" size="sm" onClick={() => void refresh()} disabled={busy}>
-              <RefreshCcw size={14} className={busy ? "animate-spin" : ""} />
-              Refresh
-            </Button>
-            <Button type="button" variant="outline" size="sm" onClick={() => void copy()} disabled={!props.cloudMcpHealth}>
-              Copy sanitized diagnostic
-            </Button>
-          </LayoutSectionItemHeaderActions>
-        </LayoutSectionItemHeader>
-
-        {copyStatus ? <SettingsNotice>{copyStatus}</SettingsNotice> : null}
-        {props.cloudMcpHealth ? (
-          <div className="space-y-2 rounded-xl border border-gray-6 bg-gray-1/60 p-3">
-            <div className="grid gap-2">
-              <DiagnosticRow label="Active workspace" value={`${props.cloudMcpHealth.workspace.id} (${props.cloudMcpHealth.workspace.directory ?? "no directory"})`} />
-              <DiagnosticRow label="Desired revision" value={props.cloudMcpHealth.desired.revision ?? "none"} />
-              <DiagnosticRow label="Applied revision" value={props.cloudMcpHealth.delivery.appliedRevision ?? "none"} />
-              <DiagnosticRow label="Delivery" value={`${props.cloudMcpHealth.delivery.state}${props.cloudMcpHealth.delivery.trigger ? ` / ${props.cloudMcpHealth.delivery.trigger}` : ""}`} />
-              <DiagnosticRow label="Engine status" value={props.cloudMcpHealth.engine.status} />
-              {props.cloudMcpHealth.engineInspection?.checked ? (
-                <DiagnosticRow
-                  label="Engine MCP servers"
-                  value={(props.cloudMcpHealth.engineInspection.servers ?? []).length
-                    ? (props.cloudMcpHealth.engineInspection.servers ?? []).map((server) => `${server.name} ${server.status}${server.error ? ` (${server.error})` : ""}`).join("; ")
-                    : "none tracked"}
-                />
-              ) : null}
-              <DiagnosticRow label="Provider/model" value={projection?.checked ? `${projection.provider ?? "unknown"}/${projection.model ?? "unknown"}; source ${projection.source ?? "unknown"}; tool calling ${formatMaybe(projection.toolCalling)}; present ${joinList(projection.present)}; missing ${joinList(projection.missing)}${projection.limitation ? `; limitation: ${projection.limitation}` : ""}` : "not checked"} />
-              <DiagnosticRow label="Cloud tools" value={`derived present ${joinList(props.cloudMcpHealth.tools.present)}; missing ${joinList(props.cloudMcpHealth.tools.missing)}`} />
-              <DiagnosticRow label="Direct tools/list" value={`checked ${props.cloudMcpHealth.tools.direct.checked ? "yes" : "no"}; present ${joinList(props.cloudMcpHealth.tools.direct.present)}; missing ${joinList(props.cloudMcpHealth.tools.direct.missing)}`} />
-              {props.cloudMcpHealth.tools.direct.trace ? (
-                <DiagnosticRow
-                  label="Direct probe"
-                  value={`${props.cloudMcpHealth.tools.direct.trace.endpoint ?? "unknown endpoint"} · ${props.cloudMcpHealth.tools.direct.trace.latencyMs} ms · ${props.cloudMcpHealth.tools.direct.trace.steps.map((step) => `${step.step} ${step.ok ? "ok" : "failed"}${step.httpStatus !== undefined ? ` (HTTP ${step.httpStatus})` : ""} ${Math.max(0, Math.round(step.latencyMs))}ms`).join(" → ") || "no steps"}`}
-                />
-              ) : null}
-              {props.cloudMcpHealth.firstFailure ? (
-                <DiagnosticRow
-                  label="First failure"
-                  value={`${props.cloudMcpHealth.firstFailure.code} (stage ${props.cloudMcpHealth.firstFailure.stage}; ${props.cloudMcpHealth.firstFailure.retryable ? "retryable" : "not retryable"}): ${props.cloudMcpHealth.firstFailure.message}`}
-                />
-              ) : null}
-              <DiagnosticRow label="Plugin canaries" value={`present ${joinList(props.cloudMcpHealth.pluginCanaries.present)}; missing ${joinList(props.cloudMcpHealth.pluginCanaries.missing)}`} />
-              <DiagnosticRow label="Safe capabilities" value={`schema v${props.cloudMcpHealth.schemaVersion}; connect catalog ${props.cloudMcpHealth.connectCatalogEnabled ? "enabled" : "disabled"}`} />
-              {compatibility ? (
-                <>
-                  <DiagnosticRow label="OpenWork versions" value={`server ${formatMaybe(compatibility.openwork.serverVersion)}; app ${formatMetadataRecord(compatibility.openwork.app)}`} />
-                  <DiagnosticRow label="OpenCode compatibility" value={`expected ${formatMaybe(compatibility.opencode.expectedVersion)}; actual ${formatMaybe(compatibility.opencode.actualVersion)}; probe ${compatibility.opencode.probe}`} />
-                  <DiagnosticRow label="Feature probes" value={formatSupportedFeatures(compatibility.supportedFeatures)} />
-                  <DiagnosticRow label="Experimental tool IDs" value={formatMcpToolExposure(compatibility.experimentalToolIds)} />
-                  <DiagnosticRow label="Experimental provider tools" value={formatMcpToolExposure(compatibility.experimentalProviderTools)} />
-                  <DiagnosticRow label="Plugin hashes" value={formatPluginHashes(compatibility.pluginFileHashes)} />
-                </>
-              ) : null}
-              <DiagnosticRow label="Live verification" value={props.cloudMcpHealth.checkedAt} />
-            </div>
-            <details className="rounded-lg bg-gray-3 p-2">
-              <summary className="cursor-pointer text-[11px] font-medium text-gray-11">Show sanitized health JSON</summary>
-              <pre className="mt-2 max-h-72 overflow-auto font-mono text-[11px] text-gray-11">
-                {JSON.stringify(safeHealth, null, 2)}
-              </pre>
-            </details>
-          </div>
-        ) : (
-          <SettingsNotice>No Cloud MCP health has been loaded for this workspace yet.</SettingsNotice>
-        )}
-      </LayoutSectionItem>
-    </LayoutSection>
-  );
-}
-
-interface AdvancedRuntimeMigrationSectionProps {
+interface AdvancedRuntimeConfigSourcesSectionProps {
   busy: boolean;
-  canMigrate: boolean;
-  migrationBusy: boolean;
-  migrationStatus: string | null;
+  canInspect: boolean;
   configStatus: OpenworkRuntimeConfigStatus | null;
   configStatusBusy: boolean;
   configStatusError: string | null;
   onRefresh: () => Promise<void>;
-  onMigrate: () => Promise<void>;
 }
 
 function formatKeys(keys: string[]) {
@@ -586,13 +434,13 @@ function RuntimeConfigSourceBlock(props: {
   );
 }
 
-export function AdvancedRuntimeMigrationSection(props: AdvancedRuntimeMigrationSectionProps) {
+export function AdvancedRuntimeConfigSourcesSection(props: AdvancedRuntimeConfigSourcesSectionProps) {
   const effectiveRuntimeConfig = props.configStatus
     ? sanitizedConfig(props.configStatus.effectiveRuntime ?? props.configStatus.runtime)
     : null;
   const runtimeConfig = props.configStatus ? sanitizedConfig(props.configStatus.runtime) : null;
   return (
-    <LayoutSection>
+    <LayoutSection id="advanced-config-sources">
       <LayoutSectionHeader>
         <LayoutSectionTitle>OpenCode config sources</LayoutSectionTitle>
         <LayoutSectionDescription>
@@ -602,9 +450,9 @@ export function AdvancedRuntimeMigrationSection(props: AdvancedRuntimeMigrationS
 
       <LayoutSectionItem>
         <LayoutSectionItemHeader>
-          <LayoutSectionItemTitle>Move OpenWork-managed config</LayoutSectionItemTitle>
+          <LayoutSectionItemTitle>Config source snapshot</LayoutSectionItemTitle>
           <LayoutSectionItemDescription>
-            Moves older OpenWork-owned runtime keys from `.opencode/openwork.json` and safe OpenWork-managed keys from `opencode.jsonc` into the runtime database.
+            Shows the OpenWork runtime database, the injected runtime config, and the workspace-owned OpenCode config files.
           </LayoutSectionItemDescription>
           <LayoutSectionItemHeaderActions>
             <Button
@@ -612,24 +460,13 @@ export function AdvancedRuntimeMigrationSection(props: AdvancedRuntimeMigrationS
               variant="outline"
               size="sm"
               onClick={() => void props.onRefresh()}
-              disabled={props.busy || props.configStatusBusy || !props.canMigrate}
+              disabled={props.busy || props.configStatusBusy || !props.canInspect}
             >
               <RefreshCcw size={14} className={props.configStatusBusy ? "animate-spin" : ""} />
               Refresh
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void props.onMigrate()}
-              disabled={props.busy || props.migrationBusy || !props.canMigrate}
-            >
-              <Database size={14} />
-              {props.migrationBusy ? "Migrating..." : "Migrate"}
-            </Button>
           </LayoutSectionItemHeaderActions>
         </LayoutSectionItemHeader>
-        {props.migrationStatus ? <SettingsNotice>{props.migrationStatus}</SettingsNotice> : null}
         {props.configStatusError ? <SettingsNotice>{props.configStatusError}</SettingsNotice> : null}
         {props.configStatus ? (
           <div className="space-y-3 rounded-xl border border-gray-6 bg-gray-1/60 p-3 text-xs text-gray-10">
@@ -689,19 +526,10 @@ export function AdvancedRuntimeMigrationSection(props: AdvancedRuntimeMigrationS
               <div>Stored keys: {formatKeys(props.configStatus.runtimeKeys)}</div>
             </div>
             <div>
-              <div className="font-medium text-gray-12">Legacy OpenWork metadata</div>
-              <div className="break-all">{props.configStatus.legacyOpenwork.path}</div>
-              {props.configStatus.legacyOpenwork.error ? (
-                <div className="text-amber-11">{props.configStatus.legacyOpenwork.error}; fix this file before moving legacy config.</div>
-              ) : null}
-              <div>Migratable keys: {formatKeys(props.configStatus.legacyOpenwork.keys)}</div>
-            </div>
-            <div>
               <div className="font-medium text-gray-12">User opencode.jsonc</div>
               <div className="break-all">{props.configStatus.userOpencode.path}</div>
               <div>{props.configStatus.userOpencode.exists ? "Found" : "Not found"}</div>
               <div>User-owned keys: {formatKeys(props.configStatus.userOpencode.keys)}</div>
-              <div>Migratable keys: {formatKeys(props.configStatus.userOpencode.migratableKeys)}</div>
             </div>
             <div>
               <div className="font-medium text-gray-12">Runtime DB JSON</div>
@@ -716,75 +544,65 @@ export function AdvancedRuntimeMigrationSection(props: AdvancedRuntimeMigrationS
   );
 }
 
-interface AdvancedOpencodeSectionProps {
-  busy: boolean;
-  enabled: boolean;
-  onToggle: () => void;
-}
-
-export function AdvancedOpencodeSection(props: AdvancedOpencodeSectionProps) {
+export function AdvancedWorkspaceRunModeSection() {
+  const { workspaceRunModeEnabled, toggleWorkspaceRunMode } = useFeatureFlagsPreferences();
+  const restricted = useDesktopRestriction("allowControlSettings");
   return (
-    <LayoutSection>
+    <LayoutSection id="advanced-workspace-run-mode">
       <LayoutSectionHeader>
-        <LayoutSectionTitle>
-          {t("settings.opencode_section_label")}
-        </LayoutSectionTitle>
-        <LayoutSectionDescription>{t("settings.opencode_engine_desc")}</LayoutSectionDescription>
+        <LayoutSectionTitle>Workspace run mode</LayoutSectionTitle>
+        <LayoutSectionDescription>Experimental approval controls in the composer.</LayoutSectionDescription>
       </LayoutSectionHeader>
-
       <LayoutSectionItem>
         <LayoutSectionItemHeader>
-          <LayoutSectionItemTitle>{t("settings.enable_exa")}</LayoutSectionItemTitle>
-          <LayoutSectionItemDescription>{t("settings.enable_exa_desc")}</LayoutSectionItemDescription>
+          <LayoutSectionItemTitle>Show workspace run mode</LayoutSectionItemTitle>
+          <LayoutSectionItemDescription>
+            Choose when OpenWork asks before acting, using the icon beside attachments. Off by default. Available with the standard desktop engine.
+          </LayoutSectionItemDescription>
           <LayoutSectionItemHeaderActions>
             <Switch
-              aria-label={t("settings.enable_exa")}
-              checked={props.enabled}
-              disabled
-              onCheckedChange={props.onToggle}
+              data-testid="workspace-run-mode-flag"
+              aria-label="Show workspace run mode"
+              checked={workspaceRunModeEnabled}
+              disabled={restricted || !isDesktopRuntime()}
+              onCheckedChange={toggleWorkspaceRunMode}
             />
           </LayoutSectionItemHeaderActions>
         </LayoutSectionItemHeader>
-        <Alert>
-          <Info />
-          <AlertDescription>{t("settings.exa_unavailable")}</AlertDescription>
-        </Alert>
-        <LayoutSectionItemFootnote>{t("settings.exa_restart_hint")}</LayoutSectionItemFootnote>
+        <LayoutSectionItemFootnote>
+          This switch only shows or hides the control. Hiding it does not reset workspace permissions; choose Workspace defaults in the menu first if you want to remove the override.
+        </LayoutSectionItemFootnote>
       </LayoutSectionItem>
     </LayoutSection>
   );
 }
 
-interface AdvancedFeatureFlagsSectionProps {
-  busy: boolean;
-  microsandboxCreateSandboxEnabled: boolean;
-  onToggleMicrosandboxCreateSandbox: () => void;
-}
-
-export function AdvancedFeatureFlagsSection(props: AdvancedFeatureFlagsSectionProps) {
+export function AdvancedEngineV2PreviewSection(props: { client: OpenworkServerClient | null }) {
+  const engine = useOpencodeEngineControls(props.client);
+  if (!isDesktopRuntime()) return null;
+  const runtimeError = engine.status?.enabled ? engine.status.lastError : undefined;
+  const engineNote = engine.blockedReason ?? engine.v1Locked;
   return (
-    <LayoutSection>
-      <LayoutSectionHeader>
-        <LayoutSectionTitle>Feature flags</LayoutSectionTitle>
-        <LayoutSectionDescription>Experimental controls for sandbox and workspace behaviors.</LayoutSectionDescription>
-      </LayoutSectionHeader>
-
+    <LayoutSection id="advanced-experimental-engine">
+      <LayoutSectionHeader><LayoutSectionTitle>OpenCode engine</LayoutSectionTitle></LayoutSectionHeader>
       <LayoutSectionItem>
         <LayoutSectionItemHeader>
-          <LayoutSectionItemTitle>Create Sandbox uses microsandbox image</LayoutSectionItemTitle>
-          <LayoutSectionItemDescription>
-            When enabled, Create Sandbox launches the detached worker with the microsandbox image flow instead of the default Docker image flow.
-          </LayoutSectionItemDescription>
+          <LayoutSectionItemTitle>Chat engine</LayoutSectionItemTitle>
           <LayoutSectionItemHeaderActions>
-            <Switch
-              aria-label="Create Sandbox uses microsandbox image"
-              checked={props.microsandboxCreateSandboxEnabled}
-              disabled={props.busy || !isDesktopRuntime()}
-              onCheckedChange={props.onToggleMicrosandboxCreateSandbox}
-            />
+            <ToggleGroup aria-label="Chat engine" value={[engine.selected]} variant="outline" disabled={engine.disabled}
+              onValueChange={(value) => { if (value[0] === "v1" || value[0] === "v2") engine.select(value[0]); }}>
+              <ToggleGroupItem value="v1" data-engine="v1" disabled={Boolean(engine.v1Locked)}>OpenCode v1</ToggleGroupItem>
+              <ToggleGroupItem value="v2" data-engine="v2">OpenCode v2 (preview)</ToggleGroupItem>
+            </ToggleGroup>
           </LayoutSectionItemHeaderActions>
         </LayoutSectionItemHeader>
+        {engineNote ? <p className="text-xs text-muted-foreground">{engineNote}</p> : null}
+        {engine.status?.enabled && !engine.status.running && !engine.status.lastError ? <p role="status" className="text-xs text-muted-foreground">OpenCode v2 is starting…</p> : null}
+        {engine.error || runtimeError ? <p role="alert" className="text-xs text-destructive">{engine.error ?? runtimeError}</p> : null}
       </LayoutSectionItem>
+      <details className="text-xs text-muted-foreground"><summary>Engine details</summary>
+        {engine.status?.running ? <p>OpenCode {engine.status.version} · {engine.status.mirroredProviderIds.length} providers · {engine.status.catalogModelIds.length} models</p> : null}
+      </details>
     </LayoutSection>
   );
 }
@@ -805,7 +623,7 @@ interface AdvancedDeveloperSectionProps {
 
 export function AdvancedDeveloperSection(props: AdvancedDeveloperSectionProps) {
   return (
-    <LayoutSection>
+    <LayoutSection id="advanced-developer">
       <LayoutSectionHeader>
         <LayoutSectionTitle>{t("settings.developer")}</LayoutSectionTitle>
       </LayoutSectionHeader>
@@ -823,6 +641,8 @@ export function AdvancedDeveloperSection(props: AdvancedDeveloperSectionProps) {
           </LayoutSectionItemHeaderActions>
         </LayoutSectionItemHeader>
       </LayoutSectionItem>
+
+      <ComputerUseRecordingItem />
 
       {isDesktopRuntime() && props.opencodeDevModeEnabled && props.developerMode ? (
         <LayoutSectionItem>
@@ -876,90 +696,45 @@ export function AdvancedDeveloperSection(props: AdvancedDeveloperSectionProps) {
   );
 }
 
-interface AdvancedConnectionSectionProps {
-  busy: boolean;
-  headerStatus: string;
-  baseUrl: string;
-  openworkServerUrl: string;
-  openworkServerStatus: OpenworkServerStatus;
-  openworkReconnectBusy: boolean;
-  isLocalEngineRunning: boolean;
-  restartBusy: boolean;
-  reconnectStatus: string | null;
-  reconnectError: string | null;
-  restartStatus: string | null;
-  restartError: string | null;
-  onReconnect: () => Promise<void>;
-  onRestart: () => Promise<void>;
-  onStopHost: () => void;
-}
+function ComputerUseRecordingItem() {
+  const shown = isElectronRuntime() && isMacPlatform();
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [error, setError] = useState("");
 
-export function AdvancedConnectionSection(props: AdvancedConnectionSectionProps) {
+  useEffect(() => {
+    if (!shown) return;
+    let current = true;
+    desktopBridge.computerRecordableOverlay()
+      .then((value) => { if (current) setEnabled(value); })
+      .catch(() => { if (current) setEnabled(false); });
+    return () => { current = false; };
+  }, [shown]);
+
+  if (!shown) return null;
+  const change = (next: boolean) => {
+    setError("");
+    desktopBridge.computerSetRecordableOverlay(next)
+      .then(setEnabled)
+      .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)));
+  };
   return (
-    <LayoutSection>
-      <LayoutSectionHeader>
-        <LayoutSectionTitle>{t("settings.connection_title")}</LayoutSectionTitle>
-        <LayoutSectionDescription>{props.headerStatus}</LayoutSectionDescription>
-      </LayoutSectionHeader>
-
-      <LayoutSectionItem className="gap-3">
-        <div className="break-all font-mono text-xs text-gray-8">{props.baseUrl}</div>
-        <div className="flex flex-wrap gap-2 pt-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => void props.onReconnect()}
-            disabled={props.busy || props.openworkReconnectBusy || !props.openworkServerUrl.trim()}
-          >
-            <RefreshCcw size={14} className={props.openworkReconnectBusy ? "animate-spin" : ""} />
-            {props.openworkReconnectBusy ? t("settings.reconnecting") : t("settings.reconnect_server")}
-          </Button>
-
-          {props.isLocalEngineRunning ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void props.onRestart()}
-              disabled={props.busy || props.restartBusy}
-            >
-              <RefreshCcw size={14} className={props.restartBusy ? "animate-spin" : ""} />
-              {props.restartBusy ? t("settings.restarting") : t("settings.restart_openwork_server")}
-            </Button>
-          ) : null}
-
-          {props.isLocalEngineRunning ? (
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              onClick={props.onStopHost}
-              disabled={props.busy}
-            >
-              <CircleAlert size={14} />
-              {t("settings.stop_local_server")}
-            </Button>
-          ) : null}
-
-          {!props.isLocalEngineRunning && props.openworkServerStatus === "connected" ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={props.onStopHost}
-              disabled={props.busy}
-            >
-              {t("settings.disconnect_server")}
-            </Button>
-          ) : null}
-        </div>
-
-        {props.reconnectStatus ? <SettingsNotice>{props.reconnectStatus}</SettingsNotice> : null}
-        {props.reconnectError ? <SettingsNotice tone="error">{props.reconnectError}</SettingsNotice> : null}
-        {props.restartStatus ? <SettingsNotice>{props.restartStatus}</SettingsNotice> : null}
-        {props.restartError ? <SettingsNotice tone="error">{props.restartError}</SettingsNotice> : null}
-      </LayoutSectionItem>
-    </LayoutSection>
+    <LayoutSectionItem>
+      <LayoutSectionItemHeader>
+        <LayoutSectionItemTitle>Show computer use in screen recordings</LayoutSectionItemTitle>
+        <LayoutSectionItemDescription>
+          The agent's cursor, frame and controls appear in screen recordings and screen sharing, for demos. Starts with the next app the agent uses and turns off when OpenWork quits. The agent's own screenshots never include them.
+        </LayoutSectionItemDescription>
+        <LayoutSectionItemHeaderActions>
+          <Switch
+            aria-label="Show computer use in screen recordings"
+            data-testid="settings-computer-recordable-overlay"
+            checked={enabled === true}
+            disabled={enabled === null}
+            onCheckedChange={change}
+          />
+        </LayoutSectionItemHeaderActions>
+      </LayoutSectionItemHeader>
+      {error ? <SettingsNotice tone="error">{error}</SettingsNotice> : null}
+    </LayoutSectionItem>
   );
 }

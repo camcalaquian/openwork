@@ -1,14 +1,29 @@
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, sql } from "@openwork-ee/den-db/drizzle"
+import { registerAdminMcpRegistrationRoutes } from "./mcp-registration.js"
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, sql } from "@openwork-ee/den-db/drizzle"
+import { expireUsageRequestsForMembers, removeMemberUsageAssignments } from "@openwork-ee/den-db/gateway-usage-limits"
+import { revokeUpstreamCredentials, revokeInferenceCredentialsForMembers } from "../../llm/inference-provider-lifecycle.js"
 import type { SQL } from "@openwork-ee/den-db/drizzle"
 import {
   AuthAccountTable,
   AuthApiKeyTable,
   AuthSessionTable,
   AuthUserTable,
+  FreeAutoLimitEventTable,
+  FreeAutoPurchaseTable,
   ConnectedAccountTable,
   DesktopHandoffGrantTable,
+  GatewayUsageBucketTable,
+  HeadlessResumeGrantTable,
+  HeadlessResumeRevocationTable,
   ExternalIdentityTable,
+  SessionSsoAuthenticationTable,
+  SessionSsoProofTable,
   InvitationTable,
+  InferenceOrgLimitPolicyTable,
+  InferenceOrgUsageBucketTable,
+  InferenceUsageLedgerBucketChargeTable,
+  InferenceUsageLedgerEntryTable,
+  LlmProviderMemberCredentialTable,
   MemberTable,
   OAuthAccessTokenTable,
   OAuthClientTable,
@@ -21,23 +36,87 @@ import {
   WorkerTable,
   AdminAllowlistTable,
 } from "@openwork-ee/den-db/schema"
-import { isDenTypeId } from "@openwork-ee/utils/typeid"
+import { createDenTypeId, isDenTypeId } from "@openwork-ee/utils/typeid"
+import { ManagedModelsPolicyError, readOrganizationMetadata } from "@openwork/types/den/managed-models-policy"
 import type { Hono } from "hono"
 import { describeRoute } from "hono-openapi"
 import { z } from "zod"
+import { cache } from "../../cache.js"
 import { db } from "../../db.js"
-import { parseOrganizationPlan, type PlanTier } from "../../entitlements.js"
-import { adminRoute, queryValidator } from "../../middleware/index.js"
-import { denTypeIdSchema, forbiddenSchema, invalidRequestSchema, jsonResponse, unauthorizedSchema } from "../../openapi.js"
+import { parseOrganizationPlan } from "../../entitlements.js"
+import { adoptionInput } from "../../enterprise-contract.js"
+import { contractInput } from "../../contract-checkout.js"
+import { adoptEnterpriseContract, createEnterpriseContract } from "../../stripe-billing.js"
+import { adminOrganizationPlanInputSchema, setOrganizationPlanByAdmin } from "../../admin-organization-plan.js"
+import { getOrganizationPlanStates } from "../../organization-plan-state.js"
+import { organizationPlanStateSchema, type PlanPaidBy } from "@openwork/types/den/billing-plans"
+import { adminRoute, jsonValidator, queryValidator } from "../../middleware/index.js"
+import { registerAdminFreeAutoConversionsRoutes } from "./free-auto-conversions.js"
+import { registerAdminSafetyCases } from "./free-auto-safety-cases.js"
+import { registerAdminWorkspaceCreateLimit } from "./workspace-create-limit.js"
+import { registerFundedModelSuspensions } from "./funded-model-suspensions.js"
+import { registerAdminFreeAutoUsageRoutes } from "./free-auto-usage.js"
+import { registerAdminSecurityRoutes } from "./security.js"
+import { registerAdminHarnessFeedbackRoutes } from "./harness-feedback.js"
+import { registerAdminSupportTriageRoutes } from "./support-triage.js"
+import { registerAdminDashboardRoute } from "./dashboard.js"
+import { registerAdminControlCenterRoutes } from "./control-center.js"
+import { registerAdminOpportunitiesRoute } from "./opportunities.js"
+import { registerAdminServiceReadinessRoutes } from "./services.js"
+import { registerAdminComputerFleetRoutes } from "./computer-fleet.js"
+import { registerAdminRunnerFleetRoutes } from "./runner-fleet.js"
+import { registerAdminOrganizationDetailRoutes } from "./organization-detail.js"
+import { registerAdminSandboxOrganizationRoutes } from "./sandbox-organizations.js"
+import { denTypeIdSchema, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
 import { appLogger } from "../../observability/logger.js"
-import { organizationCloudEnabled } from "../../capability-sources/cloud-rollout.js"
-import { memberFacingMcpConnectionsEnabled } from "../../capability-sources/external-mcp-rollout.js"
-import { organizationInstallLinksEnabled } from "../../capability-sources/install-links-rollout.js"
-import { normalizeOrganizationCapabilities, readOrganizationCapabilityOverrides } from "../../organization-capabilities.js"
+import {
+  describeFeatures,
+  readFeatureRollouts,
+  readLatestFeatureChanges,
+  readOrganizationFeatureOverrides,
+  readOrganizationFeatureOverridesForMany,
+  type FeatureChange,
+  type FeatureOverrideChanges,
+} from "@openwork-ee/den-db/organization-features"
+import { adminFeatureChangeSchema, serializeFeatureChange } from "./feature-changes.js"
+import { registerAdminMemberFeatureRoutes } from "./member-features.js"
+import { registerAdminFeatureUsageRoutes } from "./feature-usage.js"
+import { updateFeatureRollout, updateOrganizationFeatureOverrides } from "../../features.js"
+import {
+  FEATURE_CATEGORIES,
+  FEATURE_CATEGORY_KEYS,
+  FEATURE_KEYS,
+  rolloutCatalogKeys,
+  featureConfigurableOn,
+  featureDefinition,
+  featureDocsUrl,
+  featureKeySchema,
+  featureRollout,
+  mapFeatures,
+  type FeatureCategory,
+  type FeatureKey,
+  type FeatureOverrides,
+  type FeatureRollouts,
+  type ResolvedFeature,
+} from "@openwork/features"
 import { DEFAULT_ORGANIZATION_LIMITS, normalizeOrganizationMetadata } from "../../organization-limits.js"
+import { updateOrganizationMetadata } from "../../organization-metadata.js"
 import { env } from "../../env.js"
 import type { AuthContextVariables } from "../../session.js"
-import { calculateOrganizationSeatBillingCounts, getOrganizationSeatBillingCounts, refreshOrgSubscriptionFromStripe, syncSeatSubscriptionQuantityAfterMemberChange } from "../../stripe-billing.js"
+import { ORGANIZATION_AUDIT_ACTIONS } from "../../audit-events.js"
+import { appendDomainChangesAfterCommit, finishLegacyAuditAction, logLegacyOrChanges, writeLegacyOrChangesInTx } from "../../audit/domain/legacy.js"
+import { memberRemovedEvent, type MemberAuditRow } from "../../audit/domain/members.js"
+import { sessionRevokedEvent, type DirectlyDeletedSession } from "../../audit/domain/sessions.js"
+import { complimentaryAccessEvent, dpaSignedUpdatedEvent } from "../../audit/domain/organization-settings.js"
+import { auditChangeCapture, logAuditOutcomeLost } from "../../audit/request-capture.js"
+import { platformAdminChangeCapture } from "../../audit/service-capture.js"
+import { hasOpenWorkWebComplimentaryAccess, setOpenWorkWebComplimentaryAccess } from "../../openwork-web-access.js"
+import { readAdminOpenWorkWebAccess } from "./openwork-web-access-state.js"
+import { isOngoingOpenWorkWebSubscriptionStatus, organizationHasOngoingOpenWorkWebSubscription, refreshOrgSubscriptionFromStripe, syncOrganizationBillingQuantities } from "../../stripe-billing.js"
+import { FREE_ORG_SEAT_COUNT } from "../../billing-quantities.js"
+import { getBillingQuantitiesForOrganizations, getOrganizationBillingQuantities } from "../../billing-users.js"
+import { unlessResumeTableMissing } from "../../headless-runner/resume-grant-revocation.js"
+import { removeMemberWorkbotComputersInBackground } from "../../workbot/member-computers.js"
 import { buildAdminPageInfo, normalizeAdminPageRequest, sanitizeAdminSearchForLike, type AdminPageRequest } from "./scale-performance.js"
 
 type UserId = typeof AuthUserTable.$inferSelect.id
@@ -53,7 +132,7 @@ type AdminBillingStatus = {
   note: string | null
 }
 
-const DEFAULT_ORGANIZATION_FREE_SEAT_COUNT = calculateOrganizationSeatBillingCounts({ memberCount: 0 }).includedFree
+const DEFAULT_ORGANIZATION_FREE_SEAT_COUNT = FREE_ORG_SEAT_COUNT
 const logger = appLogger.child({ component: "admin_routes" })
 
 const overviewQuerySchema = z.object({
@@ -70,21 +149,89 @@ const adminPageQuerySchema = z.object({
   search: z.string().optional(),
 })
 
-const updateOrganizationPlanSchema = z.object({
-  tier: z.enum(["free", "team", "enterprise"]),
-  seatLimit: z.number().int().min(1).max(100000),
+const adminOrganizationPageQuerySchema = adminPageQuerySchema.extend({
+  includeFeatures: z.enum(["0", "1"]).optional().meta({
+    description: "Set to 0 to omit capabilities and featureStates. Fetch one organization's features when its editor is opened. Defaults to 1 for existing clients.",
+  }),
 })
 
 const updateOrganizationFreeSeatsSchema = z.object({
   totalFreeSeats: z.number().int().min(DEFAULT_ORGANIZATION_FREE_SEAT_COUNT).max(100000),
 })
 
+const updateOrganizationOpenWorkWebAccessSchema = z.object({
+  enabled: z.boolean(),
+  reason: z.string().trim().min(3).max(500),
+})
+
+const updateOrganizationDpaSchema = z.object({
+  dpaSigned: z.boolean(),
+  reason: z.string().trim().min(3).max(500),
+}).strict()
+
 const updateOrganizationCapabilitiesSchema = z.object({
   capabilities: z.object({
-    installLinks: z.boolean().nullable().optional(),
-    mcpConnections: z.boolean().nullable().optional(),
-    cloud: z.boolean().nullable().optional(),
+    ...mapFeatures(() => z.boolean().nullable().optional()),
+    gatewayDashboard: z.boolean().nullable().optional().meta({
+      deprecated: true,
+      description: "Accepted for compatibility only and ignored; AI Gateway no longer has an organization rollout override.",
+    }),
   }),
+})
+
+const adminOrganizationCapabilitiesSchema = z.object({
+  ...mapFeatures(() => z.boolean()),
+  gatewayDashboard: z.literal(true).meta({
+    deprecated: true,
+    description: "Compatibility field, always true. AI Gateway is available to every organization; deployment configuration and authorization still apply.",
+  }),
+})
+
+const adminFeatureStateSchema = z.object({
+  enabled: z.boolean(),
+  source: z.enum(["unavailable", "killed", "lock", "override", "member", "everyone"]),
+  everyone: z.boolean(),
+  killed: z.boolean(),
+  lock: z.boolean().nullable(),
+  override: z.boolean().nullable(),
+  overrideApplies: z.boolean(),
+  lastChange: adminFeatureChangeSchema.nullable().optional().meta({
+    description: "Latest change that could affect this organization (its override or the deployment-wide state). Returned when one organization is read or saved; omitted from organization lists.",
+  }),
+})
+
+const adminFeatureStatesSchema = z.object(mapFeatures(() => adminFeatureStateSchema)).meta({
+  description: "Per feature for this organization: whether it is on and why (not part of this deployment, kill switch, operator lock, organization override, or the deployment-wide on/off state), and whether an organization override would take effect.",
+})
+
+const adminFeatureSchema = z.object({
+  key: featureKeySchema,
+  label: z.string(),
+  description: z.string(),
+  category: z.enum(FEATURE_CATEGORY_KEYS as [FeatureCategory, ...FeatureCategory[]]).meta({ description: "Group the feature is listed under in /admin." }),
+  categoryLabel: z.string(),
+  added: z.string().meta({ description: "Day the flag was added to the registry (YYYY-MM-DD)." }),
+  since: z.string(),
+  author: z.string().meta({ description: "GitHub handle of the person who owns the feature." }),
+  docs: z.string().nullable().meta({ description: "Repo path of the feature's internal doc, or null when it has none." }),
+  docsUrl: z.string().nullable().meta({ description: "Link to the feature's internal doc in the OpenWork repo, or null." }),
+  deployments: z.array(z.enum(["cloud", "self_hosted"])),
+  default: z.boolean(),
+  available: z.boolean(),
+  enabled: z.boolean(),
+  killed: z.boolean(),
+  lock: z.boolean().nullable(),
+  lastChange: adminFeatureChangeSchema.nullable().meta({ description: "Latest deployment-wide change (on or off for everyone, kill switch), or null when it was never changed in /admin." }),
+}).meta({ ref: "AdminFeature" })
+
+const updateFeatureRolloutSchema = z.object({
+  enabled: z.boolean().optional(),
+  killed: z.boolean().optional(),
+}).strict().refine((value) => value.enabled !== undefined || value.killed !== undefined, { message: "Set enabled, killed, or both." })
+
+const createAdminSchema = z.object({
+  email: z.string().trim().max(255).email().transform((email) => email.toLowerCase()),
+  note: z.string().max(255).nullable().optional(),
 })
 
 const adminActivityPointSchema = z.object({
@@ -150,7 +297,7 @@ const adminOverviewResponseSchema = z.object({
   admins: z.array(z.object({}).passthrough()),
   summary: adminSummarySchema,
   users: z.array(z.object({}).passthrough()),
-  organizations: z.array(z.object({}).passthrough()),
+  organizations: z.array(z.object({ capabilities: adminOrganizationCapabilitiesSchema, featureStates: adminFeatureStatesSchema }).passthrough()),
   userPage: adminPageInfoSchema,
   organizationPage: adminPageInfoSchema,
   generatedAt: z.string().datetime(),
@@ -164,7 +311,7 @@ const adminUsersPageResponseSchema = z.object({
 }).meta({ ref: "AdminUsersPageResponse" })
 
 const adminOrganizationsPageResponseSchema = z.object({
-  organizations: z.array(z.object({}).passthrough()),
+  organizations: z.array(z.object({ capabilities: adminOrganizationCapabilitiesSchema.optional(), featureStates: adminFeatureStatesSchema.optional() }).passthrough()),
   page: adminPageInfoSchema,
   generatedAt: z.string().datetime(),
 }).meta({ ref: "AdminOrganizationsPageResponse" })
@@ -242,54 +389,81 @@ function parseBooleanQuery(value: string | undefined): boolean {
   return normalized === "1" || normalized === "true" || normalized === "yes"
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null
+type DescribedFeatures = Record<FeatureKey, ResolvedFeature>
+
+function describeOrganization(rollouts: FeatureRollouts, overrides: FeatureOverrides): DescribedFeatures {
+  return describeFeatures({ rollouts, overrides, environment: env.features })
 }
 
-function normalizeMetadata(input: Record<string, unknown> | string | null | undefined): Record<string, unknown> {
-  if (!input) {
-    return {}
-  }
-
-  if (typeof input === "string") {
-    try {
-      const parsed: unknown = JSON.parse(input)
-      return isRecord(parsed) ? parsed : {}
-    } catch {
-      return {}
-    }
-  }
-
-  return isRecord(input) ? input : {}
+function readAdminFeatureStates(described: DescribedFeatures, changes?: Partial<Record<FeatureKey, FeatureChange>>): z.infer<typeof adminFeatureStatesSchema> {
+  return mapFeatures((key) => {
+    const { enabled, source, everyone, killed, lock, override, overrideApplies } = described[key]
+    const state = { enabled, source, everyone, killed, lock, override, overrideApplies }
+    return changes ? { ...state, lastChange: serializeFeatureChange(changes[key]) } : state
+  })
 }
 
-function readAdminVisibleOrganizationCapabilities(metadata: Record<string, unknown> | string | null | undefined): ReturnType<typeof normalizeOrganizationCapabilities> {
+function readAdminVisibleOrganizationCapabilities(described: DescribedFeatures): z.infer<typeof adminOrganizationCapabilitiesSchema> {
+  return { ...mapFeatures((key) => described[key].enabled), gatewayDashboard: true }
+}
+
+function readAdminFeature(key: FeatureKey, rollouts: FeatureRollouts, changes: Partial<Record<FeatureKey, FeatureChange>>): z.infer<typeof adminFeatureSchema> {
+  const definition = featureDefinition(key)
+  const { enabled, killed } = featureRollout(key, rollouts)
   return {
-    installLinks: organizationInstallLinksEnabled(metadata, { gatingEnabled: false }),
-    mcpConnections: memberFacingMcpConnectionsEnabled(metadata, { gatingEnabled: false }),
-    cloud: organizationCloudEnabled(metadata, { orgMode: env.orgMode }),
+    key,
+    label: definition.label,
+    description: definition.description,
+    category: definition.category,
+    categoryLabel: FEATURE_CATEGORIES[definition.category].label,
+    added: definition.added,
+    since: definition.since,
+    author: definition.author,
+    docs: definition.docs ?? null,
+    docsUrl: featureDocsUrl(key),
+    deployments: [...definition.deployments],
+    default: definition.default,
+    available: featureConfigurableOn(key, env.features.deployment),
+    enabled,
+    killed,
+    lock: env.features.locks[key] ?? null,
+    lastChange: serializeFeatureChange(changes[key]),
   }
 }
 
-function readUnmanagedCapabilityMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
-  const raw = isRecord(metadata.capabilities) ? metadata.capabilities : {}
-  const capabilities: Record<string, unknown> = {}
-
-  for (const [key, value] of Object.entries(raw)) {
-    if (key !== "installLinks" && key !== "mcpConnections" && key !== "cloud") {
-      capabilities[key] = value
-    }
+async function recordAdminMemberRemoval(member: MemberAuditRow & { organizationId: OrganizationId }, adminUserId: UserId) {
+  let capture: Awaited<ReturnType<typeof platformAdminChangeCapture>>
+  try {
+    capture = await platformAdminChangeCapture({ organizationId: member.organizationId, adminUserId, kind: "member.management", scope: member.id })
+  } catch (error) {
+    logAuditOutcomeLost({ requestId: null, organizationId: member.organizationId, action: "member.removed", error })
+    return
   }
-
-  return capabilities
+  const ids = await appendDomainChangesAfterCommit(capture, "member.removed", async () => [memberRemovedEvent({ organizationId: member.organizationId, member, reasonCode: "user_deleted" })])
+  try {
+    await finishLegacyAuditAction(capture, {
+      organizationId: member.organizationId,
+      actorUserId: adminUserId,
+      action: ORGANIZATION_AUDIT_ACTIONS.memberRemoved,
+      payload: { targetOrgMembershipId: member.id, targetUserId: member.userId, previousRole: member.role },
+    }, ids)
+  } catch (error) {
+    logAuditOutcomeLost({ requestId: capture?.context.requestId ?? null, organizationId: member.organizationId, action: ORGANIZATION_AUDIT_ACTIONS.memberRemoved, error })
+  }
 }
 
-function getManualPlanMetadata(tier: PlanTier): { tier: PlanTier; source: "manual"; grantedAt?: string } {
-  return {
-    tier,
-    source: "manual",
-    ...(tier === "enterprise" ? { grantedAt: new Date().toISOString() } : {}),
+async function recordAdminSessionsRevoked(member: { id: string; organizationId: OrganizationId }, sessions: readonly DirectlyDeletedSession[], adminUserId: UserId) {
+  const live = sessions.filter((session) => session.expiresAt.getTime() > Date.now())
+  if (live.length === 0) return
+  let capture: Awaited<ReturnType<typeof platformAdminChangeCapture>>
+  try {
+    capture = await platformAdminChangeCapture({ organizationId: member.organizationId, adminUserId, kind: "session.lifecycle", scope: member.id })
+  } catch (error) {
+    logAuditOutcomeLost({ requestId: null, organizationId: member.organizationId, action: "session.revoked", error })
+    return
   }
+  const requestId = capture?.context.requestId ?? null
+  await appendDomainChangesAfterCommit(capture, "session.revoked", async () => live.map((session) => sessionRevokedEvent({ organizationId: member.organizationId, memberId: member.id, session, reasonCode: "admin_user_deleted", requestId })))
 }
 
 function isOrganizationId(value: string): value is OrganizationId {
@@ -298,6 +472,22 @@ function isOrganizationId(value: string): value is OrganizationId {
 
 function isUserId(value: string): value is UserId {
   return isDenTypeId("user", value)
+}
+
+function isDuplicateDatabaseEntry(error: unknown): boolean {
+  let current = error
+  const visited = new Set<object>()
+  while (typeof current === "object" && current !== null && !visited.has(current)) {
+    visited.add(current)
+    if ("code" in current && current.code === "ER_DUP_ENTRY") {
+      return true
+    }
+    if ("errno" in current && current.errno === 1062) {
+      return true
+    }
+    current = "cause" in current ? current.cause : null
+  }
+  return false
 }
 
 async function mapWithConcurrency<T, R>(items: T[], limit: number, mapper: (item: T) => Promise<R>): Promise<R[]> {
@@ -383,8 +573,16 @@ type AdminOrganizationRow = {
   freeSeatCount: number
   seatsFreeAdditional: number
   billableSeatCount: number
-  capabilities: ReturnType<typeof normalizeOrganizationCapabilities>
+  userLimit: number | null
+  endsAt: string | null
+  ended: boolean
+  paidBy: PlanPaidBy
+  capabilities?: ReturnType<typeof readAdminVisibleOrganizationCapabilities>
+  featureStates?: ReturnType<typeof readAdminFeatureStates>
+  openworkWebAccess: AdminOpenWorkWebAccess
 }
+
+type AdminOpenWorkWebAccess = ReturnType<typeof readAdminOpenWorkWebAccess>
 
 type AdminSummary = {
   totalUsers: number
@@ -836,10 +1034,10 @@ async function loadBillingForUsers(userIds: UserId[]) {
   return billingByUser
 }
 
-export async function loadAdminOrganizationsPage(request: AdminPageRequest) {
+export async function loadAdminOrganizationsPage(request: AdminPageRequest, includeFeatures = true) {
   const startedAt = Date.now()
   const { total, rows } = await selectOrganizationPage(request)
-  const organizations = await shapeAdminOrganizationRows(rows)
+  const organizations = await shapeAdminOrganizationRows(rows, includeFeatures)
   return {
     organizations,
     page: buildAdminPageInfo(request, total, organizations.length, elapsedMs(startedAt)),
@@ -847,26 +1045,40 @@ export async function loadAdminOrganizationsPage(request: AdminPageRequest) {
   }
 }
 
-async function shapeAdminOrganizationRows(rows: Array<Pick<typeof OrganizationTable.$inferSelect, "id" | "name" | "slug" | "metadata" | "createdAt" | "updatedAt">>): Promise<AdminOrganizationRow[]> {
+async function shapeAdminOrganizationRows(rows: Array<Pick<typeof OrganizationTable.$inferSelect, "id" | "name" | "slug" | "metadata" | "createdAt" | "updatedAt">>, includeFeatures: boolean): Promise<AdminOrganizationRow[]> {
   if (rows.length === 0) {
     return []
   }
 
   const organizationIds = rows.map((row) => row.id)
-  const memberRows = await db
-    .select({ organizationId: MemberTable.organizationId, memberCount: sql<number>`count(*)` })
-    .from(MemberTable)
-    .where(and(inArray(MemberTable.organizationId, organizationIds), isNull(MemberTable.removedAt)))
-    .groupBy(MemberTable.organizationId)
-  const memberCountByOrg = new Map<string, number>()
-  for (const row of memberRows) {
-    memberCountByOrg.set(row.organizationId, toNumber(row.memberCount))
-  }
+  const [billingByOrg, planByOrg, webSubscriptionRows, featureOverridesByOrg, featureRollouts] = await Promise.all([
+    getBillingQuantitiesForOrganizations(rows),
+    getOrganizationPlanStates(rows),
+    db
+      .select({
+        organizationId: OrgSubscriptionTable.organization_id,
+        status: OrgSubscriptionTable.status,
+        stripe_price_id: OrgSubscriptionTable.stripe_price_id,
+        payment_failed: OrgSubscriptionTable.payment_failed,
+      })
+      .from(OrgSubscriptionTable)
+      .where(and(
+        inArray(OrgSubscriptionTable.organization_id, organizationIds),
+        eq(OrgSubscriptionTable.type, "web"),
+      )),
+    includeFeatures ? readOrganizationFeatureOverridesForMany(db, organizationIds) : null,
+    includeFeatures ? readFeatureRollouts(db) : null,
+  ])
+  const webSubscriptionByOrg = new Map(webSubscriptionRows.map((row) => [row.organizationId, row]))
 
   return rows.map((entry) => {
+    const described = featureRollouts && featureOverridesByOrg
+      ? describeOrganization(featureRollouts, featureOverridesByOrg.get(entry.id) ?? {})
+      : null
     const metadata = normalizeOrganizationMetadata(entry.metadata).metadata
     const seatLimit = metadata.limits.members ?? DEFAULT_ORGANIZATION_LIMITS.members
-    const seatCounts = calculateOrganizationSeatBillingCounts({ memberCount: memberCountByOrg.get(entry.id) ?? 0, metadata })
+    const seatCounts = billingByOrg.get(entry.id)?.seats ?? { total: 0, free: DEFAULT_ORGANIZATION_FREE_SEAT_COUNT, additionalFree: 0, chargeable: 0 }
+    const planState = planByOrg.get(entry.id)
     return {
       id: entry.id,
       name: entry.name,
@@ -879,7 +1091,15 @@ async function shapeAdminOrganizationRows(rows: Array<Pick<typeof OrganizationTa
       freeSeatCount: seatCounts.free,
       seatsFreeAdditional: seatCounts.additionalFree,
       billableSeatCount: seatCounts.chargeable,
-      capabilities: readAdminVisibleOrganizationCapabilities(metadata),
+      userLimit: planState?.userLimit ?? null,
+      endsAt: planState?.endsAt ?? null,
+      ended: planState?.ended ?? false,
+      paidBy: planState?.paidBy ?? "none",
+      ...(described ? {
+        capabilities: readAdminVisibleOrganizationCapabilities(described),
+        featureStates: readAdminFeatureStates(described),
+      } : {}),
+      openworkWebAccess: readAdminOpenWorkWebAccess(metadata, webSubscriptionByOrg.get(entry.id) ?? null),
     }
   })
 }
@@ -1135,6 +1355,7 @@ export async function loadAdminInitialOverviewPayload(user: AdminOverviewViewer,
   const [admins, userPage, organizationTotal] = await Promise.all([
     db
       .select({
+        id: AdminAllowlistTable.id,
         email: AdminAllowlistTable.email,
         note: AdminAllowlistTable.note,
         createdAt: AdminAllowlistTable.created_at,
@@ -1163,9 +1384,343 @@ export async function loadAdminInitialOverviewPayload(user: AdminOverviewViewer,
 }
 
 
+const adminRequestErrorSchema = z.object({
+  error: z.literal("invalid_request"),
+  message: z.string(),
+})
+const adminConflictErrorSchema = z.object({
+  error: z.string(),
+  message: z.string(),
+})
+const adminOkSchema = z.object({ ok: z.literal(true) })
+const adminRouteErrors = {
+  401: jsonResponse("The caller must be authenticated.", unauthorizedSchema),
+  403: jsonResponse("The authenticated user is not an admin.", forbiddenSchema),
+}
+
 export function registerAdminRoutes<T extends { Variables: AuthContextVariables }>(app: Hono<T>) {
+  registerAdminSafetyCases(app)
+  registerAdminWorkspaceCreateLimit(app)
+  registerFundedModelSuspensions(app)
+  registerAdminFreeAutoUsageRoutes(app)
+  registerAdminFreeAutoConversionsRoutes(app)
+  registerAdminSecurityRoutes(app)
+  registerAdminHarnessFeedbackRoutes(app)
+  registerAdminSupportTriageRoutes(app)
+  registerAdminMemberFeatureRoutes(app)
+  registerAdminFeatureUsageRoutes(app)
+  registerAdminMcpRegistrationRoutes(app)
+  registerAdminOrganizationDetailRoutes(app)
+  registerAdminDashboardRoute(app)
+  registerAdminControlCenterRoutes(app)
+  registerAdminOpportunitiesRoute(app)
+  registerAdminServiceReadinessRoutes(app)
+  registerAdminRunnerFleetRoutes(app)
+  registerAdminComputerFleetRoutes(app)
+  registerAdminSandboxOrganizationRoutes(app)
+  app.post(
+    "/v1/admin/admins",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Add a platform admin",
+      description: "Adds an email address to the platform admin allowlist. Body: { email: string, note?: string | null }.",
+      responses: {
+        200: jsonResponse("The admin was added.", z.object({
+          ok: z.literal(true),
+          admin: z.object({ id: z.string(), email: z.string(), note: z.string().nullable(), createdAt: z.string().datetime() }),
+        })),
+        400: jsonResponse("The request body was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        409: jsonResponse("An admin with that email already exists.", adminConflictErrorSchema),
+      },
+    }),
+    adminRoute(),
+    async (c) => {
+      const body = createAdminSchema.safeParse(await c.req.json().catch(() => null))
+      if (!body.success) {
+        return c.json({ error: "invalid_request", message: body.error.issues[0]?.message ?? "Invalid admin request." }, 400)
+      }
+
+      const id = createDenTypeId("adminAllowlist")
+      const createdAt = new Date()
+      try {
+        await db.insert(AdminAllowlistTable).values({
+          id,
+          email: body.data.email,
+          note: body.data.note ?? null,
+          created_at: createdAt,
+        })
+      } catch (error) {
+        if (isDuplicateDatabaseEntry(error)) {
+          return c.json({ error: "conflict", message: `An admin with email ${body.data.email} already exists.` }, 409)
+        }
+        throw error
+      }
+
+      return c.json({
+        ok: true,
+        admin: { id, email: body.data.email, note: body.data.note ?? null, createdAt },
+      })
+    },
+  )
+
+  app.delete(
+    "/v1/admin/admins/:adminId",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Remove a platform admin",
+      description: "Removes an email address from the platform admin allowlist. Admins cannot remove themselves or the final remaining admin.",
+      responses: {
+        200: jsonResponse("The admin was removed.", adminOkSchema),
+        400: jsonResponse("The admin id was invalid, or the removal would delete the caller or the final admin.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The admin does not exist.", notFoundSchema),
+      },
+    }),
+    adminRoute(),
+    async (c) => {
+      const adminId = c.req.param("adminId")
+      if (!isDenTypeId("adminAllowlist", adminId)) {
+        return c.json({ error: "invalid_request", message: "Invalid admin id." }, 400)
+      }
+
+      const viewerEmail = normalizeEmail(c.get("user").email)
+      const result = await db.transaction(async (tx) => {
+        const admins = await tx
+          .select({ id: AdminAllowlistTable.id, email: AdminAllowlistTable.email })
+          .from(AdminAllowlistTable)
+          .for("update")
+        const target = admins.find((admin) => admin.id === adminId)
+        if (!target) {
+          return "not_found"
+        }
+        if (normalizeEmail(target.email) === viewerEmail) {
+          return "current_viewer"
+        }
+        if (admins.length === 1) {
+          return "final_admin"
+        }
+        await tx.delete(AdminAllowlistTable).where(eq(AdminAllowlistTable.id, adminId))
+        return "deleted"
+      })
+
+      if (result === "not_found") {
+        return c.json({ error: "not_found", message: "Admin not found." }, 404)
+      }
+      if (result === "current_viewer") {
+        return c.json({ error: "invalid_request", message: "You cannot delete your own admin access." }, 400)
+      }
+      if (result === "final_admin") {
+        return c.json({ error: "invalid_request", message: "You cannot delete the final admin." }, 400)
+      }
+      return c.json({ ok: true })
+    },
+  )
+
+  app.get(
+    "/v1/admin/users/:userId/inference-usage",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Get a user's inference usage",
+      description: "Returns the user's inference usage per organization and limit window, alongside the organization-wide usage of the same windows.",
+      responses: {
+        200: jsonResponse("Inference usage returned.", z.object({
+          user: z.object({ id: z.string(), email: z.string() }),
+          organizations: z.array(z.object({}).passthrough()),
+        })),
+        400: jsonResponse("The user id was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The user does not exist.", notFoundSchema),
+      },
+    }),
+    adminRoute(),
+    async (c) => {
+      const userId = c.req.param("userId")
+      if (!isUserId(userId)) {
+        return c.json({ error: "invalid_request", message: "Invalid user id." }, 400)
+      }
+
+      const users = await db
+        .select({ id: AuthUserTable.id, email: AuthUserTable.email })
+        .from(AuthUserTable)
+        .where(eq(AuthUserTable.id, userId))
+        .limit(1)
+      const user = users[0]
+      if (!user) {
+        return c.json({ error: "not_found", message: "User not found." }, 404)
+      }
+
+      const rows = await db
+        .select({
+          organizationId: OrganizationTable.id,
+          organizationName: OrganizationTable.name,
+          membershipId: MemberTable.id,
+          bucketId: InferenceOrgUsageBucketTable.id,
+          windowType: InferenceOrgLimitPolicyTable.window_type,
+          windowStartAt: InferenceOrgUsageBucketTable.window_start_at,
+          windowEndAt: InferenceOrgUsageBucketTable.window_end_at,
+          limitAmount: InferenceOrgUsageBucketTable.limit_amount,
+          organizationUsedAmount: InferenceOrgUsageBucketTable.used_amount,
+          userUsedAmount: sql<number>`coalesce(sum(${InferenceUsageLedgerBucketChargeTable.amount}), 0)`,
+        })
+        .from(MemberTable)
+        .innerJoin(OrganizationTable, eq(MemberTable.organizationId, OrganizationTable.id))
+        .innerJoin(InferenceOrgLimitPolicyTable, eq(MemberTable.organizationId, InferenceOrgLimitPolicyTable.organization_id))
+        .innerJoin(InferenceOrgUsageBucketTable, eq(InferenceOrgLimitPolicyTable.current_bucket_id, InferenceOrgUsageBucketTable.id))
+        .leftJoin(InferenceUsageLedgerEntryTable, and(
+          eq(InferenceUsageLedgerEntryTable.org_membership_id, MemberTable.id),
+          eq(InferenceUsageLedgerEntryTable.organization_id, MemberTable.organizationId),
+        ))
+        .leftJoin(InferenceUsageLedgerBucketChargeTable, and(
+          eq(InferenceUsageLedgerBucketChargeTable.ledger_entry_id, InferenceUsageLedgerEntryTable.id),
+          eq(InferenceUsageLedgerBucketChargeTable.bucket_id, InferenceOrgUsageBucketTable.id),
+        ))
+        .where(and(eq(MemberTable.userId, userId), isNull(MemberTable.removedAt)))
+        .groupBy(
+          OrganizationTable.id,
+          OrganizationTable.name,
+          MemberTable.id,
+          InferenceOrgUsageBucketTable.id,
+          InferenceOrgLimitPolicyTable.window_type,
+          InferenceOrgUsageBucketTable.window_start_at,
+          InferenceOrgUsageBucketTable.window_end_at,
+          InferenceOrgUsageBucketTable.limit_amount,
+          InferenceOrgUsageBucketTable.used_amount,
+        )
+        .orderBy(asc(OrganizationTable.name), asc(InferenceOrgLimitPolicyTable.window_type))
+
+      const organizations = new Map<typeof MemberTable.$inferSelect.id, {
+        id: OrganizationId
+        name: string
+        membershipId: typeof MemberTable.$inferSelect.id
+        windows: Array<{
+          bucketId: typeof InferenceOrgUsageBucketTable.$inferSelect.id
+          windowType: typeof InferenceOrgLimitPolicyTable.$inferSelect.window_type
+          windowStartAt: Date
+          windowEndAt: Date
+          limitAmount: number
+          organizationUsedAmount: number
+          userUsedAmount: number
+        }>
+      }>()
+      for (const row of rows) {
+        const organization = organizations.get(row.membershipId) ?? {
+          id: row.organizationId,
+          name: row.organizationName,
+          membershipId: row.membershipId,
+          windows: [],
+        }
+        organization.windows.push({
+          bucketId: row.bucketId,
+          windowType: row.windowType,
+          windowStartAt: row.windowStartAt,
+          windowEndAt: row.windowEndAt,
+          limitAmount: toNumber(row.limitAmount),
+          organizationUsedAmount: toNumber(row.organizationUsedAmount),
+          userUsedAmount: toNumber(row.userUsedAmount),
+        })
+        organizations.set(row.membershipId, organization)
+      }
+
+      return c.json({ user, organizations: Array.from(organizations.values()) })
+    },
+  )
+
+  app.post(
+    "/v1/admin/users/:userId/inference-usage/reset",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Reset a user's inference usage",
+      description: "Removes the user's charges from the current inference limit windows of every organization they belong to and returns the total amount released.",
+      responses: {
+        200: jsonResponse("Inference usage was reset.", z.object({ ok: z.literal(true), resetAmount: z.number() })),
+        400: jsonResponse("The user id was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The user does not exist.", notFoundSchema),
+      },
+    }),
+    adminRoute(),
+    async (c) => {
+      const userId = c.req.param("userId")
+      if (!isUserId(userId)) {
+        return c.json({ error: "invalid_request", message: "Invalid user id." }, 400)
+      }
+
+      const users = await db.select({ id: AuthUserTable.id }).from(AuthUserTable).where(eq(AuthUserTable.id, userId)).limit(1)
+      if (!users[0]) {
+        return c.json({ error: "not_found", message: "User not found." }, 404)
+      }
+
+      const resetAmount = await db.transaction(async (tx) => {
+        const memberships = await tx.select({ organizationId: MemberTable.organizationId }).from(MemberTable)
+          .where(and(eq(MemberTable.userId, userId), isNull(MemberTable.removedAt)))
+        if (memberships.length === 0) return 0
+        await tx.select({ id: InferenceOrgLimitPolicyTable.id }).from(InferenceOrgLimitPolicyTable)
+          .where(inArray(InferenceOrgLimitPolicyTable.organization_id, memberships.map((member) => member.organizationId)))
+          .orderBy(asc(InferenceOrgLimitPolicyTable.organization_id), asc(InferenceOrgLimitPolicyTable.window_type)).for("update")
+        const charges = await tx
+          .select({
+            id: InferenceUsageLedgerBucketChargeTable.id,
+            bucketId: InferenceUsageLedgerBucketChargeTable.bucket_id,
+            amount: InferenceUsageLedgerBucketChargeTable.amount,
+          })
+          .from(InferenceUsageLedgerBucketChargeTable)
+          .innerJoin(InferenceUsageLedgerEntryTable, eq(InferenceUsageLedgerBucketChargeTable.ledger_entry_id, InferenceUsageLedgerEntryTable.id))
+          .innerJoin(MemberTable, and(
+            eq(InferenceUsageLedgerEntryTable.org_membership_id, MemberTable.id),
+            eq(InferenceUsageLedgerEntryTable.organization_id, MemberTable.organizationId),
+          ))
+          .innerJoin(InferenceOrgLimitPolicyTable, and(
+            eq(InferenceUsageLedgerEntryTable.organization_id, InferenceOrgLimitPolicyTable.organization_id),
+            eq(InferenceUsageLedgerBucketChargeTable.bucket_id, InferenceOrgLimitPolicyTable.current_bucket_id),
+          ))
+          .where(and(eq(MemberTable.userId, userId), isNull(MemberTable.removedAt)))
+          .for("update")
+
+        const amountByBucket = new Map<typeof InferenceOrgUsageBucketTable.$inferSelect.id, number>()
+        let total = 0
+        for (const charge of charges) {
+          const amount = toNumber(charge.amount)
+          amountByBucket.set(charge.bucketId, (amountByBucket.get(charge.bucketId) ?? 0) + amount)
+          total += amount
+        }
+        for (const [bucketId, amount] of amountByBucket) {
+          await tx
+            .update(InferenceOrgUsageBucketTable)
+            .set({ used_amount: sql`greatest(${InferenceOrgUsageBucketTable.used_amount} - ${amount}, 0)` })
+            .where(eq(InferenceOrgUsageBucketTable.id, bucketId))
+        }
+        if (charges.length > 0) {
+          await tx.update(InferenceUsageLedgerBucketChargeTable).set({ amount: 0 }).where(inArray(
+            InferenceUsageLedgerBucketChargeTable.id,
+            charges.map((charge) => charge.id),
+          ))
+        }
+        return total
+      })
+
+      return c.json({ ok: true, resetAmount })
+    },
+  )
+
   app.delete(
     "/v1/admin/users/:userId",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Delete a user",
+      description: "Deletes the user account, revokes its sessions, API keys, OAuth grants and connected accounts, and soft-removes its organization memberships. Admins cannot delete their own user.",
+      responses: {
+        200: jsonResponse("The user was deleted.", z.object({ ok: z.literal(true), user: z.object({ id: z.string(), email: z.string() }) })),
+        400: jsonResponse("The user id was invalid or refers to the caller.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The user does not exist.", notFoundSchema),
+      },
+    }),
     adminRoute(),
     async (c) => {
       const currentUser = c.get("user")
@@ -1190,13 +1745,55 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
       }
 
       const membershipRows = await db
-        .select({ id: MemberTable.id, organizationId: MemberTable.organizationId, removedAt: MemberTable.removedAt })
+        .select({ id: MemberTable.id, organizationId: MemberTable.organizationId, removedAt: MemberTable.removedAt, userId: MemberTable.userId, role: MemberTable.role, joinedAt: MemberTable.joinedAt, inviteId: MemberTable.inviteId })
         .from(MemberTable)
         .where(eq(MemberTable.userId, userId))
       const activeMembershipRows = membershipRows.filter((member) => !member.removedAt)
-
-      await db.transaction(async (tx) => {
+      const sessionRows = await db
+        .select({ id: AuthSessionTable.id, token: AuthSessionTable.token, userId: AuthSessionTable.userId, expiresAt: AuthSessionTable.expiresAt, activeOrganizationId: AuthSessionTable.activeOrganizationId })
+        .from(AuthSessionTable)
+        .where(eq(AuthSessionTable.userId, userId))
+      const preLockedOrgIds = [...new Set(membershipRows.map((member) => member.organizationId))].sort()
+      const { oauthConsentRows, gatewayCredentials } = await db.transaction(async (tx) => {
         const removedAt = new Date()
+        if (preLockedOrgIds.length > 0) {
+          await tx
+            .select({ id: OrganizationTable.id })
+            .from(OrganizationTable)
+            .where(inArray(OrganizationTable.id, preLockedOrgIds))
+            .orderBy(asc(OrganizationTable.id))
+            .for("update")
+        }
+        const members = await tx.select({ id: MemberTable.id, organizationId: MemberTable.organizationId }).from(MemberTable)
+          .where(eq(MemberTable.userId, userId)).orderBy(MemberTable.id).for("update")
+        const memberIdsByOrg = new Map<typeof OrganizationTable.$inferSelect.id, Array<typeof MemberTable.$inferSelect.id>>()
+        for (const member of members) {
+          const list = memberIdsByOrg.get(member.organizationId) ?? []
+          list.push(member.id)
+          memberIdsByOrg.set(member.organizationId, list)
+        }
+        for (const [organizationId, orgMemberIds] of [...memberIdsByOrg.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+          await removeMemberUsageAssignments(tx, {
+            organizationId,
+            memberIds: orgMemberIds,
+            actorId: null,
+            now: removedAt,
+          })
+        }
+        const memberIds = members.map((member) => member.id)
+        await expireUsageRequestsForMembers(tx, memberIds)
+        if (memberIds.length > 0) {
+          await tx
+            .update(GatewayUsageBucketTable)
+            .set({ extensionMicroUsd: 0 })
+            .where(and(inArray(GatewayUsageBucketTable.memberId, memberIds), gt(GatewayUsageBucketTable.resetAt, removedAt)))
+        }
+        const credentials = await revokeInferenceCredentialsForMembers(tx, memberIds)
+        const consentRows = await tx
+          .select({ id: OAuthConsentTable.id })
+          .from(OAuthConsentTable)
+          .where(eq(OAuthConsentTable.userId, userId))
+          .for("update")
 
         await tx.delete(OAuthAccessTokenTable).where(eq(OAuthAccessTokenTable.userId, userId))
         await tx.delete(OAuthRefreshTokenTable).where(eq(OAuthRefreshTokenTable.userId, userId))
@@ -1206,34 +1803,114 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
         await tx.delete(AuthSessionTable).where(eq(AuthSessionTable.userId, userId))
         await tx.delete(AuthAccountTable).where(eq(AuthAccountTable.userId, userId))
         await tx.delete(DesktopHandoffGrantTable).where(eq(DesktopHandoffGrantTable.user_id, userId))
+        await unlessResumeTableMissing("headless_resume_grant", () => tx.delete(HeadlessResumeGrantTable).where(eq(HeadlessResumeGrantTable.userId, userId)))
+        await unlessResumeTableMissing("headless_resume_revocation", () => tx.delete(HeadlessResumeRevocationTable).where(eq(HeadlessResumeRevocationTable.userId, userId)))
         await tx.delete(ExternalIdentityTable).where(eq(ExternalIdentityTable.userId, userId))
+        await tx.delete(SessionSsoAuthenticationTable).where(eq(SessionSsoAuthenticationTable.userId, userId))
+        await tx.delete(SessionSsoProofTable).where(eq(SessionSsoProofTable.userId, userId))
         await tx.delete(ScimSyncEventTable).where(eq(ScimSyncEventTable.userId, userId))
         if (membershipRows.length > 0) {
           await tx.delete(ConnectedAccountTable).where(inArray(
             ConnectedAccountTable.orgMembershipId,
             membershipRows.map((member) => member.id),
           ))
+          await tx.delete(LlmProviderMemberCredentialTable).where(inArray(
+            LlmProviderMemberCredentialTable.orgMembershipId,
+            membershipRows.map((member) => member.id),
+          ))
         }
         await tx.update(MemberTable).set({ removedAt }).where(eq(MemberTable.userId, userId))
         await tx.update(WorkerTable).set({ created_by_user_id: null }).where(eq(WorkerTable.created_by_user_id, userId))
+        await tx.delete(FreeAutoLimitEventTable).where(eq(FreeAutoLimitEventTable.user_id, userId))
+        await tx.delete(FreeAutoPurchaseTable).where(eq(FreeAutoPurchaseTable.user_id, userId))
         await tx.delete(AuthUserTable).where(eq(AuthUserTable.id, userId))
+        return { oauthConsentRows: consentRows, gatewayCredentials: credentials }
       })
+      for (const membership of activeMembershipRows) {
+        await recordAdminMemberRemoval(membership, currentUser.id)
+        await recordAdminSessionsRevoked(membership, sessionRows, currentUser.id)
+      }
+      await revokeUpstreamCredentials(gatewayCredentials)
+      await Promise.all(sessionRows.flatMap((session) => [
+        cache.auth.revokeSession(session.token),
+        cache.auth.revokeSessionId(session.id),
+      ]))
+      await Promise.all(oauthConsentRows.map((consent) => cache.auth.revokeGrant(consent.id)))
 
       const organizationIds = Array.from(new Set(activeMembershipRows.map((row) => row.organizationId).filter(isOrganizationId)))
+      await Promise.all(organizationIds.map((organizationId) => cache.org.deleteMembers(organizationId)))
       for (const organizationId of organizationIds) {
-        const seatCounts = await getOrganizationSeatBillingCounts({ organizationId })
-        await syncSeatSubscriptionQuantityAfterMemberChange({ organizationId, memberCount: seatCounts.total })
+        await syncOrganizationBillingQuantities({ organizationId })
+      }
+      for (const membership of activeMembershipRows) {
+        removeMemberWorkbotComputersInBackground({ organizationId: membership.organizationId, memberId: membership.id })
       }
 
       return c.json({ ok: true, user: { id: targetUser.id, email: targetUser.email } })
     },
   )
 
+  app.post(
+    "/v1/admin/organizations/:organizationId/enterprise-contract",
+    describeRoute({
+      "x-mcp": false, tags: ["Admin"], summary: "Preview or issue an Enterprise payment link or invoice",
+      description: "Preview customerId, priceId, portalId, minimum, end, interval and collection. Repeat with the matching confirm value to issue the agreement.",
+      responses: {
+        200: jsonResponse("Preview or issued agreement.", z.object({ issued: z.boolean(), confirmation: z.string(), quote: z.object({}).passthrough(), url: z.string().optional(), subscriptionId: z.string().optional() })),
+        400: jsonResponse("Invalid request.", adminRequestErrorSchema),
+        409: jsonResponse("Agreement conflict.", adminConflictErrorSchema), ...adminRouteErrors,
+      },
+    }), adminRoute(), async (c) => {
+      const id = c.req.param("organizationId")
+      const input = contractInput.safeParse(await c.req.json().catch(() => null))
+      if (!isOrganizationId(id) || !input.success) return c.json({ error: "invalid_request", message: "Check the IDs, minimum and future end date." }, 400)
+      const result = await createEnterpriseContract(id, input.data)
+      if (!result) return c.json({ error: "contract_conflict", message: "Check the customer, price, open payments and recent agreement requests in Stripe before retrying." }, 409)
+      c.header("Cache-Control", "no-store")
+      return c.json(result)
+    },
+  )
+
+  app.post(
+    "/v1/admin/organizations/:organizationId/enterprise-adoption",
+    describeRoute({
+      "x-mcp": false, tags: ["Admin"], summary: "Preview or confirm an existing Enterprise subscription",
+      description: "Send subscriptionId for a preview. Repeat with confirm set to the returned confirmation to link the unchanged agreement. Never writes to Stripe.",
+      responses: {
+        200: jsonResponse("Preview or applied contract.", z.object({ applied: z.boolean(), confirmation: z.string(), quote: z.object({}).passthrough() })),
+        400: jsonResponse("Invalid request.", adminRequestErrorSchema),
+        409: jsonResponse("Agreement is not eligible or changed.", adminConflictErrorSchema), ...adminRouteErrors,
+      },
+    }), adminRoute(), async (c) => {
+      const id = c.req.param("organizationId")
+      const input = adoptionInput.safeParse(await c.req.json().catch(() => null))
+      if (!isOrganizationId(id) || !input.success) return c.json({ error: "invalid_request", message: "Enter a valid subscription ID." }, 400)
+      const result = await adoptEnterpriseContract(id, input.data)
+      if (!result) return c.json({ error: "contract_conflict", message: "Verify the existing paid agreement and preview it again." }, 409)
+      return c.json(result)
+    },
+  )
+
   app.patch(
     "/v1/admin/organizations/:organizationId/plan",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Set an organization's plan",
+      description: "Sets the organization's plan and how many users it allows, counting pending invitations; every way people join (invitations, SSO, SCIM) enforces it unless a paid Stripe plan bills every user. Body: { tier: \"free\" | \"team\" | \"enterprise\", seatLimit: integer (users allowed, at least 5), endsAt?: \"YYYY-MM-DD\" | null }. endsAt is a display-only end date for Team and Enterprise and is refused for Free. Never changes Stripe. Returns the resolved plan.",
+      responses: {
+        200: jsonResponse("The plan was updated.", z.object({
+          ok: z.literal(true),
+          organization: z.object({ id: z.string(), plan: organizationPlanStateSchema, seatLimit: z.number().int() }).passthrough(),
+        })),
+        400: jsonResponse("The request body or organization id was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The organization does not exist.", notFoundSchema),
+      },
+    }),
     adminRoute(),
     async (c) => {
-      const body = updateOrganizationPlanSchema.safeParse(await c.req.json().catch(() => null))
+      const body = adminOrganizationPlanInputSchema.safeParse(await c.req.json().catch(() => null))
       if (!body.success) {
         return c.json({ error: "invalid_request", message: body.error.issues[0]?.message ?? "Invalid organization plan request." }, 400)
       }
@@ -1243,37 +1920,33 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
         return c.json({ error: "invalid_request", message: "Invalid organization id." }, 400)
       }
       const rows = await db
-        .select({ id: OrganizationTable.id, metadata: OrganizationTable.metadata })
+        .select({ id: OrganizationTable.id })
         .from(OrganizationTable)
         .where(eq(OrganizationTable.id, organizationId))
         .limit(1)
-
-      const organization = rows[0]
-      if (!organization) {
+      if (!rows[0]) {
         return c.json({ error: "not_found", message: "Organization not found." }, 404)
       }
 
-      const normalized = normalizeOrganizationMetadata(organization.metadata).metadata
-      const metadata = {
-        ...normalizeMetadata(normalized),
-        plan: getManualPlanMetadata(body.data.tier),
-        limits: {
-          ...normalized.limits,
-          members: body.data.seatLimit,
-        },
-      }
-
-      await db
-        .update(OrganizationTable)
-        .set({ metadata })
-        .where(eq(OrganizationTable.id, organizationId))
-
-      return c.json({ ok: true, organization: { id: organizationId, plan: parseOrganizationPlan(metadata), seatLimit: body.data.seatLimit } })
+      const plan = await setOrganizationPlanByAdmin(organizationId, body.data)
+      return c.json({ ok: true, organization: { id: organizationId, plan, seatLimit: plan.seats ?? plan.userLimit ?? body.data.seatLimit } })
     },
   )
 
   app.patch(
     "/v1/admin/organizations/:organizationId/free-seats",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Set an organization's free seats",
+      description: "Sets the total number of free seats for the organization and resynchronizes its seat subscription quantity. Body: { totalFreeSeats: integer }.",
+      responses: {
+        200: jsonResponse("Free seats were updated.", z.object({ ok: z.literal(true), organization: z.object({}).passthrough() })),
+        400: jsonResponse("The request body or organization id was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The organization does not exist.", notFoundSchema),
+      },
+    }),
     adminRoute(),
     async (c) => {
       const body = updateOrganizationFreeSeatsSchema.safeParse(await c.req.json().catch(() => null))
@@ -1298,18 +1971,13 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
       }
 
       const seatsFreeAdditional = body.data.totalFreeSeats - DEFAULT_ORGANIZATION_FREE_SEAT_COUNT
-      const metadata = {
-        ...normalizeOrganizationMetadata(organization.metadata).metadata,
+      await updateOrganizationMetadata(organizationId, (current) => ({
+        ...current,
         seatsFreeAdditional,
-      }
+      }))
 
-      await db
-        .update(OrganizationTable)
-        .set({ metadata })
-        .where(eq(OrganizationTable.id, organizationId))
-
-      const seatCounts = await getOrganizationSeatBillingCounts({ organizationId })
-      await syncSeatSubscriptionQuantityAfterMemberChange({ organizationId, memberCount: seatCounts.total })
+      await syncOrganizationBillingQuantities({ organizationId })
+      const { seats: seatCounts } = await getOrganizationBillingQuantities(organizationId)
 
       return c.json({
         ok: true,
@@ -1324,8 +1992,207 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
     },
   )
 
+  app.patch(
+    "/v1/admin/organizations/:organizationId/dpa",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Record an organization DPA decision",
+      description: "Allowlisted platform administrators only. Atomically updates the reserved metadata flag and records the authenticated actor and reason in the audit trail.",
+      responses: {
+        200: jsonResponse("DPA decision recorded.", z.object({
+          ok: z.literal(true),
+          organization: z.object({ id: denTypeIdSchema("organization"), dpaSigned: z.boolean() }),
+        })),
+        400: jsonResponse("Invalid DPA decision or organization identifier.", z.union([
+          invalidRequestSchema, z.object({ error: z.literal("invalid_request"), message: z.string() }),
+        ])),
+        401: jsonResponse("Authentication is required.", unauthorizedSchema),
+        403: jsonResponse("Platform administrator access is required.", forbiddenSchema),
+        404: jsonResponse("Organization not found.", z.object({ error: z.literal("not_found"), message: z.string() })),
+        503: jsonResponse("Organization metadata could not be read.", z.object({
+          error: z.literal("managed_models_policy_unavailable"), message: z.string(),
+        })),
+      },
+    }),
+    adminRoute(),
+    jsonValidator(updateOrganizationDpaSchema),
+    async (c) => {
+      const body = c.req.valid("json")
+      const organizationId = c.req.param("organizationId")
+      if (!isOrganizationId(organizationId)) {
+        return c.json({ error: "invalid_request", message: "Invalid organization id." }, 400)
+      }
+      const actorUserId = c.get("user")?.id
+      if (!actorUserId) return c.json({ error: "unauthorized" }, 401)
+
+      const capture = auditChangeCapture(c)
+      const result = await db.transaction(async (tx) => {
+        const [organization] = await tx
+          .select({ metadata: OrganizationTable.metadata })
+          .from(OrganizationTable)
+          .where(eq(OrganizationTable.id, organizationId))
+          .limit(1)
+          .for("update")
+        if (!organization) return "not_found"
+
+        let metadata: Record<string, unknown>
+        try {
+          metadata = readOrganizationMetadata(organization.metadata)
+        } catch {
+          return "policy_unavailable"
+        }
+        const previousDpaSigned = typeof metadata.dpaSigned === "boolean" ? metadata.dpaSigned : null
+        await tx.update(OrganizationTable)
+          .set({ metadata: { ...metadata, dpaSigned: body.dpaSigned } })
+          .where(eq(OrganizationTable.id, organizationId))
+        const audit = await writeLegacyOrChangesInTx(tx, capture, {
+          organizationId,
+          actorUserId,
+          action: ORGANIZATION_AUDIT_ACTIONS.dpaSignedUpdated,
+          payload: {
+            previousDpaSigned,
+            dpaSigned: body.dpaSigned,
+            reason: body.reason,
+          },
+        }, [dpaSignedUpdatedEvent(organizationId, previousDpaSigned, body.dpaSigned, body.reason.trim().length > 0)])
+        return { audit }
+      })
+      if (result === "not_found") {
+        return c.json({ error: "not_found", message: "Organization not found." }, 404)
+      }
+      if (result === "policy_unavailable") {
+        const error = new ManagedModelsPolicyError("managed_models_policy_unavailable")
+        return c.json({ error: error.code, message: error.message }, error.status)
+      }
+      logLegacyOrChanges(capture, result.audit)
+      return c.json({ ok: true, organization: { id: organizationId, dpaSigned: body.dpaSigned } })
+    },
+  )
+
+  app.put(
+    "/v1/admin/organizations/:organizationId/openwork-web-access",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Grant or revoke complimentary OpenWork Web access",
+      description: "Toggles complimentary OpenWork Web access for the organization and records an audit event. Access cannot be granted while a paid OpenWork Web subscription is ongoing. Body: { enabled: boolean, reason: string }.",
+      responses: {
+        200: jsonResponse("OpenWork Web access was updated.", z.object({ ok: z.literal(true), organization: z.object({}).passthrough() })),
+        400: jsonResponse("The request body or organization id was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The organization does not exist.", notFoundSchema),
+        409: jsonResponse("The organization has an ongoing paid OpenWork Web subscription.", adminConflictErrorSchema),
+      },
+    }),
+    adminRoute(),
+    async (c) => {
+      const body = updateOrganizationOpenWorkWebAccessSchema.safeParse(await c.req.json().catch(() => null))
+      if (!body.success) {
+        return c.json({ error: "invalid_request", message: body.error.issues[0]?.message ?? "Invalid OpenWork Web access request." }, 400)
+      }
+
+      const organizationId = c.req.param("organizationId")
+      if (!isOrganizationId(organizationId)) {
+        return c.json({ error: "invalid_request", message: "Invalid organization id." }, 400)
+      }
+
+      if (body.data.enabled && await organizationHasOngoingOpenWorkWebSubscription(organizationId)) {
+        return c.json({
+          error: "openwork_web_subscription_exists",
+          message: "Cancel or finish the existing paid OpenWork Web subscription before granting complimentary access.",
+        }, 409)
+      }
+
+      const actorUserId = c.get("user").id
+      const capture = auditChangeCapture(c)
+      const result = await db.transaction(async (tx) => {
+        const organizations = await tx
+          .select({ id: OrganizationTable.id, metadata: OrganizationTable.metadata })
+          .from(OrganizationTable)
+          .where(eq(OrganizationTable.id, organizationId))
+          .limit(1)
+          .for("update")
+        const organization = organizations[0]
+        if (!organization) {
+          return "not_found"
+        }
+
+        const webSubscriptions = await tx
+          .select({
+            status: OrgSubscriptionTable.status,
+            stripe_price_id: OrgSubscriptionTable.stripe_price_id,
+            payment_failed: OrgSubscriptionTable.payment_failed,
+          })
+          .from(OrgSubscriptionTable)
+          .where(and(
+            eq(OrgSubscriptionTable.organization_id, organizationId),
+            eq(OrgSubscriptionTable.type, "web"),
+          ))
+          .limit(1)
+          .for("update")
+        const webSubscription = webSubscriptions[0] ?? null
+        if (body.data.enabled && webSubscription && isOngoingOpenWorkWebSubscriptionStatus(webSubscription.status)) {
+          return "subscription_exists"
+        }
+
+        const metadata = setOpenWorkWebComplimentaryAccess(organization.metadata, body.data.enabled)
+        const previousAccess = hasOpenWorkWebComplimentaryAccess(readOrganizationMetadata(organization.metadata))
+
+        await tx
+          .update(OrganizationTable)
+          .set({ metadata })
+          .where(eq(OrganizationTable.id, organizationId))
+        const audit = await writeLegacyOrChangesInTx(tx, capture, {
+          organizationId,
+          actorUserId,
+          action: body.data.enabled
+            ? ORGANIZATION_AUDIT_ACTIONS.openWorkWebComplimentaryAccessGranted
+            : ORGANIZATION_AUDIT_ACTIONS.openWorkWebComplimentaryAccessRevoked,
+          payload: {
+            reason: body.data.reason,
+            complimentaryAccess: body.data.enabled,
+          },
+        }, [complimentaryAccessEvent(organizationId, previousAccess, body.data.enabled, body.data.reason.trim().length > 0)])
+
+        return { metadata, webSubscription, audit }
+      })
+
+      if (result === "not_found") {
+        return c.json({ error: "not_found", message: "Organization not found." }, 404)
+      }
+      if (result === "subscription_exists") {
+        return c.json({
+          error: "openwork_web_subscription_exists",
+          message: "Cancel or finish the existing paid OpenWork Web subscription before granting complimentary access.",
+        }, 409)
+      }
+
+      logLegacyOrChanges(capture, result.audit)
+      return c.json({
+        ok: true,
+        organization: {
+          id: organizationId,
+          openworkWebAccess: readAdminOpenWorkWebAccess(result.metadata, result.webSubscription),
+        },
+      })
+    },
+  )
+
   app.get(
     "/v1/admin/organizations/:organizationId/capabilities",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Get an organization's capability overrides",
+      description: "Returns the effective value of every registry feature (capabilities) and, per feature, its source and whether /admin can change it (featureStates). The deprecated gatewayDashboard compatibility field is always true, not a mutable organization flag; deployment configuration and authorization still apply.",
+      responses: {
+        200: jsonResponse("Capability overrides returned.", z.object({ capabilities: adminOrganizationCapabilitiesSchema, featureStates: adminFeatureStatesSchema })),
+        400: jsonResponse("The organization id was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The organization does not exist.", notFoundSchema),
+      },
+    }),
     adminRoute(),
     async (c) => {
       const organizationId = c.req.param("organizationId")
@@ -1344,12 +2211,30 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
         return c.json({ error: "not_found", message: "Organization not found." }, 404)
       }
 
-      return c.json({ capabilities: readAdminVisibleOrganizationCapabilities(organization.metadata) })
+      const [overrides, rollouts, changes] = await Promise.all([
+        readOrganizationFeatureOverrides(db, organization.id),
+        readFeatureRollouts(db),
+        readLatestFeatureChanges(db, { organizationId: organization.id }),
+      ])
+      const described = describeOrganization(rollouts, overrides)
+      return c.json({ capabilities: readAdminVisibleOrganizationCapabilities(described), featureStates: readAdminFeatureStates(described, changes) })
     },
   )
 
   app.put(
     "/v1/admin/organizations/:organizationId/capabilities",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Set an organization's capability overrides",
+      description: "Enables, disables or clears (null) per-organization feature overrides. Every key in the feature registry (packages/features/src/registry.ts) is accepted; a feature that is fixed on this deployment (unavailable, off or on for everyone) returns 400, and unknown or retired keys are ignored. A deployment lock (DEN_FEATURE_*) outranks a stored override; featureStates shows the effective value and its source. The deprecated gatewayDashboard boolean or null input is validated but ignored and never persisted; its response field is always true.",
+      responses: {
+        200: jsonResponse("Capability overrides were updated.", z.object({ ok: z.literal(true), organization: z.object({ id: z.string() }), capabilities: adminOrganizationCapabilitiesSchema, featureStates: adminFeatureStatesSchema })),
+        400: jsonResponse("The request body or organization id was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+        404: jsonResponse("The organization does not exist.", notFoundSchema),
+      },
+    }),
     adminRoute(),
     async (c) => {
       const body = updateOrganizationCapabilitiesSchema.safeParse(await c.req.json().catch(() => null))
@@ -1373,53 +2258,87 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
         return c.json({ error: "not_found", message: "Organization not found." }, 404)
       }
 
-      const capabilities = readOrganizationCapabilityOverrides(organization.metadata)
-      const installLinks = body.data.capabilities.installLinks
-      if (installLinks !== undefined) {
-        if (installLinks === null) {
-          delete capabilities.installLinks
-        } else {
-          capabilities.installLinks = installLinks
+      const changes: FeatureOverrideChanges = {}
+      for (const key of FEATURE_KEYS) {
+        const value = body.data.capabilities[key]
+        if (value === undefined) continue
+        if (!featureConfigurableOn(key, env.features.deployment)) {
+          return c.json({ error: "invalid_request", message: `${key} rollout is not part of this deployment.` }, 400)
         }
+        changes[key] = value
       }
-      const mcpConnections = body.data.capabilities.mcpConnections
-      if (mcpConnections !== undefined) {
-        if (mcpConnections === null) {
-          delete capabilities.mcpConnections
-        } else {
-          capabilities.mcpConnections = mcpConnections
-        }
-      }
-      const cloud = body.data.capabilities.cloud
-      if (cloud !== undefined) {
-        if (cloud === null) {
-          delete capabilities.cloud
-        } else {
-          capabilities.cloud = cloud
-        }
-      }
+      const overrides = await updateOrganizationFeatureOverrides({
+        organizationId,
+        changes,
+        source: "platform",
+        setByUserId: c.get("user")?.id ?? null,
+      })
 
-      const normalizedMetadata = normalizeOrganizationMetadata(organization.metadata).metadata
-      const metadata = {
-        ...normalizedMetadata,
-        capabilities: {
-          ...readUnmanagedCapabilityMetadata(normalizedMetadata),
-          ...capabilities,
-        },
+      const [rollouts, latestChanges] = await Promise.all([readFeatureRollouts(db), readLatestFeatureChanges(db, { organizationId })])
+      const described = describeOrganization(rollouts, overrides)
+
+      return c.json({ ok: true, organization: { id: organizationId }, capabilities: readAdminVisibleOrganizationCapabilities(described), featureStates: readAdminFeatureStates(described, latestChanges) })
+    },
+  )
+
+  app.get(
+    "/v1/admin/features",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "List features and their state",
+      description: "Every feature in the registry (packages/features/src/registry.ts) with what is fixed in code (deployments, default) and this deployment's state: on or off for everyone, kill switch, and any operator lock.",
+      responses: {
+        200: jsonResponse("Features returned.", z.object({ deployment: z.enum(["cloud", "self_hosted"]), features: z.array(adminFeatureSchema) })),
+        ...adminRouteErrors,
+      },
+    }),
+    adminRoute(),
+    async (c) => {
+      const [rollouts, changes] = await Promise.all([readFeatureRollouts(db), readLatestFeatureChanges(db)])
+      return c.json({ deployment: env.features.deployment, features: rolloutCatalogKeys(env.features.deployment).map((key) => readAdminFeature(key, rollouts, changes)) })
+    },
+  )
+
+  app.put(
+    "/v1/admin/features/:key",
+    describeRoute({
+      "x-mcp": false,
+      tags: ["Admin"],
+      summary: "Change a feature's state",
+      description: "Turns the feature on or off for everyone on this deployment (organization overrides still apply), and/or sets the kill switch. The kill switch turns the feature off everywhere, outranking operator locks and organization overrides; it is the way to revert.",
+      responses: {
+        200: jsonResponse("Feature updated.", z.object({ ok: z.literal(true), feature: adminFeatureSchema })),
+        400: jsonResponse("The feature or body was invalid.", adminRequestErrorSchema),
+        ...adminRouteErrors,
+      },
+    }),
+    adminRoute(),
+    async (c) => {
+      const key = featureKeySchema.safeParse(c.req.param("key"))
+      if (!key.success) return c.json({ error: "invalid_request", message: "Unknown feature." }, 400)
+      const body = updateFeatureRolloutSchema.safeParse(await c.req.json().catch(() => null))
+      if (!body.success) {
+        return c.json({ error: "invalid_request", message: body.error.issues[0]?.message ?? "Invalid feature request." }, 400)
       }
-
-      await db
-        .update(OrganizationTable)
-        .set({ metadata })
-        .where(eq(OrganizationTable.id, organizationId))
-
-      return c.json({ ok: true, organization: { id: organizationId }, capabilities: readAdminVisibleOrganizationCapabilities(metadata) })
+      if (!featureConfigurableOn(key.data, env.features.deployment)) {
+        return c.json({ error: "invalid_request", message: `${key.data} rollout is not part of this deployment.` }, 400)
+      }
+      const rollouts = await updateFeatureRollout({
+        key: key.data,
+        enabled: body.data.enabled,
+        killed: body.data.killed,
+        defaultEnabled: featureDefinition(key.data).default,
+        updatedByUserId: c.get("user")?.id ?? null,
+      })
+      return c.json({ ok: true, feature: readAdminFeature(key.data, rollouts, await readLatestFeatureChanges(db)) })
     },
   )
 
   app.get(
     "/v1/admin/users",
     describeRoute({
+      "x-mcp": false,
       tags: ["Admin"],
       summary: "Get a bounded admin user page",
       description: "Returns one bounded page of users plus required pagination metadata. Search runs across the global user set and optional billing enrichment stays page-scoped.",
@@ -1443,9 +2362,10 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
   app.get(
     "/v1/admin/organizations",
     describeRoute({
+      "x-mcp": false,
       tags: ["Admin"],
       summary: "Get a bounded admin organization page",
-      description: "Returns one bounded page of organizations plus required pagination metadata. Search runs across the global organization set without changing the global overview totals.",
+      description: "Returns one bounded page of organizations plus required pagination metadata. Set includeFeatures=0 to skip feature resolution and omit capabilities and featureStates; read them per organization when needed. Search runs across the global organization set without changing the global overview totals.",
       responses: {
         200: jsonResponse("Admin organization page returned successfully.", adminOrganizationsPageResponseSchema),
         400: jsonResponse("The admin organization page query parameters were invalid.", invalidRequestSchema),
@@ -1454,17 +2374,18 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
       },
     }),
     adminRoute(),
-    queryValidator(adminPageQuerySchema),
+    queryValidator(adminOrganizationPageQuerySchema),
     async (c) => {
       const query = c.req.valid("query")
       const pageRequest = normalizeAdminPageRequest(query)
-      return c.json(await loadAdminOrganizationsPage(pageRequest))
+      return c.json(await loadAdminOrganizationsPage(pageRequest, query.includeFeatures !== "0"))
     },
   )
 
   app.get(
     "/v1/admin/metrics",
     describeRoute({
+      "x-mcp": false,
       tags: ["Admin"],
       summary: "Load deferred admin analytics",
       description: "Calculates analytics that are intentionally deferred from the initial admin page: verified users, worker totals, activity, recurrence, invites, and chart series.",
@@ -1481,6 +2402,7 @@ export function registerAdminRoutes<T extends { Variables: AuthContextVariables 
   app.get(
     "/v1/admin/overview",
     describeRoute({
+      "x-mcp": false,
       tags: ["Admin"],
       summary: "Get admin overview",
       description: "Returns the initial admin overview with bounded user data, global totals, and required pagination metadata. Expensive analytics are loaded separately from /v1/admin/metrics.",

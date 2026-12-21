@@ -1,49 +1,88 @@
-import { and, asc, eq, isNull, lt, or } from "@openwork-ee/den-db/drizzle"
-import { WorkerTable, WorkerTokenTable } from "@openwork-ee/den-db/schema"
+import { and, asc, eq, inArray, isNull, lt, notExists, or } from "@openwork-ee/den-db/drizzle"
+import { AutomationRunTable, AutomationTable, MemberTable, WorkerTable, WorkerTokenTable } from "@openwork-ee/den-db/schema"
 import { db } from "../db.js"
 import { env } from "../env.js"
 import { materializeCloudWorkerProviders } from "../llm/cloud-provider-materialization.js"
 import { appLogger } from "../observability/logger.js"
 import { captureException } from "../observability/runtime.js"
+import { cloudComputerPlacement, logCloudComputerPlacement } from "../sandbox-link/cloud-computers.js"
 import { CLOUD_INSTANCE_BACKEND } from "./cloud-constants.js"
+import { automationUpdateChangedRows } from "../automations/update-result.js"
 import {
-  isDaytonaSandboxMissingError,
-  provisionWorkerOnDaytona,
-  stopWorkerOnDaytona,
-  wakeWorkerOnDaytona,
-  type StopWorkerOnDaytonaResult,
-} from "./daytona.js"
+  isCloudRuntimeInstanceMissingError,
+  type ProvisionInput,
+  type ProvisionedInstance,
+  type StopInstanceResult,
+} from "@openwork-ee/cloud-runtime/orchestrator"
+import { cloudComputerSizeMachine, cloudRuntimeConfigured, cloudRuntimeStore, getCloudRuntime, type CloudRuntimeAvailabilityOptions } from "./cloud-runtime.js"
+import {
+  hasActiveCloudAutomationRun,
+  resolveCloudWorkerInterruptibility,
+  type CloudWorkerInterruptibility,
+  type CloudWorkerInterruptTrigger,
+  type ProbeCloudWorkerActivity,
+} from "./cloud-activity.js"
+import { withProvisionDeadline } from "./provision-deadline.js"
+import { touchProvisioningWorker, withProvisioningHeartbeat } from "./provisioning-heartbeat.js"
+import {
+  cloudStartupFailureUpdate,
+  createCloudStartupFailure,
+  createKnownCloudStartupFailure,
+  type CloudStartupFailure,
+} from "./cloud-failure.js"
 
 type WorkerId = typeof WorkerTable.$inferSelect.id
 type WorkerStatus = typeof WorkerTable.$inferSelect.status
-type CloudWorker = Pick<typeof WorkerTable.$inferSelect, "id" | "name" | "status" | "last_active_at" | "updated_at"> & Partial<Pick<typeof WorkerTable.$inferSelect, "org_id">>
+type CloudWorker = Pick<typeof WorkerTable.$inferSelect, "id" | "name" | "status" | "last_active_at" | "updated_at"> & Partial<Pick<typeof WorkerTable.$inferSelect, "org_id" | "size">>
 type WorkerToken = typeof WorkerTokenTable.$inferSelect
-type WakeWorkerOnDaytona = typeof wakeWorkerOnDaytona
-type ProvisionWorkerOnDaytona = typeof provisionWorkerOnDaytona
-type StopWorkerOnDaytona = typeof stopWorkerOnDaytona
+type WakeWorker = (input: ProvisionInput) => Promise<ProvisionedInstance>
+type ProvisionWorker = (input: ProvisionInput) => Promise<ProvisionedInstance>
+type StopWorker = (workerId: WorkerId) => Promise<StopInstanceResult>
+type FlushWorker = (workerId: WorkerId) => Promise<boolean>
+type IdleStopInstance = { url: string; hostToken: string } | null
 
 type CloudLifecycleStore = {
   getWorker: (workerId: WorkerId) => Promise<CloudWorker | null>
   getActiveTokens: (workerId: WorkerId) => Promise<WorkerToken[]>
   listIdleWorkers: (input: { idleBefore: Date; limit: number }) => Promise<CloudWorker[]>
-  updateWorkerStatus: (input: { workerId: WorkerId; status: WorkerStatus; imageVersion?: string | null; onlyWhenStatus?: WorkerStatus }) => Promise<void>
+  reserveWake: (workerId: WorkerId) => Promise<boolean>
+  reserveIdleStop: (input: { workerId: WorkerId; idleBefore: Date }) => Promise<boolean>
+  reserveStop: (workerId: WorkerId) => Promise<boolean>
+  updateWorkerStatus: (input: {
+    workerId: WorkerId
+    status: WorkerStatus
+    imageVersion?: string | null
+    failure?: CloudStartupFailure | null
+    onlyWhenStatus?: WorkerStatus
+  }) => Promise<void>
+  touchProvisioningWorker: (workerId: WorkerId) => Promise<void>
 }
 
 type WakeCloudWorkerOptions = {
   store?: CloudLifecycleStore
-  wakeWorker?: WakeWorkerOnDaytona
-  provisionWorker?: ProvisionWorkerOnDaytona
+  wakeWorker?: WakeWorker
+  provisionWorker?: ProvisionWorker
   materializeProviders?: typeof materializeCloudWorkerProviders
+  deadlineMs?: number
+  heartbeatIntervalMs?: number
 }
 
 type StopIdleCloudWorkersOptions = {
   store?: CloudLifecycleStore
-  stopWorker?: StopWorkerOnDaytona
-  provisionerMode?: typeof env.provisionerMode
+  stopWorker?: StopWorker
+  flushWorker?: FlushWorker
+  resolveInstance?: (workerId: WorkerId) => Promise<IdleStopInstance>
+  probeActivity?: ProbeCloudWorkerActivity
+  hasActiveAutomationRun?: (workerId: WorkerId) => Promise<boolean>
+  provisionerMode?: CloudRuntimeAvailabilityOptions["provisionerMode"]
   idleMs?: number
   idleBefore?: Date
   batchSize?: number
 }
+
+export type StopCloudWorkerOptions = Pick<StopIdleCloudWorkersOptions, "store" | "stopWorker" | "flushWorker" | "resolveInstance" | "probeActivity" | "hasActiveAutomationRun">
+
+export type StopCloudWorkerResult = "stopped" | "busy" | "not_running" | "not_stopped"
 
 type StartCloudIdleStopLoopOptions = {
   stopIdleWorkers?: () => Promise<unknown>
@@ -57,6 +96,20 @@ let cloudIdleStopPromise: Promise<void> | null = null
 
 function tokenByScope(tokens: WorkerToken[], scope: typeof WorkerTokenTable.$inferSelect.scope) {
   return tokens.find((entry) => entry.scope === scope)?.token ?? null
+}
+
+function noActiveCloudAutomationRun() {
+  return notExists(
+    db.select({ id: AutomationRunTable.id }).from(AutomationRunTable)
+      .innerJoin(AutomationTable, eq(AutomationTable.id, AutomationRunTable.automation_id))
+      .innerJoin(MemberTable, eq(MemberTable.id, AutomationTable.owner_member_id))
+      .where(and(
+        eq(AutomationTable.organization_id, WorkerTable.org_id),
+        eq(MemberTable.userId, WorkerTable.created_by_user_id),
+        eq(AutomationRunTable.execution_target, "cloud"),
+        inArray(AutomationRunTable.status, ["claimed", "running"]),
+      )),
+  )
 }
 
 const databaseCloudLifecycleStore: CloudLifecycleStore = {
@@ -79,6 +132,13 @@ const databaseCloudLifecycleStore: CloudLifecycleStore = {
       .from(WorkerTokenTable)
       .where(and(eq(WorkerTokenTable.worker_id, workerId), isNull(WorkerTokenTable.revoked_at)))
   },
+  async reserveWake(workerId) {
+    const result: unknown = await db.update(WorkerTable).set({ status: "provisioning" }).where(and(
+      eq(WorkerTable.id, workerId),
+      eq(WorkerTable.status, "stopped"),
+    ))
+    return automationUpdateChangedRows(result)
+  },
   async listIdleWorkers(input) {
     return db
       .select()
@@ -91,14 +151,38 @@ const databaseCloudLifecycleStore: CloudLifecycleStore = {
           lt(WorkerTable.last_active_at, input.idleBefore),
           and(isNull(WorkerTable.last_active_at), lt(WorkerTable.updated_at, input.idleBefore)),
         ),
+        noActiveCloudAutomationRun(),
       ))
       .orderBy(asc(WorkerTable.updated_at))
       .limit(input.limit)
   },
+  async reserveIdleStop(input) {
+    const result: unknown = await db.update(WorkerTable).set({ status: "provisioning" }).where(and(
+      eq(WorkerTable.id, input.workerId),
+      eq(WorkerTable.status, "healthy"),
+      or(
+        lt(WorkerTable.last_active_at, input.idleBefore),
+        and(isNull(WorkerTable.last_active_at), lt(WorkerTable.updated_at, input.idleBefore)),
+      ),
+      noActiveCloudAutomationRun(),
+    ))
+    return automationUpdateChangedRows(result)
+  },
+  async reserveStop(workerId) {
+    const result: unknown = await db.update(WorkerTable).set({ status: "provisioning" }).where(and(
+      eq(WorkerTable.id, workerId),
+      eq(WorkerTable.destination, "cloud"),
+      eq(WorkerTable.sandbox_backend, CLOUD_INSTANCE_BACKEND),
+      eq(WorkerTable.status, "healthy"),
+    ))
+    return automationUpdateChangedRows(result)
+  },
   async updateWorkerStatus(input) {
-    const update = input.imageVersion === undefined
-      ? { status: input.status }
-      : { status: input.status, image_version: input.imageVersion }
+    const update = {
+      status: input.status,
+      ...(input.imageVersion === undefined ? {} : { image_version: input.imageVersion }),
+      ...(input.failure === undefined ? {} : cloudStartupFailureUpdate(input.failure)),
+    }
 
     await db
       .update(WorkerTable)
@@ -107,6 +191,7 @@ const databaseCloudLifecycleStore: CloudLifecycleStore = {
         ? and(eq(WorkerTable.id, input.workerId), eq(WorkerTable.status, input.onlyWhenStatus))
         : eq(WorkerTable.id, input.workerId))
   },
+  touchProvisioningWorker,
 }
 
 export function cloudWorkerIdleReferenceTime(worker: Pick<CloudWorker, "last_active_at" | "updated_at">) {
@@ -117,33 +202,38 @@ export function isCloudWorkerIdleForStop(worker: Pick<CloudWorker, "last_active_
   return cloudWorkerIdleReferenceTime(worker).getTime() < idleBefore.getTime()
 }
 
-async function markWorkerFailed(store: CloudLifecycleStore, workerId: WorkerId) {
-  await store.updateWorkerStatus({ workerId, status: "failed", onlyWhenStatus: "provisioning" })
+async function markWorkerFailed(store: CloudLifecycleStore, workerId: WorkerId, failure: CloudStartupFailure) {
+  await store.updateWorkerStatus({ workerId, status: "failed", failure, onlyWhenStatus: "provisioning" })
 }
 
-async function safelyMarkWorkerFailed(store: CloudLifecycleStore, workerId: WorkerId) {
+async function safelyMarkWorkerFailed(store: CloudLifecycleStore, workerId: WorkerId, failure: CloudStartupFailure) {
   try {
-    await markWorkerFailed(store, workerId)
+    await markWorkerFailed(store, workerId, failure)
   } catch (error) {
-    logger.error("worker wake status update failed", { worker_id: workerId, error })
+    logger.error("worker wake status update failed", {
+      worker_id: workerId,
+      failure_reference: failure.reference,
+      error,
+    })
   }
 }
 
-async function runWakeCloudWorker(workerId: WorkerId, options: WakeCloudWorkerOptions) {
+async function runClaimedCloudWorkerRecovery(workerId: WorkerId, options: WakeCloudWorkerOptions) {
   const store = options.store ?? databaseCloudLifecycleStore
-  const wakeWorker = options.wakeWorker ?? wakeWorkerOnDaytona
-  const provisionWorker = options.provisionWorker ?? provisionWorkerOnDaytona
+  const wakeWorker = options.wakeWorker ?? ((input: ProvisionInput) => getCloudRuntime().wake(input))
+  const provisionWorker = options.provisionWorker ?? ((input: ProvisionInput) => getCloudRuntime().provision(input))
   const materializeProviders = options.materializeProviders ?? materializeCloudWorkerProviders
+  const deadlineMs = options.deadlineMs ?? env.cloudProvisionDeadlineMs
 
   try {
     const worker = await store.getWorker(workerId)
 
     if (!worker) {
-      logger.error("worker wake failed", { worker_id: workerId, reason: "worker_not_found" })
+      logger.error("claimed worker recovery failed", { worker_id: workerId, reason: "worker_not_found" })
       return
     }
 
-    await store.updateWorkerStatus({ workerId, status: "provisioning", onlyWhenStatus: "stopped" })
+    if (worker.status !== "provisioning") return
 
     const tokens = await store.getActiveTokens(workerId)
     const hostToken = tokenByScope(tokens, "host")
@@ -151,83 +241,219 @@ async function runWakeCloudWorker(workerId: WorkerId, options: WakeCloudWorkerOp
     const activityToken = tokenByScope(tokens, "activity")
 
     if (!hostToken || !clientToken || !activityToken) {
-      await safelyMarkWorkerFailed(store, workerId)
-      logger.error("worker wake failed", { worker_id: workerId, reason: "missing_worker_tokens" })
+      const failure = createKnownCloudStartupFailure({ code: "access_tokens_missing", stage: "recovery" })
+      await safelyMarkWorkerFailed(store, workerId, failure)
+      logger.error("worker wake failed", {
+        worker_id: workerId,
+        failure_code: failure.code,
+        failure_stage: failure.stage,
+        failure_reference: failure.reference,
+      })
       return
     }
 
+    const machine = cloudComputerSizeMachine(worker.size)
     const wakeInput = {
       workerId,
       name: worker.name,
       hostToken,
       clientToken,
       activityToken,
+      ...(machine ? { machine } : {}),
     }
-    let woken: Awaited<ReturnType<WakeWorkerOnDaytona>>
-    try {
-      woken = await wakeWorker(wakeInput)
-    } catch (error) {
-      if (!isDaytonaSandboxMissingError(error)) {
-        throw error
-      }
+    await withProvisioningHeartbeat({
+      workerId,
+      touch: store.touchProvisioningWorker,
+      intervalMs: options.heartbeatIntervalMs,
+      run: async () => {
+        const woken = await withProvisionDeadline({
+          promise: (async () => {
+            try {
+              return await wakeWorker(wakeInput)
+            } catch (error) {
+              if (!isCloudRuntimeInstanceMissingError(error)) {
+                throw error
+              }
 
-      logger.warn("worker wake sandbox missing; reprovisioning", { worker_id: workerId, error })
-      woken = await provisionWorker(wakeInput)
-    }
+              logger.warn("worker wake instance missing; reprovisioning", { worker_id: workerId, error })
+              if (!worker.org_id) return provisionWorker(wakeInput)
+              const { provision, decision } = await cloudComputerPlacement(worker.org_id, provisionWorker)
+              logCloudComputerPlacement(logger, workerId, decision)
+              return provision(wakeInput)
+            }
+          })(),
+          deadlineMs,
+          label: `cloud wake for ${workerId}`,
+        })
 
-    if (woken.status === "healthy" && worker.org_id) {
-      try {
-        await materializeProviders({
-          organizationId: worker.org_id,
+        if (woken.status === "healthy" && worker.org_id) {
+          try {
+            await materializeProviders({
+              organizationId: worker.org_id,
+              workerId,
+              instanceUrl: woken.url,
+              hostToken,
+              clientToken,
+              force: true,
+            })
+          } catch (error) {
+            logger.warn("worker wake provider materialization warning", {
+              worker_id: workerId,
+              message: error instanceof Error ? error.message : "provider_materialization_failed",
+            })
+          }
+        }
+
+        await store.updateWorkerStatus({
           workerId,
-          instanceUrl: woken.url,
-          hostToken,
-          clientToken,
-          force: true,
+          status: woken.status,
+          imageVersion: woken.imageVersion,
+          failure: null,
+          onlyWhenStatus: "provisioning",
         })
-      } catch (error) {
-        logger.warn("worker wake provider materialization warning", {
-          worker_id: workerId,
-          message: error instanceof Error ? error.message : "provider_materialization_failed",
-        })
-      }
-    }
-
-    await store.updateWorkerStatus({ workerId, status: woken.status, imageVersion: woken.imageVersion, onlyWhenStatus: "provisioning" })
+      },
+    })
   } catch (error) {
-    await safelyMarkWorkerFailed(store, workerId)
-    logger.error("worker wake failed", { worker_id: workerId, error })
+    const failure = createCloudStartupFailure({ stage: "recovery", error })
+    await safelyMarkWorkerFailed(store, workerId, failure)
+    logger.error("worker wake failed", {
+      worker_id: workerId,
+      failure_code: failure.code,
+      failure_stage: failure.stage,
+      failure_reference: failure.reference,
+      error,
+    })
   }
 }
 
-export async function wakeCloudWorker(workerId: WorkerId, options: WakeCloudWorkerOptions = {}) {
-  const existing = wakeInFlight.get(workerId)
-  if (existing) {
-    return existing
+async function runWakeCloudWorker(workerId: WorkerId, options: WakeCloudWorkerOptions) {
+  const store = options.store ?? databaseCloudLifecycleStore
+  try {
+    const worker = await store.getWorker(workerId)
+    if (!worker) {
+      logger.error("worker wake failed", { worker_id: workerId, reason: "worker_not_found" })
+      return
+    }
+
+    if (worker.status !== "stopped" || !await store.reserveWake(workerId)) return
+    await runClaimedCloudWorkerRecovery(workerId, { ...options, store })
+  } catch (error) {
+    logger.error("worker wake claim failed", { worker_id: workerId, error })
   }
+}
 
-  const promise = runWakeCloudWorker(workerId, options)
-    .finally(() => {
-      if (wakeInFlight.get(workerId) === promise) {
-        wakeInFlight.delete(workerId)
-      }
-    })
+function runWorkerRecoveryOnce(workerId: WorkerId, operation: () => Promise<void>) {
+  const existing = wakeInFlight.get(workerId)
+  if (existing) return existing
+
+  const promise = operation().finally(() => {
+    if (wakeInFlight.get(workerId) === promise) wakeInFlight.delete(workerId)
+  })
   wakeInFlight.set(workerId, promise)
-
   return promise
 }
 
-function stopResultAllowsStoppedStatus(result: StopWorkerOnDaytonaResult) {
-  return result.status === "stopped" || result.status === "no_sandbox"
+export async function wakeCloudWorker(workerId: WorkerId, options: WakeCloudWorkerOptions = {}) {
+  return runWorkerRecoveryOnce(workerId, () => runWakeCloudWorker(workerId, options))
+}
+
+export async function recoverClaimedCloudWorker(workerId: WorkerId, options: WakeCloudWorkerOptions = {}) {
+  return runWorkerRecoveryOnce(workerId, () => runClaimedCloudWorkerRecovery(workerId, options))
+}
+
+function stopResultAllowsStoppedStatus(result: StopInstanceResult) {
+  return result.status === "stopped" || result.status === "no_instance"
+}
+
+export const idleStopUnknownCyclesBeforeStop = 3
+const idleStopUnknownCycles = new Map<WorkerId, number>()
+
+function idleStopMayProceed(workerId: WorkerId, interruptibility: CloudWorkerInterruptibility) {
+  if (interruptibility.verdict === "interruptible") {
+    idleStopUnknownCycles.delete(workerId)
+    return true
+  }
+  if (interruptibility.verdict === "busy") {
+    idleStopUnknownCycles.delete(workerId)
+    return false
+  }
+  const cycles = (idleStopUnknownCycles.get(workerId) ?? 0) + 1
+  if (cycles < idleStopUnknownCyclesBeforeStop) {
+    idleStopUnknownCycles.set(workerId, cycles)
+    return false
+  }
+  idleStopUnknownCycles.delete(workerId)
+  return true
+}
+
+export function resetIdleStopUnknownCycles() {
+  idleStopUnknownCycles.clear()
+}
+
+async function resolveIdleStopInstance(store: CloudLifecycleStore, workerId: WorkerId): Promise<IdleStopInstance> {
+  const hostToken = tokenByScope(await store.getActiveTokens(workerId), "host")
+  if (!hostToken) return null
+  const record = await cloudRuntimeStore().get(workerId)
+  if (!record) return null
+  const endpoint = record.endpointExpiresAt.getTime() > Date.now()
+    ? record
+    : await getCloudRuntime().refreshEndpoint(workerId).catch(() => null)
+  return endpoint ? { url: endpoint.endpointUrl, hostToken } : null
+}
+
+async function stopReservedCloudWorker(input: {
+  store: CloudLifecycleStore
+  workerId: WorkerId
+  stopWorker: StopWorker
+  flushWorker: FlushWorker
+  trigger: CloudWorkerInterruptTrigger
+}) {
+  try {
+    await input.flushWorker(input.workerId).catch((error: unknown) => {
+      logger.warn("cloud stop checkpoint flush failed", { worker_id: input.workerId, trigger: input.trigger, error })
+      return false
+    })
+    const stopped = stopResultAllowsStoppedStatus(await input.stopWorker(input.workerId))
+    await input.store.updateWorkerStatus({ workerId: input.workerId, status: stopped ? "stopped" : "healthy", onlyWhenStatus: "provisioning" })
+    return stopped
+  } catch (error) {
+    await input.store.updateWorkerStatus({ workerId: input.workerId, status: "healthy", onlyWhenStatus: "provisioning" }).catch(() => undefined)
+    throw error
+  }
+}
+
+export async function stopCloudWorker(workerId: WorkerId, options: StopCloudWorkerOptions = {}): Promise<StopCloudWorkerResult> {
+  const store = options.store ?? databaseCloudLifecycleStore
+  const resolveInstance = options.resolveInstance ?? ((id: WorkerId) => resolveIdleStopInstance(store, id))
+  const interruptibility = await resolveCloudWorkerInterruptibility({
+    workerId,
+    trigger: "admin_stop",
+    hasActiveAutomationRun: options.hasActiveAutomationRun ?? hasActiveCloudAutomationRun,
+    instance: () => resolveInstance(workerId),
+    probeActivity: options.probeActivity,
+  })
+  if (interruptibility.verdict === "busy") return "busy"
+  if (!await store.reserveStop(workerId)) return "not_running"
+  const stopped = await stopReservedCloudWorker({
+    store,
+    workerId,
+    stopWorker: options.stopWorker ?? ((id: WorkerId) => getCloudRuntime().stop(id)),
+    flushWorker: options.flushWorker ?? ((id: WorkerId) => getCloudRuntime().flushCheckpoint(id)),
+    trigger: "admin_stop",
+  })
+  if (stopped) idleStopUnknownCycles.delete(workerId)
+  return stopped ? "stopped" : "not_stopped"
 }
 
 export async function stopIdleCloudWorkers(options: StopIdleCloudWorkersOptions = {}) {
-  if ((options.provisionerMode ?? env.provisionerMode) !== "daytona") {
+  if (!cloudRuntimeConfigured({ provisionerMode: options.provisionerMode })) {
     return { checked: 0, stopped: 0 }
   }
 
   const store = options.store ?? databaseCloudLifecycleStore
-  const stopWorker = options.stopWorker ?? stopWorkerOnDaytona
+  const stopWorker = options.stopWorker ?? ((workerId: WorkerId) => getCloudRuntime().stop(workerId))
+  const flushWorker = options.flushWorker ?? ((workerId: WorkerId) => getCloudRuntime().flushCheckpoint(workerId))
+  const resolveInstance = options.resolveInstance ?? ((workerId: WorkerId) => resolveIdleStopInstance(store, workerId))
   const idleBefore = options.idleBefore ?? new Date(Date.now() - (options.idleMs ?? env.cloudIdleStopMs))
   const workers = await store.listIdleWorkers({
     idleBefore,
@@ -237,11 +463,16 @@ export async function stopIdleCloudWorkers(options: StopIdleCloudWorkersOptions 
 
   for (const worker of workers) {
     try {
-      const result = await stopWorker(worker.id)
-      if (stopResultAllowsStoppedStatus(result)) {
-        await store.updateWorkerStatus({ workerId: worker.id, status: "stopped", onlyWhenStatus: "healthy" })
-        stopped += 1
-      }
+      const interruptibility = await resolveCloudWorkerInterruptibility({
+        workerId: worker.id,
+        trigger: "idle_stop",
+        hasActiveAutomationRun: options.hasActiveAutomationRun ?? hasActiveCloudAutomationRun,
+        instance: () => resolveInstance(worker.id),
+        probeActivity: options.probeActivity,
+      })
+      if (!idleStopMayProceed(worker.id, interruptibility)) continue
+      if (!await store.reserveIdleStop({ workerId: worker.id, idleBefore })) continue
+      if (await stopReservedCloudWorker({ store, workerId: worker.id, stopWorker, flushWorker, trigger: "idle_stop" })) stopped += 1
     } catch (error) {
       logger.error("cloud idle stop failed", { worker_id: worker.id, error })
       captureException(error, { component: "cloud_lifecycle", worker_id: worker.id })

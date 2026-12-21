@@ -25,6 +25,15 @@ export function deriveSessionRenderModel(input: {
     };
   }
 
+  if (input.isError && input.hasSnapshot && input.renderedSessionId === input.intendedSessionId) {
+    return {
+      intendedSessionId: input.intendedSessionId,
+      renderedSessionId: input.renderedSessionId,
+      transitionState: "idle",
+      renderSource: "error",
+    };
+  }
+
   if (input.isError) {
     return {
       intendedSessionId: input.intendedSessionId,
@@ -55,7 +64,7 @@ export function deriveSessionRenderModel(input: {
   return {
     intendedSessionId: input.intendedSessionId,
     renderedSessionId: input.renderedSessionId,
-    transitionState: input.isFetching ? "switching" : "idle",
+    transitionState: "idle",
     renderSource: "live",
   };
 }

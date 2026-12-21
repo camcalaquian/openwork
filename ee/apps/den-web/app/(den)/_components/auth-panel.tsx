@@ -1,15 +1,18 @@
 "use client";
 
-import { ArrowRight, CheckCircle2 } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { isSingleOrgSignupDisabled, resolveVisibleAuthMode } from "../_lib/auth-ui-policy";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { emailFirstStepWhenSignUpClosed, isSingleOrgSignupDisabled, resolveVisibleAuthMode } from "../_lib/auth-ui-policy";
 import { isSamePathname } from "../_lib/client-route";
 import { getDesktopGrant } from "../_lib/desktop-handoff";
+import { readLastSignInMethod, type LastSignInMethod } from "@openwork-ee/den-sso";
 import { getErrorMessage, getSocialCallbackUrl, requestJson, type AuthMode } from "../_lib/den-flow";
+import { signsInInPlace } from "../_lib/auth-resume";
 import { getMcpOAuthSelectOrganizationRoute } from "../_lib/mcp-oauth-route";
 import { useDesktopHandoffStatus } from "../_lib/use-desktop-handoff-status";
 import { useDenFlow } from "../_providers/den-flow-provider";
+import { PasswordRules } from "./password-rules";
 
 type PanelContent = {
   title: string;
@@ -20,11 +23,29 @@ type PanelContent = {
 type EmailFirstStep = "email" | "sso" | "google" | "github" | "password" | "new_account";
 type ResolvedLoginStep = Exclude<EmailFirstStep, "email">;
 
+type AlternativeLoginStep = Exclude<ResolvedLoginStep, "sso">;
+
 type LoginOption = {
   nextStep: ResolvedLoginStep;
+  offerGoogleOnPassword: boolean;
   signInPath: string | null;
   signInUrl: string | null;
+  alternativeStep: AlternativeLoginStep | null;
+  ssoRequired: boolean;
+  organizationName: string | null;
+  ssoProviders: SsoProviderOption[];
 };
+
+type SsoProviderOption = { providerId: string; name: string };
+
+function readSsoProviders(value: unknown): SsoProviderOption[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.providerId !== "string" || typeof entry.name !== "string") return [];
+    const name = entry.name.trim();
+    return entry.providerId && name ? [{ providerId: entry.providerId, name }] : [];
+  });
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -34,6 +55,10 @@ function isResolvedLoginStep(value: unknown): value is ResolvedLoginStep {
   return value === "sso" || value === "google" || value === "github" || value === "password" || value === "new_account";
 }
 
+function readAlternativeLoginStep(value: unknown): AlternativeLoginStep | null {
+  return value === "google" || value === "github" || value === "password" || value === "new_account" ? value : null;
+}
+
 function readLoginOption(payload: unknown): LoginOption | null {
   if (!isRecord(payload) || !isResolvedLoginStep(payload.nextStep)) {
     return null;
@@ -41,8 +66,13 @@ function readLoginOption(payload: unknown): LoginOption | null {
 
   return {
     nextStep: payload.nextStep,
+    offerGoogleOnPassword: payload.nextStep === "password" && payload.offerGoogleOnPassword === true,
     signInPath: typeof payload.signInPath === "string" ? payload.signInPath : null,
     signInUrl: typeof payload.signInUrl === "string" ? payload.signInUrl : null,
+    alternativeStep: payload.nextStep === "sso" ? readAlternativeLoginStep(payload.alternativeStep) : null,
+    ssoRequired: payload.ssoRequired === true,
+    organizationName: typeof payload.organizationName === "string" && payload.organizationName.trim() ? payload.organizationName.trim() : null,
+    ssoProviders: payload.nextStep === "sso" ? readSsoProviders(payload.ssoProviders) : [],
   };
 }
 
@@ -68,24 +98,95 @@ function GoogleLogo() {
   );
 }
 
+function LastUsedBadge() {
+  return (
+    <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rounded-full bg-[var(--dls-hover)] px-2 py-0.5 text-[11px] font-medium leading-4 text-[var(--dls-text-secondary)]">
+      Last used
+    </span>
+  );
+}
+
 function SocialButton({
   children,
   onClick,
   disabled,
+  lastUsed = false,
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled: boolean;
+  lastUsed?: boolean;
 }) {
   return (
     <button
       type="button"
-      className="den-button-secondary den-social-button"
+      className={`den-button-secondary den-social-button${lastUsed ? " relative" : ""}`}
       onClick={onClick}
       disabled={disabled}
+      data-last-used={lastUsed ? "true" : undefined}
     >
       {children}
+      {lastUsed ? <LastUsedBadge /> : null}
     </button>
+  );
+}
+
+function HiddenUsernameField({ email }: { email: string }) {
+  return (
+    <input
+      type="email"
+      name="email"
+      autoComplete="username"
+      value={email}
+      readOnly
+      tabIndex={-1}
+      aria-hidden="true"
+      className="pointer-events-none absolute h-px w-px overflow-hidden opacity-0"
+    />
+  );
+}
+
+function PasswordFeedbackList({ id, messages }: { id: string; messages: string[] }) {
+  if (messages.length === 0) {
+    return null;
+  }
+
+  return (
+    <ul id={id} className="ow-error-text m-0 grid list-disc gap-1 pl-5 text-sm" aria-live="polite">
+      {messages.map((message, index) => (
+        <li key={`${index}:${message}`}>{message}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function SignupPasswordField({ password, onChange, feedback }: {
+  password: string;
+  onChange: (value: string) => void;
+  feedback: string[];
+}) {
+  const id = useId();
+  const rulesId = `${id}-rules`;
+  const feedbackId = `${id}-feedback`;
+
+  return (
+    <div className="grid gap-2">
+      <label htmlFor={id} className="den-label">Password</label>
+      <input
+        id={id}
+        className="den-input"
+        type="password"
+        value={password}
+        onChange={(event) => onChange(event.target.value)}
+        name="password"
+        autoComplete="new-password"
+        aria-describedby={feedback.length ? `${rulesId} ${feedbackId}` : rulesId}
+        aria-invalid={feedback.length > 0}
+        required
+      />
+      <PasswordRules id={rulesId} password={password} />
+      <PasswordFeedbackList id={feedbackId} messages={feedback} />
+    </div>
   );
 }
 
@@ -123,7 +224,7 @@ function DesktopHandoffCopyLink({
   );
 }
 
-function DesktopHandoffAction({
+export function DesktopHandoffAction({
   openworkUrl,
   grant,
   organizationName,
@@ -136,7 +237,6 @@ function DesktopHandoffAction({
   organizationName: string | null;
   helperText?: string;
   buttonClassName?: string;
-  /** When true, always show the pasteable openwork:// link (signed-in desktop handoff). */
   showCopyLinkByDefault?: boolean;
 }) {
   const { status, timedOut } = useDesktopHandoffStatus(grant);
@@ -203,11 +303,18 @@ export function AuthPanel({
   hideEmailField = false,
   hideLockedEmailSummary = false,
   emailFirstFlow = false,
+  emailFirstInvitationId,
+  resolveEmailFirstOnPrefill = false,
   eyebrow = "Account",
+  hideIntro = false,
   bare = false,
   signUpContent,
   signInContent,
   verificationContent,
+  emailStepContent,
+  socialFirst = false,
+  socialProviders = ["google", "github"],
+  signInOnly = false,
 }: {
   prefilledEmail?: string;
   prefillKey?: string;
@@ -217,18 +324,23 @@ export function AuthPanel({
   hideEmailField?: boolean;
   hideLockedEmailSummary?: boolean;
   emailFirstFlow?: boolean;
+  emailFirstInvitationId?: string;
+  resolveEmailFirstOnPrefill?: boolean;
   eyebrow?: string;
-  // When true the panel renders without its own `den-frame`/padding, so a parent
-  // (the unified split auth card) can own the surface. Defaults to a self-framed
-  // card for standalone callers (invite, workspace-claim).
+  hideIntro?: boolean;
   bare?: boolean;
   signUpContent?: Partial<PanelContent>;
   signInContent?: Partial<PanelContent>;
   verificationContent?: Partial<PanelContent>;
+  emailStepContent?: Partial<PanelContent>;
+  socialFirst?: boolean;
+  socialProviders?: readonly ("google" | "github")[];
+  signInOnly?: boolean;
 }) {
   const router = useRouter();
   const pathname = usePathname();
   const prefillRef = useRef<string | null>(null);
+  const resolvedLoginOptionPrefillRef = useRef<string | null>(null);
   const [passwordResetRequested, setPasswordResetRequested] = useState(false);
   const [passwordResetBusy, setPasswordResetBusy] = useState(false);
   const [passwordResetInfo, setPasswordResetInfo] = useState("");
@@ -236,6 +348,9 @@ export function AuthPanel({
   const [loginOption, setLoginOption] = useState<LoginOption | null>(null);
   const [loginOptionBusy, setLoginOptionBusy] = useState(false);
   const [loginOptionError, setLoginOptionError] = useState<string | null>(null);
+  const [rememberedMethod, setRememberedMethod] = useState<LastSignInMethod | null | "pending">("pending");
+  const [rememberedDismissed, setRememberedDismissed] = useState(false);
+  const [rememberedPasswordOpen, setRememberedPasswordOpen] = useState(false);
   const {
     authMode,
     setAuthMode,
@@ -251,14 +366,20 @@ export function AuthPanel({
     authBusy,
     authInfo,
     authError,
+    signupPasswordFeedback,
     user,
+    sessionHydrated,
     desktopAuthRequested,
+    setupPending,
     desktopRedirectUrl,
     desktopRedirectBusy,
+    retryDesktopAuthHandoff,
     showAuthFeedback,
     submitAuth,
     submitVerificationCode,
     resendVerificationCode,
+    trackAuthFormShown,
+    requestLoginOptions,
     cancelVerification,
     beginSocialAuth,
     resolveUserLandingRoute,
@@ -268,18 +389,29 @@ export function AuthPanel({
   const isSingleOrgMode = runtimeConfigLoaded && runtimeConfig.orgMode === "single_org";
   const isSingleOrgSsoMode = isSingleOrgMode && runtimeConfig.singleOrgSsoConfigured;
   const isSingleOrgPrivateSignup = isSingleOrgSignupDisabled(runtimeConfig, runtimeConfigLoaded);
-  const visibleAuthMode = resolveVisibleAuthMode({ authMode, runtimeConfig, runtimeConfigLoaded });
+  const signUpClosed = isSingleOrgPrivateSignup || signInOnly;
   const singleOrgName = runtimeConfig.singleOrgName || "OpenWork";
   const singleOrgSlug = runtimeConfig.singleOrgSlug.trim();
+  const emailFirstInvite = emailFirstInvitationId?.trim() ?? "";
+  const noNewAccounts = signUpClosed && !emailFirstInvite;
+  const visibleAuthMode = signInOnly && noNewAccounts ? "sign-in" : resolveVisibleAuthMode({ authMode, runtimeConfig, runtimeConfigLoaded });
+
+  function getLoginOptionsPath(targetEmail: string) {
+    const params = new URLSearchParams({ email: targetEmail });
+    if (emailFirstInvite) {
+      params.set("invite", emailFirstInvite);
+    }
+    return `/api/auth/login-options?${params.toString()}`;
+  }
 
   useEffect(() => {
-    if (isSingleOrgPrivateSignup && authMode === "sign-up") {
+    if (noNewAccounts && authMode === "sign-up") {
       setAuthMode("sign-in");
     }
-  }, [authMode, isSingleOrgPrivateSignup, setAuthMode]);
+  }, [authMode, noNewAccounts, setAuthMode]);
 
   useEffect(() => {
-    if (!isSingleOrgSsoMode || pathname === "/" || pathname === "/join-org") {
+    if (!isSingleOrgSsoMode || pathname === "/" || pathname === "/join-org" || signsInInPlace(pathname)) {
       return;
     }
 
@@ -290,7 +422,7 @@ export function AuthPanel({
     title: isSingleOrgMode ? "Create your account." : "Get started.",
     copy: isSingleOrgMode
       ? `Join ${singleOrgName}. The organization is managed by this deployment.`
-      : "Free to try. Team plans from $50/mo.",
+      : "Free to try. Team plans from $10 per seat.",
     submitLabel: "Create account",
     ...signUpContent,
   };
@@ -324,14 +456,57 @@ export function AuthPanel({
   };
 
   const requestedEmailFirstStep = loginOption?.nextStep ?? "email";
-  const emailFirstStep: EmailFirstStep = isSingleOrgPrivateSignup && requestedEmailFirstStep === "new_account" ? "password" : requestedEmailFirstStep;
+  const emailFirstStep: EmailFirstStep = emailFirstStepWhenSignUpClosed(requestedEmailFirstStep, noNewAccounts);
   const emailFirstEmail = email.trim();
+  const ssoOrganizationName = loginOption?.organizationName ?? "Your organization";
+  const ssoContinueLabel = loginOption?.organizationName ? `Continue with ${loginOption.organizationName} SSO` : "Continue with SSO";
+  const canRememberSignIn = emailFirstFlow && !prefilledEmail?.trim() && !lockEmail && !hideSocialAuth && !emailFirstInvite;
+
+  const rememberedMethodReadRef = useRef(false);
+  useEffect(() => {
+    if (!canRememberSignIn) {
+      rememberedMethodReadRef.current = false;
+      setRememberedMethod(null);
+      return;
+    }
+    if (rememberedMethodReadRef.current) {
+      return;
+    }
+    rememberedMethodReadRef.current = true;
+    const method = readLastSignInMethod(document.cookie);
+    if (!method) {
+      setRememberedMethod(null);
+      return;
+    }
+    setRememberedMethod(method);
+    setRememberedPasswordOpen(method === "password");
+    setAuthMode("sign-in");
+  }, [canRememberSignIn, setAuthMode]);
+
+  const rememberedSignInPending = canRememberSignIn && rememberedMethod === "pending" && emailFirstStep === "email";
+  const lastUsedMethod = rememberedMethod === "pending" ? null : rememberedMethod;
+  const showRememberedSignIn = canRememberSignIn && Boolean(lastUsedMethod) && !rememberedDismissed && emailFirstStep === "email" && !isSingleOrgSsoMode;
   const emailFirstContent: PanelContent =
-    emailFirstStep === "email"
+    showRememberedSignIn || rememberedSignInPending
+      ? {
+          title: "Welcome back.",
+          copy: "",
+          submitLabel: "Sign in",
+        }
+      : emailFirstStep === "email"
       ? {
           title: "Start using OpenWork",
           copy: "Enter your email and we'll send you to the right sign-in step.",
           submitLabel: "Next",
+          ...emailStepContent,
+        }
+      : emailFirstStep === "sso" && loginOption?.alternativeStep
+      ? {
+          title: "Sign in with SSO.",
+          copy: loginOption.ssoRequired
+            ? `${ssoOrganizationName} requires SSO. Use another method to reach a different organization.`
+            : `${ssoOrganizationName} uses single sign-on for this email.`,
+          submitLabel: ssoContinueLabel,
         }
       : emailFirstStep === "sso"
       ? {
@@ -359,8 +534,9 @@ export function AuthPanel({
         }
       : {
           title: "Create your account.",
-          copy: "Set up your OpenWork Cloud account.",
+          copy: "",
           submitLabel: "Sign up",
+          ...signUpContent,
         };
 
   const desktopGrant = getDesktopGrant(desktopRedirectUrl);
@@ -378,12 +554,10 @@ export function AuthPanel({
       ? resolvedSignInContent
       : resolvedSignUpContent;
   const showLockedEmailSummary = Boolean(prefilledEmail && lockEmail && hideEmailField && !hideLockedEmailSummary);
+  const titleClass = bare ? "text-[24px] font-semibold leading-tight tracking-[-0.03em] text-[var(--dls-text-primary)]" : "den-title-lg";
   const shellClass = (gap: string, padding: string) =>
     bare ? `grid ${gap}` : `den-frame grid ${gap} ${padding}`;
-  // The segmented tabs are the primary sign-in/sign-up switch. Hide them for the
-  // focused sub-flows (email verification, password reset) where switching mode
-  // mid-step would be confusing.
-  const showModeTabs = !emailFirstFlow && !isSingleOrgSsoMode && !isSingleOrgPrivateSignup && !verificationRequired && !isPasswordResetRequest;
+  const showModeTabs = !emailFirstFlow && !isSingleOrgSsoMode && !signUpClosed && !verificationRequired && !isPasswordResetRequest;
   const showSingleOrgSso = isSingleOrgMode && Boolean(singleOrgSlug) && !verificationRequired && !isPasswordResetRequest && (!hideSocialAuth || isSingleOrgSsoMode);
   const showSingleOrgSsoDivider = showSingleOrgSso && !isSingleOrgSsoMode;
   const showEmailPasswordAuth = !isSingleOrgSsoMode;
@@ -401,7 +575,58 @@ export function AuthPanel({
     setAuthName("");
     setPassword("");
     setVerificationCode("");
+    resolvedLoginOptionPrefillRef.current = null;
   }, [initialMode, prefillKey, prefilledEmail, setAuthMode, setAuthName, setEmail, setPassword, setVerificationCode]);
+
+  useEffect(() => {
+    const trimmedEmail = prefilledEmail?.trim() ?? "";
+    const key = prefillKey ?? trimmedEmail;
+    if (!emailFirstFlow || !resolveEmailFirstOnPrefill || !trimmedEmail || resolvedLoginOptionPrefillRef.current === key || loginOption || loginOptionBusy) {
+      return;
+    }
+
+    resolvedLoginOptionPrefillRef.current = key;
+    const superseded = () => resolvedLoginOptionPrefillRef.current !== key;
+
+    async function resolvePrefilledLoginOption() {
+      setLoginOptionBusy(true);
+      setLoginOptionError(null);
+      setLoginOption(null);
+      setPassword("");
+      setAuthName("");
+
+      try {
+        const { response, payload } = await requestLoginOptions(getLoginOptionsPath(trimmedEmail), visibleAuthMode);
+        if (superseded()) {
+          return;
+        }
+        if (!response.ok) {
+          setLoginOptionError(getErrorMessage(payload, response.status === 403 ? "We could not verify this sign-in attempt. Please refresh and try again." : `Could not check sign-in options (${response.status}).`));
+          return;
+        }
+
+        const nextOption = readLoginOption(payload);
+        if (!nextOption) {
+          setLoginOptionError("The sign-in options response was incomplete. Try again.");
+          return;
+        }
+
+        setEmail(trimmedEmail);
+        setAuthMode(nextOption.nextStep === "new_account" && !signInOnly ? "sign-up" : "sign-in");
+        setLoginOption(nextOption);
+      } catch (error) {
+        if (!superseded()) {
+          setLoginOptionError(error instanceof Error ? error.message : "Could not check sign-in options.");
+        }
+      } finally {
+        if (!superseded()) {
+          setLoginOptionBusy(false);
+        }
+      }
+    }
+
+    void resolvePrefilledLoginOption();
+  }, [emailFirstFlow, emailFirstInvite, prefillKey, prefilledEmail, resolveEmailFirstOnPrefill, setAuthMode, setAuthName, setEmail, setPassword, requestLoginOptions, visibleAuthMode]);
 
   const switchMode = (mode: AuthMode) => {
     if (mode === authMode && !passwordResetRequested) {
@@ -424,7 +649,7 @@ export function AuthPanel({
     window.location.assign(nextUrl.toString());
   };
 
-  const startEmailFirstSso = () => {
+  const startEmailFirstSso = (providerId?: string) => {
     const target = loginOption?.signInPath ?? loginOption?.signInUrl;
     if (!target) {
       setLoginOptionError("Could not find your organization SSO sign-in link. Try again.");
@@ -432,12 +657,23 @@ export function AuthPanel({
     }
 
     const nextUrl = new URL(target, window.location.origin);
+    if (providerId) {
+      nextUrl.searchParams.set("providerId", providerId);
+    }
     nextUrl.searchParams.set("callbackURL", getSocialCallbackUrl(runtimeConfig.openworkAuthCallbackUrl));
     const trimmedEmail = email.trim();
     if (trimmedEmail) {
       nextUrl.searchParams.set("loginHint", trimmedEmail);
     }
     window.location.assign(nextUrl.toString());
+  };
+
+  const chooseAlternativeLoginStep = () => {
+    const alternativeStep = loginOption?.alternativeStep;
+    if (!loginOption || !alternativeStep) return;
+    setLoginOptionError(null);
+    setAuthMode(alternativeStep === "new_account" && !signInOnly ? "sign-up" : "sign-in");
+    setLoginOption({ ...loginOption, nextStep: alternativeStep, alternativeStep: null });
   };
 
   const resolveEmailFirstStep = async (event: FormEvent<HTMLFormElement>) => {
@@ -455,7 +691,7 @@ export function AuthPanel({
     setAuthName("");
 
     try {
-      const { response, payload } = await requestJson(`/v1/auth/login-options?email=${encodeURIComponent(trimmedEmail)}`, { method: "GET" }, 12000);
+      const { response, payload } = await requestLoginOptions(getLoginOptionsPath(trimmedEmail), visibleAuthMode);
       if (!response.ok) {
         setLoginOptionError(getErrorMessage(payload, response.status === 403 ? "We could not verify this sign-in attempt. Please refresh and try again." : `Could not check sign-in options (${response.status}).`));
         return;
@@ -468,7 +704,7 @@ export function AuthPanel({
       }
 
       setEmail(trimmedEmail);
-      setAuthMode(nextOption.nextStep === "new_account" ? "sign-up" : "sign-in");
+      setAuthMode(nextOption.nextStep === "new_account" && !signInOnly ? "sign-up" : "sign-in");
       setLoginOption(nextOption);
     } catch (error) {
       setLoginOptionError(error instanceof Error ? error.message : "Could not check sign-in options.");
@@ -481,6 +717,9 @@ export function AuthPanel({
     const oauthRoute = typeof window === "undefined" ? null : getMcpOAuthSelectOrganizationRoute(window.location.search);
     if (next && oauthRoute) {
       router.replace(oauthRoute);
+      return;
+    }
+    if (next && signsInInPlace(pathname)) {
       return;
     }
     if (next === "dashboard" || next === "join-org") {
@@ -524,16 +763,25 @@ export function AuthPanel({
     }
   };
 
-  /* ------------------------------------------------------------------ */
-  /*  Already signed in + desktop handoff: simplified view               */
-  /* ------------------------------------------------------------------ */
-  // Gate on the session user (not authInfo feedback). Otherwise a hydrated
-  // desktop session still renders the email-first form underneath the Open
-  // OpenWork button.
-  const isSignedInWithDesktopHandoff = Boolean(desktopAuthRequested && user && !authError);
+  const isSignedInWithDesktopHandoff = Boolean(desktopAuthRequested && user && !setupPending);
   const signedInEmail = user?.email?.trim() || "";
   const emailFirstPanelActive = emailFirstFlow && !isSingleOrgSsoMode && !verificationRequired && !isPasswordResetRequest;
   const emailFirstFormBusy = loginOptionBusy || authBusy || desktopRedirectBusy;
+  const waitingForPrefilledLoginOption = resolveEmailFirstOnPrefill && Boolean(prefilledEmail?.trim()) && !loginOption;
+
+  const lastShownModeRef = useRef<AuthMode | null>(null);
+  useEffect(() => {
+    if (user || isSignedInWithDesktopHandoff || verificationRequired || isPasswordResetRequest) {
+      lastShownModeRef.current = null;
+      return;
+    }
+    if (!sessionHydrated || !runtimeConfigLoaded || rememberedSignInPending || waitingForPrefilledLoginOption) return;
+    const mode = isSingleOrgSsoMode ? "sign-in" : visibleAuthMode;
+    if (lastShownModeRef.current === mode) return;
+    lastShownModeRef.current = mode;
+    trackAuthFormShown(mode);
+  }, [isPasswordResetRequest, isSignedInWithDesktopHandoff, isSingleOrgSsoMode, rememberedSignInPending,
+    runtimeConfigLoaded, sessionHydrated, trackAuthFormShown, user, verificationRequired, visibleAuthMode, waitingForPrefilledLoginOption]);
 
   if (isSignedInWithDesktopHandoff) {
     return (
@@ -541,7 +789,7 @@ export function AuthPanel({
         <div className="grid gap-3">
           <p className="den-eyebrow">{eyebrow}</p>
           <div className="grid gap-2">
-            <h2 className="den-title-lg">You&apos;re signed in.</h2>
+            <h2 className={titleClass}>You&apos;re signed in.</h2>
             <p className="den-copy">
               {signedInEmail ? (
                 <>
@@ -561,9 +809,14 @@ export function AuthPanel({
             organizationName={isSingleOrgMode ? singleOrgName : null}
             showCopyLinkByDefault
           />
+        ) : authError ? (
+          <div className="grid gap-3">
+            <p role="alert" className="text-sm text-rose-600">{authError}</p>
+            <button type="button" className="den-button-primary w-full" disabled={desktopRedirectBusy} onClick={retryDesktopAuthHandoff}>Retry opening OpenWork</button>
+          </div>
         ) : (
           <div className="den-frame-inset rounded-[1.5rem] px-4 py-3 text-center text-sm text-[var(--dls-text-secondary)]" aria-live="polite">
-            Preparing your OpenWork sign-in link...
+            Checking your workspace...
           </div>
         )}
 
@@ -586,13 +839,35 @@ export function AuthPanel({
   if (emailFirstPanelActive) {
     return (
       <div className={shellClass("gap-4 sm:gap-5", "p-5 sm:p-6 md:p-7")}>
-        <div className="grid gap-3">
-          <p className="den-eyebrow">{eyebrow}</p>
-          <div className="grid gap-2">
-            <h2 className="den-title-lg">{activeContent.title}</h2>
-            <p className="den-copy">{activeContent.copy}</p>
+        {!hideIntro ? (
+          <div className="grid gap-3">
+            <p className="den-eyebrow">{eyebrow}</p>
+            <div className="grid gap-2">
+              <h2 className={titleClass}>{activeContent.title}</h2>
+              {(socialFirst && emailFirstStep === "email") || !activeContent.copy ? null : <p className="den-copy">{activeContent.copy}</p>}
+            </div>
           </div>
-        </div>
+        ) : null}
+
+        {socialFirst && !signInOnly && showSocialAuth && !waitingForPrefilledLoginOption && emailFirstStep === "email" && !showRememberedSignIn && !rememberedSignInPending ? (
+          <div className="grid gap-2.5">
+            {socialProviders.includes("google") ? (
+              <SocialButton onClick={() => void beginSocialAuth("google")} disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}>
+                <GoogleLogo />
+                <span>Continue with Google</span>
+              </SocialButton>
+            ) : null}
+            {socialProviders.includes("github") ? (
+              <SocialButton onClick={() => void beginSocialAuth("github")} disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}>
+                <GitHubLogo />
+                <span>Continue with GitHub</span>
+              </SocialButton>
+            ) : null}
+            <div className="den-divider" aria-hidden="true">
+              <span>or</span>
+            </div>
+          </div>
+        ) : null}
 
         {desktopAuthRequested && desktopRedirectUrl ? (
           <DesktopHandoffAction
@@ -603,7 +878,127 @@ export function AuthPanel({
           />
         ) : null}
 
-        {emailFirstStep === "email" ? (
+        {waitingForPrefilledLoginOption ? (
+          <div className="den-frame-inset rounded-[1.5rem] px-4 py-3 text-center text-sm text-[var(--dls-text-secondary)]" aria-live="polite">
+            {loginOptionBusy ? "Checking the workspace sign-in method..." : "Could not check the workspace sign-in method. Refresh and try again."}
+          </div>
+        ) : null}
+
+        {rememberedSignInPending ? (
+          <div className="grid gap-2.5" aria-busy="true" aria-label="Checking how you signed in last time" data-testid="remembered-sign-in-loading">
+            {[0, 1, 2].map((index) => (
+              <span key={index} className="h-12 rounded-xl bg-[var(--dls-hover)] motion-safe:animate-pulse" />
+            ))}
+          </div>
+        ) : null}
+
+        {showRememberedSignIn ? (
+          <div className="grid gap-2.5" data-testid="remembered-sign-in">
+            <SocialButton
+              onClick={() => void beginSocialAuth("google")}
+              disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+              lastUsed={lastUsedMethod === "google"}
+            >
+              <GoogleLogo />
+              <span>Continue with Google</span>
+            </SocialButton>
+            <SocialButton
+              onClick={() => void beginSocialAuth("github")}
+              disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+              lastUsed={lastUsedMethod === "github"}
+            >
+              <GitHubLogo />
+              <span>Continue with GitHub</span>
+            </SocialButton>
+            {rememberedPasswordOpen ? (
+              <form
+                className="grid gap-4 pt-1"
+                data-testid="remembered-password-form"
+                data-last-used={lastUsedMethod === "password" ? "true" : undefined}
+                onSubmit={async (event) => {
+                  const next = await submitAuth(event);
+                  await handleAuthNavigation(next);
+                }}
+              >
+                <label className="grid gap-2">
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="den-label">Email</span>
+                    {lastUsedMethod === "password" ? (
+                      <span className="rounded-full bg-[var(--dls-hover)] px-2 py-0.5 text-[11px] font-medium leading-4 text-[var(--dls-text-secondary)]">
+                        Last used
+                      </span>
+                    ) : null}
+                  </span>
+                  <input
+                    className="den-input"
+                    type="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    name="email"
+                    autoComplete="username"
+                    required
+                  />
+                </label>
+                <label className="grid gap-2">
+                  <span className="den-label">Password</span>
+                  <input
+                    className="den-input"
+                    type="password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    name="password"
+                    autoComplete="current-password"
+                    required
+                  />
+                </label>
+                <div className="-mt-2 flex justify-end">
+                  <button
+                    type="button"
+                    className="text-sm font-medium text-[var(--dls-text-primary)] transition hover:opacity-70"
+                    onClick={() => {
+                      setAuthMode("sign-in");
+                      setPasswordResetRequested(true);
+                      setPasswordResetInfo("");
+                      setPasswordResetError(null);
+                    }}
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+                <button type="submit" className="den-button-primary w-full" disabled={formBusy}>
+                  {formBusy ? "Working..." : "Sign in"}
+                </button>
+              </form>
+            ) : (
+              <SocialButton
+                onClick={() => setRememberedPasswordOpen(true)}
+                disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+                lastUsed={lastUsedMethod === "password"}
+              >
+                <span>Continue with email</span>
+              </SocialButton>
+            )}
+            <div className="den-divider" aria-hidden="true">
+              <span>or</span>
+            </div>
+            <button
+              type="button"
+              className="den-button-secondary w-full"
+              data-testid="remembered-sign-in-sso"
+              onClick={() => {
+                setRememberedDismissed(true);
+                setRememberedPasswordOpen(false);
+                setPassword("");
+                setLoginOptionError(null);
+              }}
+              disabled={authBusy || desktopRedirectBusy}
+            >
+              <span>Single sign-on</span>
+            </button>
+          </div>
+        ) : null}
+
+        {!waitingForPrefilledLoginOption && emailFirstStep === "email" && !showRememberedSignIn && !rememberedSignInPending ? (
           <form className="grid gap-4" onSubmit={resolveEmailFirstStep}>
             <label className="grid gap-2">
               <span className="den-label">Email</span>
@@ -612,7 +1007,8 @@ export function AuthPanel({
                 type="email"
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
-                autoComplete="email"
+                name="email"
+                autoComplete="username"
                 required
               />
             </label>
@@ -622,24 +1018,61 @@ export function AuthPanel({
               disabled={emailFirstFormBusy}
             >
               {loginOptionBusy ? "Checking..." : "Next"}
-              {!loginOptionBusy ? <ArrowRight className="h-4 w-4" /> : null}
+              {!loginOptionBusy && !socialFirst ? <ArrowRight className="h-4 w-4" /> : null}
             </button>
+            {socialFirst && emailStepContent?.copy ? (
+              <p className="m-0 text-[13px] leading-5 text-[var(--dls-text-secondary)]">{emailStepContent.copy}</p>
+            ) : null}
           </form>
         ) : null}
 
-        {emailFirstStep === "sso" ? (
+        {!waitingForPrefilledLoginOption && emailFirstStep === "sso" && (loginOption?.ssoProviders.length ?? 0) > 1 ? (
+          <div className="grid gap-2" data-testid="email-first-sso-providers">
+            {loginOption?.ssoProviders.map((provider) => (
+              <button
+                key={provider.providerId}
+                type="button"
+                className="den-button-primary w-full"
+                onClick={() => startEmailFirstSso(provider.providerId)}
+                disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+                data-testid="email-first-sso-provider"
+              >
+                {`Continue with ${provider.name}`}
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            ))}
+          </div>
+        ) : !waitingForPrefilledLoginOption && emailFirstStep === "sso" ? (
           <button
             type="button"
             className="den-button-primary w-full"
-            onClick={startEmailFirstSso}
+            onClick={() => startEmailFirstSso()}
             disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+            data-testid="email-first-sso"
           >
-            Sign in with SSO
+            {loginOption?.alternativeStep ? ssoContinueLabel : "Sign in with SSO"}
             <ArrowRight className="h-4 w-4" />
           </button>
         ) : null}
 
-        {emailFirstStep === "google" ? (
+        {!waitingForPrefilledLoginOption && emailFirstStep === "sso" && loginOption?.alternativeStep ? (
+          <>
+            <div className="den-divider" aria-hidden="true">
+              <span>or</span>
+            </div>
+            <button
+              type="button"
+              className="den-button-secondary w-full"
+              data-testid="email-first-sso-alternative"
+              onClick={chooseAlternativeLoginStep}
+              disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+            >
+              Use another sign-in method
+            </button>
+          </>
+        ) : null}
+
+        {!waitingForPrefilledLoginOption && emailFirstStep === "google" ? (
           <SocialButton
             onClick={() => void beginSocialAuth("google")}
             disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
@@ -649,7 +1082,7 @@ export function AuthPanel({
           </SocialButton>
         ) : null}
 
-        {emailFirstStep === "github" ? (
+        {!waitingForPrefilledLoginOption && emailFirstStep === "github" ? (
           <SocialButton
             onClick={() => void beginSocialAuth("github")}
             disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
@@ -659,14 +1092,15 @@ export function AuthPanel({
           </SocialButton>
         ) : null}
 
-        {emailFirstStep === "password" ? (
+        {!waitingForPrefilledLoginOption && emailFirstStep === "password" ? (
           <form
-            className="grid gap-4"
+            className="relative grid gap-4"
             onSubmit={async (event) => {
               const next = await submitAuth(event);
               await handleAuthNavigation(next);
             }}
           >
+            <HiddenUsernameField email={email} />
             <label className="grid gap-2">
               <span className="den-label">Password</span>
               <input
@@ -674,6 +1108,7 @@ export function AuthPanel({
                 type="password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
+                name="password"
                 autoComplete="current-password"
                 required
               />
@@ -696,28 +1131,32 @@ export function AuthPanel({
               {formBusy ? "Working..." : "Sign in"}
               {!formBusy ? <ArrowRight className="h-4 w-4" /> : null}
             </button>
+            {loginOption?.offerGoogleOnPassword && !hideSocialAuth && socialProviders.includes("google") ? (
+              <>
+                <div className="den-divider" aria-hidden="true">
+                  <span>or</span>
+                </div>
+                <SocialButton
+                  onClick={() => void beginSocialAuth("google", { loginHint: email.trim() })}
+                  disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+                >
+                  <GoogleLogo />
+                  <span>Continue with Google</span>
+                </SocialButton>
+              </>
+            ) : null}
           </form>
         ) : null}
 
-        {emailFirstStep === "new_account" ? (
+        {!waitingForPrefilledLoginOption && emailFirstStep === "new_account" ? (
           <form
-            className="grid gap-4"
+            data-testid="signup-new-account"
+            className="relative grid gap-4"
             onSubmit={async (event) => {
               const next = await submitAuth(event);
               await handleAuthNavigation(next);
             }}
           >
-            <label className="grid gap-2">
-              <span className="den-label">Email</span>
-              <input
-                className="den-input"
-                type="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                autoComplete="email"
-                required
-              />
-            </label>
             <label className="grid gap-2">
               <span className="den-label">Name</span>
               <input
@@ -725,35 +1164,47 @@ export function AuthPanel({
                 type="text"
                 value={authName}
                 onChange={(event) => setAuthName(event.target.value)}
+                name="name"
                 autoComplete="name"
                 required
               />
             </label>
-            <div className="den-divider" aria-hidden="true">
-              <span>or</span>
-            </div>
-            <SocialButton
-              onClick={() => void beginSocialAuth("google")}
-              disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
-            >
-              <GoogleLogo />
-              <span>Sign up with Google</span>
-            </SocialButton>
-            <label className="grid gap-2">
-              <span className="den-label">Password</span>
-              <input
-                className="den-input"
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                autoComplete="new-password"
-                required
-              />
-            </label>
+            {hideEmailField ? <HiddenUsernameField email={email} /> : null}
+            {!hideEmailField ? (
+              <label className="grid gap-2">
+                <span className="den-label">Email</span>
+                <input
+                  className="den-input disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-500"
+                  type="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  name="email"
+                  autoComplete="username"
+                  readOnly={lockEmail}
+                  disabled={lockEmail}
+                  required
+                />
+              </label>
+            ) : null}
+            <SignupPasswordField password={password} onChange={setPassword} feedback={signupPasswordFeedback} />
             <button type="submit" className="den-button-primary w-full" disabled={formBusy}>
-              {formBusy ? "Working..." : "Sign up"}
+              {formBusy ? "Working..." : activeContent.submitLabel}
               {!formBusy ? <ArrowRight className="h-4 w-4" /> : null}
             </button>
+            {!hideSocialAuth ? (
+              <>
+                <div className="den-divider" aria-hidden="true">
+                  <span>or</span>
+                </div>
+                <SocialButton
+                  onClick={() => void beginSocialAuth("google")}
+                  disabled={!runtimeConfigLoaded || authBusy || desktopRedirectBusy}
+                >
+                  <GoogleLogo />
+                  <span>Sign up with Google</span>
+                </SocialButton>
+              </>
+            ) : null}
           </form>
         ) : null}
 
@@ -762,8 +1213,13 @@ export function AuthPanel({
             className="den-frame-inset grid gap-1 rounded-[1.5rem] px-4 py-3 text-center text-[13px] text-[var(--dls-text-secondary)]"
             aria-live="polite"
           >
-            {loginOptionError ? <p className="font-medium text-rose-600">{loginOptionError}</p> : <p>{authInfo}</p>}
-            {!loginOptionError && authError ? <p className="font-medium text-rose-600">{authError}</p> : null}
+            {loginOptionError ? (
+              <p className="font-medium text-rose-600">{loginOptionError}</p>
+            ) : authError ? (
+              <p className="font-medium text-rose-600">{authError}</p>
+            ) : (
+              <p>{authInfo}</p>
+            )}
           </div>
         ) : null}
       </div>
@@ -772,13 +1228,15 @@ export function AuthPanel({
 
   return (
     <div className={shellClass("gap-4 sm:gap-5", "p-5 sm:p-6 md:p-7")}>
-      <div className="grid gap-3">
-        <p className="den-eyebrow">{eyebrow}</p>
-        <div className="grid gap-2">
-          <h2 className="den-title-lg">{activeContent.title}</h2>
-          <p className="den-copy">{activeContent.copy}</p>
+      {!hideIntro ? (
+        <div className="grid gap-3">
+          <p className="den-eyebrow">{eyebrow}</p>
+          <div className="grid gap-2">
+            <h2 className={titleClass}>{activeContent.title}</h2>
+            <p className="den-copy">{activeContent.copy}</p>
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {showModeTabs ? (
         <div
@@ -895,7 +1353,8 @@ export function AuthPanel({
               type="email"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
-              autoComplete="email"
+              name="email"
+              autoComplete="username"
               readOnly={lockEmail}
               disabled={lockEmail}
               required
@@ -904,17 +1363,22 @@ export function AuthPanel({
         ) : null}
 
         {showEmailPasswordAuth && !verificationRequired && !isPasswordResetRequest ? (
-          <label className="grid gap-2">
-            <span className="den-label">Password</span>
-            <input
-              className="den-input"
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              autoComplete={visibleAuthMode === "sign-up" ? "new-password" : "current-password"}
-              required
-            />
-          </label>
+          visibleAuthMode === "sign-up" ? (
+            <SignupPasswordField password={password} onChange={setPassword} feedback={signupPasswordFeedback} />
+          ) : (
+            <label className="grid gap-2">
+              <span className="den-label">Password</span>
+              <input
+                className="den-input"
+                type="password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                name="password"
+                autoComplete="current-password"
+                required
+              />
+            </label>
+          )
         ) : verificationRequired ? (
           <label className="grid gap-2">
             <span className="den-label">Verification code</span>
@@ -927,6 +1391,7 @@ export function AuthPanel({
               onChange={(event) =>
                 setVerificationCode(event.target.value.replace(/\D+/g, "").slice(0, 6))
               }
+              name="code"
               autoComplete="one-time-code"
               required
             />
@@ -934,8 +1399,6 @@ export function AuthPanel({
         ) : null}
 
         {showEmailPasswordAuth && !verificationRequired && !isPasswordResetRequest && !hideEmailField ? (
-          // Always rendered (invisible in sign-up) so switching modes never
-          // changes the card height.
           <div className={`-mt-2 flex justify-end ${visibleAuthMode === "sign-in" ? "" : "invisible"}`}>
             <button
               type="button"
@@ -1022,15 +1485,8 @@ export function AuthPanel({
           className="den-frame-inset grid gap-1 rounded-[1.5rem] px-4 py-3 text-center text-[13px] text-[var(--dls-text-secondary)]"
           aria-live="polite"
         >
-          <p>{authInfo}</p>
-          {authError ? <p className="font-medium text-rose-600">{authError}</p> : null}
-          {!authError && verificationRequired && !isSingleOrgMode ? (
-            <div className="mt-1 inline-flex items-center justify-center gap-1 text-emerald-600">
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>Waiting for your verification code</span>
-            </div>
-          ) : null}
-          {authError && visibleAuthMode === "sign-in" && !isSingleOrgPrivateSignup && !verificationRequired && showEmailPasswordAuth ? (
+          {authError ? <p className="ow-error-text">{authError}</p> : <p>{authInfo}</p>}
+          {authError && visibleAuthMode === "sign-in" && !signUpClosed && !verificationRequired && showEmailPasswordAuth ? (
             <button
               type="button"
               className="mt-1 inline-flex items-center justify-center gap-1 font-medium text-[var(--dls-text-primary)] transition hover:opacity-70"

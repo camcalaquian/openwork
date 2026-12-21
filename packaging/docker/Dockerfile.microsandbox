@@ -1,10 +1,10 @@
-FROM node:22-bookworm-slim AS openwork-builder
+FROM node:24.24.0-bookworm-slim AS openwork-builder
 
 WORKDIR /src
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl git unzip \
-  && npm install -g bun \
+  && npm install -g bun@1.3.14 \
   && corepack enable \
   && rm -rf /var/lib/apt/lists/*
 
@@ -14,7 +14,7 @@ RUN pnpm install --frozen-lockfile --trust-lockfile --filter openwork-server... 
   && pnpm --filter openwork-server build \
   && pnpm --filter openwork-server build:bin
 
-FROM node:22-bookworm-slim
+FROM node:24.24.0-bookworm-slim
 
 ARG OPENWORK_SERVER_VERSION
 ARG OPENCODE_VERSION

@@ -5,35 +5,19 @@ import { useLocal } from "../../../kernel/local-provider";
 export function useFeatureFlagsPreferences() {
   const { prefs, setPrefs } = useLocal();
 
-  const microsandboxCreateSandboxEnabled =
-    prefs.featureFlags?.microsandboxCreateSandbox === true;
-
-  const toggleMicrosandboxCreateSandbox = useCallback(() => {
+  const workspaceRunModeEnabled = prefs.featureFlags?.workspaceRunMode === true;
+  const toggleWorkspaceRunMode = useCallback(() => {
     setPrefs((previous) => ({
       ...previous,
       featureFlags: {
         ...previous.featureFlags,
-        microsandboxCreateSandbox: !previous.featureFlags?.microsandboxCreateSandbox,
-      },
-    }));
-  }, [setPrefs]);
-
-  const memoryEnabled = prefs.featureFlags?.memory === true;
-
-  const toggleMemory = useCallback(() => {
-    setPrefs((previous) => ({
-      ...previous,
-      featureFlags: {
-        ...previous.featureFlags,
-        memory: !previous.featureFlags?.memory,
+        workspaceRunMode: !previous.featureFlags?.workspaceRunMode,
       },
     }));
   }, [setPrefs]);
 
   return {
-    microsandboxCreateSandboxEnabled,
-    toggleMicrosandboxCreateSandbox,
-    memoryEnabled,
-    toggleMemory,
+    workspaceRunModeEnabled,
+    toggleWorkspaceRunMode,
   };
 }

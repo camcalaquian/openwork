@@ -1,13 +1,21 @@
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { recordAudit } from "../audit.js";
 import { ApiError } from "../errors.js";
 import { FileSessionStore } from "../file-sessions.js";
 import type { ApprovalRequest, ServerConfig, TokenScope, WorkspaceInfo } from "../types.js";
 import { ensureDir, exists, shortId } from "../utils.js";
 import { addRoute, type RequestContext, type Route } from "./registry.js";
+
+function contentDisposition(disposition: "attachment" | "inline", filename: string): string {
+  const asciiName = filename.replace(/[^\x20-\x7E]/g, "_");
+  const encodedName = encodeURIComponent(filename);
+  return `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`;
+}
 
 const FILE_SESSION_DEFAULT_TTL_MS = 15 * 60 * 1000;
 const FILE_SESSION_MIN_TTL_MS = 30 * 1000;
@@ -16,6 +24,29 @@ const FILE_SESSION_MAX_BATCH_ITEMS = 64;
 const FILE_SESSION_MAX_FILE_BYTES = 5_000_000;
 const FILE_SESSION_CATALOG_DEFAULT_LIMIT = 2000;
 const FILE_SESSION_CATALOG_MAX_LIMIT = 10000;
+const FILE_BROWSER_EXCLUDED_DIRECTORIES = new Set([".git", "node_modules"]);
+const CATALOG_SKIPPABLE_FS_ERROR_CODES = new Set([
+  "EACCES",
+  "EPERM",
+  "ENOENT",
+  "ETIMEDOUT",
+  "EIO",
+  "EBUSY",
+  "ENOTCONN",
+  "ELOOP",
+  "EINVAL",
+  "ENOTSUP",
+]);
+
+function isSkippableCatalogFsError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if ("code" in error && typeof error.code === "string") return CATALOG_SKIPPABLE_FS_ERROR_CODES.has(error.code);
+  return error.message.startsWith("Invalid package ");
+}
+const MAX_PATH_COMPONENT_BYTES = 255;
+const INBOX_MULTIPART_MAX_BYTES = 250_000_000;
+const INBOX_MULTIPART_FRAMING_BYTES = 1_000_000;
+const WINDOWS_RESERVED_PATH_COMPONENT = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i;
 
 type JsonResponse = (data: unknown, status?: number) => Response;
 type ReadJsonBody = (request: Request) => Promise<Record<string, unknown>>;
@@ -33,6 +64,7 @@ interface RegisterFileRoutesOptions {
   resolveOutboxEnabled: () => boolean;
   resolveInboxMaxBytes: () => number;
   scopeRank: (scope: TokenScope) => number;
+  resolveSessionDirectory?: (workspace: WorkspaceInfo, sessionId: string) => Promise<string | null>;
 }
 
 function resolveInboxDir(workspaceRoot: string): string {
@@ -44,17 +76,19 @@ function resolveOutboxDir(workspaceRoot: string): string {
 }
 
 export function normalizeWorkspaceRelativePath(input: string, options: { allowSubdirs: boolean }): string {
-  const raw = String(input ?? "").trim();
+  const inputValue = String(input ?? "");
+  const hasTrailingSpace = / \s*$/.test(inputValue);
+  const raw = inputValue.trim();
   if (!raw) {
     throw new ApiError(400, "invalid_path", "Path is required");
   }
   if (raw.includes("\u0000")) {
     throw new ApiError(400, "invalid_path", "Path contains null byte");
   }
+  if (hasTrailingSpace) {
+    throw new ApiError(400, "invalid_path", "Path components must not end with a dot or space");
+  }
 
-  // A lot of user-facing surfaces (artifacts, tool logs) reference files as
-  // `workspace/<path>` or `/workspace/<path>`. The server API expects
-  // workspace-relative paths, so normalize those common prefixes here.
   let normalized = raw.replace(/\\/g, "/");
   normalized = normalized.replace(/^\/+/, "");
   normalized = normalized.replace(/^\.\//, "");
@@ -74,8 +108,54 @@ export function normalizeWorkspaceRelativePath(input: string, options: { allowSu
     if (part === "." || part === "..") {
       throw new ApiError(400, "invalid_path", "Path traversal is not allowed");
     }
+    if (part.includes(":")) {
+      throw new ApiError(400, "invalid_path", "Path components must not contain colons");
+    }
+    if (/[. ]$/.test(part)) {
+      throw new ApiError(400, "invalid_path", "Path components must not end with a dot or space");
+    }
+    if (WINDOWS_RESERVED_PATH_COMPONENT.test(part)) {
+      throw new ApiError(400, "invalid_path", "Path components must not use Windows reserved device names");
+    }
+    if (Buffer.byteLength(part, "utf8") > MAX_PATH_COMPONENT_BYTES) {
+      throw new ApiError(400, "invalid_path", `Path components must not exceed ${MAX_PATH_COMPONENT_BYTES} UTF-8 bytes`);
+    }
   }
   return parts.join("/");
+}
+
+async function parseMultipartFormData(request: Request): Promise<FormData> {
+  try {
+    return await request.formData();
+  } catch {
+    throw new ApiError(400, "invalid_payload", "Malformed multipart/form-data");
+  }
+}
+
+function inboxFileTooLarge(maxBytes: number, size: number) {
+  return new ApiError(413, "file_too_large", "File exceeds upload limit", { maxBytes, size });
+}
+
+async function writeUploadToFile(body: ReadableStream<Uint8Array>, dest: string, maxBytes: number, signal: AbortSignal): Promise<number> {
+  let bytes = 0;
+  const limit = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.byteLength;
+      callback(bytes > maxBytes ? inboxFileTooLarge(maxBytes, bytes) : null, chunk);
+    },
+  });
+  try {
+    const source = async function* () {
+      for await (const chunk of body.values({ preventCancel: true })) yield chunk;
+    };
+    await pipeline(source, limit, createWriteStream(dest), { signal });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOSPC") {
+      throw new ApiError(507, "insufficient_storage", "Not enough disk space for this file");
+    }
+    throw error;
+  }
+  return bytes;
 }
 
 export function isSupportedWorkspaceTextFilePath(relativePath: string): boolean {
@@ -84,6 +164,7 @@ export function isSupportedWorkspaceTextFilePath(relativePath: string): boolean 
     ".md",
     ".mdx",
     ".markdown",
+    ".mmd",
     ".csv",
     ".tsv",
     ".json",
@@ -102,6 +183,34 @@ export function isSupportedWorkspaceTextFilePath(relativePath: string): boolean 
     ".cjs",
     ".css",
     ".scss",
+    ".astro",
+    ".bash",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cs",
+    ".dart",
+    ".ex",
+    ".exs",
+    ".go",
+    ".graphql",
+    ".h",
+    ".hpp",
+    ".java",
+    ".kt",
+    ".kts",
+    ".lua",
+    ".php",
+    ".prisma",
+    ".py",
+    ".rb",
+    ".rs",
+    ".sh",
+    ".sql",
+    ".svelte",
+    ".swift",
+    ".vue",
+    ".zig",
     ".txt",
     ".log",
   ].some((ext) =>
@@ -170,17 +279,45 @@ type ArtifactTargetInput = {
   preview?: unknown;
   confidence?: unknown;
   reason?: unknown;
+  fileScope?: unknown;
 };
+
+type FileScope = "workspace" | "conversation";
+
+function parseFileScope(value: unknown): FileScope | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (value === "workspace" || value === "conversation") return value;
+  throw new ApiError(400, "invalid_file_scope", "fileScope must be workspace or conversation");
+}
+
+export async function resolveScopedWorkspaceFilePath(
+  workspaceRoot: string,
+  relativePath: string,
+  options: { fileScope?: unknown; conversationDirectory?: () => Promise<string | null> } = {},
+): Promise<string> {
+  const scope = parseFileScope(options.fileScope);
+  if (scope === "conversation") {
+    const directory = await options.conversationDirectory?.();
+    if (!directory) throw new ApiError(404, "file_not_found", "Conversation folder is no longer available");
+    return resolveSafeChildPath(directory, relativePath);
+  }
+  const workspacePath = resolveSafeChildPath(workspaceRoot, relativePath);
+  if (scope === "workspace" || await exists(workspacePath)) return workspacePath;
+  const directory = await options.conversationDirectory?.();
+  const conversationPath = directory ? resolveSafeChildPath(directory, relativePath) : null;
+  return conversationPath && await exists(conversationPath) ? conversationPath : workspacePath;
+}
 
 function artifactPreviewForPath(path: string): string {
   const lowered = path.toLowerCase();
-  if (/\.(md|markdown|mdx)$/.test(lowered)) return "markdown";
+  if (/\.(md|markdown|mdx|mmd)$/.test(lowered)) return "markdown";
   if (/\.(csv|tsv|xlsx|xls|ods)$/.test(lowered)) return "sheet";
   if (/\.(ppt|pptx|pptm|pot|potx|odp|key|sxi)$/.test(lowered)) return "slides";
   if (lowered.endsWith(".docx")) return "document";
   if (/\.(png|jpe?g|gif|webp|svg)$/.test(lowered)) return "image";
   if (lowered.endsWith(".pdf")) return "pdf";
   if (/\.(html|htm)$/.test(lowered)) return "html";
+  if (/\.(astro|bash|c|cc|cpp|cs|css|dart|ex|exs|go|graphql|h|hpp|java|js|jsx|json|jsonc|kt|kts|lua|mjs|cjs|php|prisma|py|rb|rs|scss|sh|sql|svelte|swift|toml|ts|tsx|vue|xml|yaml|yml|zig)$/.test(lowered)) return "code";
   if (isSupportedWorkspaceTextFilePath(path)) return "text";
   return "external";
 }
@@ -195,17 +332,88 @@ function normalizeUrlTarget(value: string): string | null {
   }
 }
 
-export async function resolveWorkspaceArtifactTargets(workspaceRoot: string, input: unknown): Promise<Array<Record<string, unknown>>> {
+function pathInside(root: string | null, path: string): string | null {
+  if (!root) return null;
+  const fromRoot = relative(resolve(root), resolve(path));
+  if (!fromRoot || fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot)) return null;
+  return fromRoot;
+}
+
+const ARTIFACT_SEARCH_SKIPPED_DIRECTORIES = new Set([
+  ...FILE_BROWSER_EXCLUDED_DIRECTORIES,
+  ".hg",
+  ".svn",
+  ".next",
+  ".nuxt",
+  ".turbo",
+  ".cache",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "dist",
+  "build",
+  "out",
+  "target",
+  "coverage",
+]);
+const ARTIFACT_SEARCH_MAX_DIRECTORIES = 4000;
+const ARTIFACT_SEARCH_MAX_DEPTH = 12;
+
+export async function findWorkspaceFileBySuffix(
+  root: string,
+  relativePath: string,
+  options: { maxDirectories?: number; maxDepth?: number } = {},
+): Promise<string | null> {
+  const rootResolved = resolve(root);
+  const wanted = relativePath.split("/").filter(Boolean);
+  const name = wanted.at(-1);
+  if (!name) return null;
+  const maxDirectories = options.maxDirectories ?? ARTIFACT_SEARCH_MAX_DIRECTORIES;
+  const maxDepth = options.maxDepth ?? ARTIFACT_SEARCH_MAX_DEPTH;
+  const matchesSuffix = (candidate: string[]) => candidate.length >= wanted.length
+    && wanted.every((segment, index) => candidate[candidate.length - wanted.length + index] === segment);
+
+  let level: Array<{ path: string; segments: string[] }> = [{ path: rootResolved, segments: [] }];
+  let visited = 0;
+  for (let depth = 0; level.length && depth <= maxDepth; depth++) {
+    const matches: string[] = [];
+    const next: typeof level = [];
+    for (const dir of level) {
+      if (visited++ >= maxDirectories) return null;
+      const entries = await readdir(dir.path, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        const segments = [...dir.segments, entry.name];
+        if (entry.isDirectory()) {
+          if (!ARTIFACT_SEARCH_SKIPPED_DIRECTORIES.has(entry.name)) next.push({ path: join(dir.path, entry.name), segments });
+          continue;
+        }
+        if (entry.isFile() && entry.name === name && matchesSuffix(segments)) matches.push(segments.join("/"));
+      }
+    }
+    if (matches.length) return matches.sort()[0] ?? null;
+    next.sort((left, right) => left.path.localeCompare(right.path));
+    level = next;
+  }
+  return null;
+}
+
+export async function resolveWorkspaceArtifactTargets(
+  workspaceRoot: string,
+  input: unknown,
+  options: { conversationDirectory?: () => Promise<string | null>; search?: boolean; homeDir?: string } = {},
+): Promise<Array<Record<string, unknown>>> {
   const targets = Array.isArray(input) ? input.slice(0, 80) : [];
   const results = new Map<string, Record<string, unknown>>();
   const workspaceResolved = resolve(workspaceRoot);
+  let conversationLookup: Promise<string | null> | null = null;
+  const conversationDirectory = () => (conversationLookup ??= options.conversationDirectory?.() ?? Promise.resolve(null));
 
   for (const item of targets) {
     if (!item || typeof item !== "object") continue;
     const target = item as ArtifactTargetInput;
     const kind = target.kind === "url" ? "url" : "file";
-    const rawValue = typeof target.value === "string" ? target.value.trim() : "";
-    if (!rawValue) continue;
+    const rawValue = typeof target.value === "string" ? target.value.trimStart() : "";
+    if (!rawValue.trim()) continue;
     const confidence = typeof target.confidence === "number" && Number.isFinite(target.confidence) ? target.confidence : 0;
     const reason = typeof target.reason === "string" ? target.reason : "server";
 
@@ -229,22 +437,49 @@ export async function resolveWorkspaceArtifactTargets(workspaceRoot: string, inp
     }
 
     let relativePath: string;
+    let absPath: string;
+    let fileScope: FileScope = "workspace";
     try {
-      if (isAbsolute(rawValue)) {
-        const absolutePath = resolve(rawValue);
-        const pathFromWorkspace = relative(workspaceResolved, absolutePath);
-        if (!pathFromWorkspace || pathFromWorkspace === ".." || pathFromWorkspace.startsWith(`..${sep}`) || isAbsolute(pathFromWorkspace)) {
-          continue;
-        }
-        relativePath = normalizeWorkspaceRelativePath(pathFromWorkspace, { allowSubdirs: true });
+      const requestedScope = parseFileScope(target.fileScope);
+      const home = options.homeDir ?? homedir();
+      const expanded = /^~[/\\]/.test(rawValue) && home ? join(home, rawValue.slice(2)) : rawValue;
+      if (expanded.startsWith("~")) continue;
+      if (isAbsolute(expanded)) {
+        const directory = requestedScope === "workspace" ? null : await conversationDirectory();
+        const fromConversation = pathInside(directory, expanded);
+        const fromWorkspace = requestedScope === "conversation" ? null : pathInside(workspaceResolved, expanded);
+        const pathFromRoot = fromConversation ?? fromWorkspace;
+        if (!pathFromRoot) continue;
+        fileScope = fromConversation ? "conversation" : "workspace";
+        relativePath = normalizeWorkspaceRelativePath(pathFromRoot, { allowSubdirs: true });
+        absPath = resolve(expanded);
       } else {
-        relativePath = normalizeWorkspaceRelativePath(rawValue, { allowSubdirs: true });
+        relativePath = normalizeWorkspaceRelativePath(expanded, { allowSubdirs: true });
+        fileScope = requestedScope ?? "workspace";
+        absPath = await resolveScopedWorkspaceFilePath(workspaceRoot, relativePath, {
+          fileScope: requestedScope,
+          conversationDirectory,
+        });
+        if (!requestedScope && absPath !== resolveSafeChildPath(workspaceRoot, relativePath)) fileScope = "conversation";
+        if (!requestedScope && options.search === true && !(await exists(absPath))) {
+          const directory = await conversationDirectory();
+          const roots: Array<{ root: string; scope: FileScope }> = [];
+          if (directory) roots.push({ root: directory, scope: "conversation" });
+          roots.push({ root: workspaceRoot, scope: "workspace" });
+          for (const { root, scope } of roots) {
+            const found = await findWorkspaceFileBySuffix(root, relativePath);
+            if (!found) continue;
+            relativePath = normalizeWorkspaceRelativePath(found, { allowSubdirs: true });
+            absPath = resolveSafeChildPath(root, relativePath);
+            fileScope = scope;
+            break;
+          }
+        }
       }
     } catch {
       continue;
     }
-    const key = `file:${relativePath.toLowerCase()}`;
-    const absPath = resolveSafeChildPath(workspaceRoot, relativePath);
+    const key = `file:${fileScope === "conversation" ? "conversation:" : ""}${relativePath.toLowerCase()}`;
     let existsFile = false;
     let size: number | undefined;
     let updatedAt: number | undefined;
@@ -260,6 +495,8 @@ export async function resolveWorkspaceArtifactTargets(workspaceRoot: string, inp
       id: key,
       kind: "file",
       value: relativePath,
+      resolvedPath: absPath,
+      fileScope,
       name: basename(relativePath),
       preview: artifactPreviewForPath(relativePath),
       confidence,
@@ -361,18 +598,10 @@ function parseCatalogLimit(input: string | null): number {
   return Math.min(Math.floor(parsed), FILE_SESSION_CATALOG_MAX_LIMIT);
 }
 
-function parseSessionCursor(input: string | null): number {
-  if (!input) return 0;
-  const parsed = Number(input);
-  if (!Number.isFinite(parsed) || parsed < 0) return 0;
-  return Math.floor(parsed);
-}
-
 function parseCatalogPathFilter(input: string | null): string | null {
   if (!input) return null;
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-  return normalizeWorkspaceRelativePath(trimmed, { allowSubdirs: true });
+  if (!input.trim()) return null;
+  return normalizeWorkspaceRelativePath(input, { allowSubdirs: true });
 }
 
 function matchesCatalogFilter(path: string, filter: string | null): boolean {
@@ -394,21 +623,48 @@ function normalizeResolvedRelativePath(input: string): string {
   return parts.join("/");
 }
 
-async function listWorkspaceCatalogEntries(workspaceRoot: string): Promise<FileSessionCatalogEntry[]> {
+async function listWorkspaceCatalogEntries(workspaceRoot: string, excludeHeavyDirectories = false) {
   const rootResolved = resolve(workspaceRoot);
   const items: FileSessionCatalogEntry[] = [];
+  const skippedDirectories: string[] = [];
 
   const walk = async (dirPath: string) => {
-    const entries = await readdir(dirPath, { withFileTypes: true });
+    const entries = await readdir(dirPath, { withFileTypes: true }).catch((error: unknown) => {
+      if (dirPath === rootResolved && error instanceof Error && "code" in error) {
+        if (error.code === "EACCES" || error.code === "EPERM") {
+          throw new ApiError(403, "workspace_permission_denied", "OpenWork does not have permission to list this workspace folder.");
+        }
+        if (error.code === "ENOENT") {
+          throw new ApiError(404, "workspace_not_found", "The workspace folder no longer exists.");
+        }
+      }
+      if (dirPath !== rootResolved && isSkippableCatalogFsError(error)) {
+        skippedDirectories.push(relative(rootResolved, dirPath).replace(/\\/g, "/"));
+        return [];
+      }
+      throw error;
+    });
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
+      if (excludeHeavyDirectories && entry.isDirectory() && FILE_BROWSER_EXCLUDED_DIRECTORIES.has(entry.name)) {
+        continue;
+      }
       const absPath = join(dirPath, entry.name);
       const relRaw = relative(rootResolved, absPath).replace(/\\/g, "/");
       const rel = normalizeResolvedRelativePath(relRaw);
 
       if (entry.isDirectory()) {
-        const info = await stat(absPath);
+        let info;
+        try {
+          info = await stat(absPath);
+        } catch (error: unknown) {
+          if (isSkippableCatalogFsError(error)) {
+            if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) skippedDirectories.push(rel);
+            continue;
+          }
+          throw error;
+        }
         items.push({
           path: rel,
           kind: "dir",
@@ -421,7 +677,15 @@ async function listWorkspaceCatalogEntries(workspaceRoot: string): Promise<FileS
       }
 
       if (!entry.isFile()) continue;
-      const info = await stat(absPath);
+      let info;
+      try {
+        info = await stat(absPath);
+      } catch (error: unknown) {
+        if (isSkippableCatalogFsError(error)) {
+          continue;
+        }
+        throw error;
+      }
       items.push({
         path: rel,
         kind: "file",
@@ -432,59 +696,12 @@ async function listWorkspaceCatalogEntries(workspaceRoot: string): Promise<FileS
     }
   };
 
-  if (await exists(rootResolved)) {
-    await walk(rootResolved);
-  }
+  await walk(rootResolved);
 
   items.sort((a, b) => a.path.localeCompare(b.path));
-  return items;
+  return { items, skippedDirectories };
 }
 
-function parseBatchPathList(input: unknown): string[] {
-  if (!Array.isArray(input)) {
-    throw new ApiError(400, "invalid_payload", "paths must be an array");
-  }
-  if (!input.length) {
-    throw new ApiError(400, "invalid_payload", "paths must not be empty");
-  }
-  if (input.length > FILE_SESSION_MAX_BATCH_ITEMS) {
-    throw new ApiError(400, "invalid_payload", `paths must include <= ${FILE_SESSION_MAX_BATCH_ITEMS} items`);
-  }
-  return input.map((raw) => normalizeWorkspaceRelativePath(String(raw ?? ""), { allowSubdirs: true }));
-}
-
-function parseBatchWriteList(input: unknown): Array<{ path: string; contentBase64: string; ifMatchRevision?: string; force?: boolean }> {
-  if (!Array.isArray(input)) {
-    throw new ApiError(400, "invalid_payload", "writes must be an array");
-  }
-  if (!input.length) {
-    throw new ApiError(400, "invalid_payload", "writes must not be empty");
-  }
-  if (input.length > FILE_SESSION_MAX_BATCH_ITEMS) {
-    throw new ApiError(400, "invalid_payload", `writes must include <= ${FILE_SESSION_MAX_BATCH_ITEMS} items`);
-  }
-
-  return input.map((raw) => {
-    if (!raw || typeof raw !== "object") {
-      throw new ApiError(400, "invalid_payload", "write entries must be objects");
-    }
-    const record = raw as Record<string, unknown>;
-    const contentBase64 = typeof record.contentBase64 === "string" ? record.contentBase64.trim() : "";
-    if (!contentBase64) {
-      throw new ApiError(400, "invalid_payload", "contentBase64 is required");
-    }
-    const ifMatchRevision =
-      typeof record.ifMatchRevision === "string" && record.ifMatchRevision.trim().length
-        ? record.ifMatchRevision.trim()
-        : undefined;
-    return {
-      path: normalizeWorkspaceRelativePath(String(record.path ?? ""), { allowSubdirs: true }),
-      contentBase64,
-      ...(ifMatchRevision ? { ifMatchRevision } : {}),
-      ...(record.force === true ? { force: true } : {}),
-    };
-  });
-}
 
 export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
   const {
@@ -500,8 +717,22 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     resolveOutboxEnabled,
     resolveInboxMaxBytes,
     scopeRank,
+    resolveSessionDirectory,
   } = options;
   const fileSessions = new FileSessionStore();
+
+  const conversationDirectory = async (workspace: WorkspaceInfo, sessionId: unknown): Promise<string | null> => {
+    const id = typeof sessionId === "string" ? sessionId.trim() : "";
+    if (!id || !resolveSessionDirectory) return null;
+    const directory = await resolveSessionDirectory(workspace, id);
+    return directory && resolve(directory) !== resolve(workspace.path) ? directory : null;
+  };
+
+  const resolveConversationFilePath = (workspace: WorkspaceInfo, relativePath: string, sessionId: unknown, fileScope: unknown): Promise<string> =>
+    resolveScopedWorkspaceFilePath(workspace.path, relativePath, {
+      fileScope,
+      conversationDirectory: () => conversationDirectory(workspace, sessionId),
+    });
 
   const serializeFileSession = (session: {
     id: string;
@@ -569,7 +800,7 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     const headers = new Headers();
     headers.set("Content-Type", "application/octet-stream");
     headers.set("Content-Length", String(info.size));
-    headers.set("Content-Disposition", `attachment; filename=\"${basename(relativePath)}\"`);
+    headers.set("Content-Disposition", contentDisposition("attachment", basename(relativePath)));
     const stream = Readable.toWeb(createReadStream(absPath)) as unknown as ReadableStream;
     return new Response(stream, { status: 200, headers });
   });
@@ -583,39 +814,48 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     const workspace = await resolveWorkspace(config, ctx.params.id);
 
     const contentType = ctx.request.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("multipart/form-data")) {
-      throw new ApiError(400, "invalid_payload", "Expected multipart/form-data");
-    }
-    const form = await ctx.request.formData();
-    const file = form.get("file");
-    if (!(file instanceof File)) {
-      throw new ApiError(400, "file_required", "Form field 'file' is required");
+    const multipart = contentType.toLowerCase().includes("multipart/form-data");
+    const maxBytes = multipart ? Math.min(resolveInboxMaxBytes(), INBOX_MULTIPART_MAX_BYTES) : resolveInboxMaxBytes();
+    const declaredBytes = Number(ctx.request.headers.get("content-length"));
+    if (declaredBytes > maxBytes + (multipart ? INBOX_MULTIPART_FRAMING_BYTES : 0)) {
+      throw inboxFileTooLarge(maxBytes, declaredBytes);
     }
 
-    const queryPath = (ctx.url.searchParams.get("path") ?? "").trim();
-    const formPath = typeof form.get("path") === "string" ? String(form.get("path") || "").trim() : "";
-    const requestedPath = queryPath || formPath || file.name;
+    const queryPath = ctx.url.searchParams.get("path") ?? "";
+    let requestedPath = queryPath;
+    let body = ctx.request.body;
+    if (multipart) {
+      const form = await parseMultipartFormData(ctx.request);
+      const file = form.get("file");
+      if (!(file instanceof File)) {
+        throw new ApiError(400, "file_required", "Form field 'file' is required");
+      }
+      const formPath = typeof form.get("path") === "string" ? String(form.get("path") || "") : "";
+      requestedPath = queryPath.trim() ? queryPath : formPath.trim() ? formPath : file.name;
+      if (file.size > maxBytes) throw inboxFileTooLarge(maxBytes, file.size);
+      body = file.stream();
+    }
+    if (!body) {
+      throw new ApiError(400, "file_required", "Request body is required");
+    }
+    if (!requestedPath.trim()) {
+      throw new ApiError(400, "path_required", "Query parameter 'path' is required");
+    }
 
     const relativePath = normalizeWorkspaceRelativePath(requestedPath, { allowSubdirs: true });
     const inboxRoot = resolveInboxDir(workspace.path);
     const dest = resolveSafeChildPath(inboxRoot, relativePath);
-    const maxBytes = resolveInboxMaxBytes();
-    if (file.size > maxBytes) {
-      throw new ApiError(413, "file_too_large", "File exceeds upload limit", { maxBytes, size: file.size });
-    }
-
-    await requireApproval(ctx, {
-      workspaceId: workspace.id,
-      action: "workspace.inbox.upload",
-      summary: `Upload ${relativePath} to inbox`,
-      paths: [dest],
-    });
 
     await ensureDir(dirname(dest));
-    const bytes = Buffer.from(await file.arrayBuffer());
-    const tmp = `${dest}.tmp-${shortId()}`;
-    await writeFile(tmp, bytes);
-    await rename(tmp, dest);
+    const tmp = join(dirname(dest), `.upload-${shortId()}.tmp`);
+    let bytes: number;
+    try {
+      bytes = await writeUploadToFile(body, tmp, maxBytes, ctx.request.signal);
+      await rename(tmp, dest);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
 
     await recordAudit(workspace.path, {
       id: shortId(),
@@ -627,7 +867,7 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
       timestamp: Date.now(),
     });
 
-    return jsonResponse({ ok: true, path: relativePath, bytes: file.size });
+    return jsonResponse({ ok: true, path: relativePath, bytes });
   });
 
   addRoute(routes, "GET", "/workspace/:id/artifacts", "client", async (ctx) => {
@@ -659,7 +899,7 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     const headers = new Headers();
     headers.set("Content-Type", "application/octet-stream");
     headers.set("Content-Length", String(info.size));
-    headers.set("Content-Disposition", `attachment; filename="${basename(relativePath)}"`);
+    headers.set("Content-Disposition", contentDisposition("attachment", basename(relativePath)));
     const stream = Readable.toWeb(createReadStream(absPath)) as unknown as ReadableStream;
     return new Response(stream, { status: 200, headers });
   });
@@ -667,7 +907,10 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
   addRoute(routes, "POST", "/workspace/:id/artifacts/resolve", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
     const body = await readJsonBody(ctx.request);
-    const items = await resolveWorkspaceArtifactTargets(workspace.path, body.targets);
+    const items = await resolveWorkspaceArtifactTargets(workspace.path, body.targets, {
+      conversationDirectory: () => conversationDirectory(workspace, body.sessionId),
+      search: body.search === true,
+    });
     return jsonResponse({ items });
   });
 
@@ -693,17 +936,6 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     return jsonResponse({ session: serializeFileSession(session) });
   });
 
-  addRoute(routes, "POST", "/files/sessions/:sessionId/renew", "client", async (ctx) => {
-    const body = await readJsonBody(ctx.request);
-    const ttlMs = parseFileSessionTtlMs(body.ttlSeconds);
-    const { session } = resolveFileSession(ctx, ctx.params.sessionId);
-    const renewed = fileSessions.renew(session.id, ttlMs);
-    if (!renewed) {
-      throw new ApiError(404, "file_session_not_found", "File session not found");
-    }
-    return jsonResponse({ session: serializeFileSession(renewed) });
-  });
-
   addRoute(routes, "DELETE", "/files/sessions/:sessionId", "client", async (ctx) => {
     const { session } = resolveFileSession(ctx, ctx.params.sessionId);
     fileSessions.close(session.id);
@@ -716,8 +948,9 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     const after = parseCatalogPathFilter(ctx.url.searchParams.get("after"));
     const includeDirs = ctx.url.searchParams.get("includeDirs") !== "false";
     const limit = parseCatalogLimit(ctx.url.searchParams.get("limit"));
+    const excludeHeavyDirectories = ctx.url.searchParams.get("excludeHeavyDirectories") === "true";
 
-    const entries = await listWorkspaceCatalogEntries(workspace.path);
+    const { items: entries, skippedDirectories } = await listWorkspaceCatalogEntries(workspace.path, excludeHeavyDirectories);
     const filtered = entries.filter((entry) => {
       if (!includeDirs && entry.kind === "dir") return false;
       if (!matchesCatalogFilter(entry.path, prefix)) return false;
@@ -736,199 +969,12 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
       generatedAt: Date.now(),
       cursor: events.cursor,
       total: filtered.length,
+      incomplete: skippedDirectories.length > 0,
+      skippedDirectories,
       truncated,
       nextAfter,
       items,
     });
-  });
-
-  addRoute(routes, "GET", "/files/sessions/:sessionId/catalog/events", "client", async (ctx) => {
-    const { workspace } = resolveFileSession(ctx, ctx.params.sessionId);
-    const since = parseSessionCursor(ctx.url.searchParams.get("since"));
-    const events = fileSessions.listWorkspaceEvents(workspace.id, since);
-    return jsonResponse(events);
-  });
-
-  addRoute(routes, "POST", "/files/sessions/:sessionId/read-batch", "client", async (ctx) => {
-    const { workspace } = resolveFileSession(ctx, ctx.params.sessionId);
-    const body = await readJsonBody(ctx.request);
-    const paths = parseBatchPathList(body.paths);
-    const items: Array<Record<string, unknown>> = [];
-
-    for (const relativePath of paths) {
-      try {
-        const absPath = resolveSafeChildPath(workspace.path, relativePath);
-        if (!(await exists(absPath))) {
-          items.push({ ok: false, path: relativePath, code: "file_not_found", message: "File not found" });
-          continue;
-        }
-        const info = await stat(absPath);
-        if (!info.isFile()) {
-          items.push({ ok: false, path: relativePath, code: "file_not_found", message: "File not found" });
-          continue;
-        }
-        if (info.size > FILE_SESSION_MAX_FILE_BYTES) {
-          items.push({
-            ok: false,
-            path: relativePath,
-            code: "file_too_large",
-            message: "File exceeds size limit",
-            maxBytes: FILE_SESSION_MAX_FILE_BYTES,
-            size: info.size,
-          });
-          continue;
-        }
-
-        const content = await readFile(absPath);
-        items.push({
-          ok: true,
-          path: relativePath,
-          kind: "file",
-          bytes: info.size,
-          updatedAt: info.mtimeMs,
-          revision: fileRevision(info),
-          contentBase64: content.toString("base64"),
-        });
-      } catch (error) {
-        const message = error instanceof ApiError ? error.message : "Unable to read file";
-        const code = error instanceof ApiError ? error.code : "read_failed";
-        items.push({ ok: false, path: relativePath, code, message });
-      }
-    }
-
-    return jsonResponse({ items });
-  });
-
-  addRoute(routes, "POST", "/files/sessions/:sessionId/write-batch", "client", async (ctx) => {
-    ensureWritable(config);
-    requireClientScope(ctx, "collaborator");
-    const { session, workspace } = resolveFileSession(ctx, ctx.params.sessionId);
-    if (!session.canWrite) {
-      throw new ApiError(403, "forbidden", "File session is read-only");
-    }
-
-    const body = await readJsonBody(ctx.request);
-    const writes = parseBatchWriteList(body.writes);
-    const items: Array<Record<string, unknown>> = [];
-
-    const plan: Array<{
-      path: string;
-      absPath: string;
-      bytes: Buffer;
-      ifMatchRevision?: string;
-      force?: boolean;
-      beforeRevision: string | null;
-    }> = [];
-
-    for (const write of writes) {
-      try {
-        const absPath = resolveSafeChildPath(workspace.path, write.path);
-        const bytes = Buffer.from(write.contentBase64, "base64");
-        if (bytes.byteLength > FILE_SESSION_MAX_FILE_BYTES) {
-          items.push({
-            ok: false,
-            path: write.path,
-            code: "file_too_large",
-            message: "File exceeds size limit",
-            maxBytes: FILE_SESSION_MAX_FILE_BYTES,
-            size: bytes.byteLength,
-          });
-          continue;
-        }
-
-        const before = (await exists(absPath)) ? await stat(absPath) : null;
-        if (before && !before.isFile()) {
-          items.push({ ok: false, path: write.path, code: "invalid_path", message: "Path must point to a file" });
-          continue;
-        }
-        const beforeRevision = before ? fileRevision(before) : null;
-        if (!write.force && write.ifMatchRevision && write.ifMatchRevision !== beforeRevision) {
-          items.push({
-            ok: false,
-            path: write.path,
-            code: "conflict",
-            message: "File changed since it was loaded",
-            expectedRevision: write.ifMatchRevision,
-            currentRevision: beforeRevision,
-          });
-          continue;
-        }
-
-        plan.push({
-          path: write.path,
-          absPath,
-          bytes,
-          beforeRevision,
-          ...(write.ifMatchRevision ? { ifMatchRevision: write.ifMatchRevision } : {}),
-          ...(write.force ? { force: true } : {}),
-        });
-      } catch (error) {
-        const message = error instanceof ApiError ? error.message : "Invalid write request";
-        const code = error instanceof ApiError ? error.code : "invalid_payload";
-        items.push({ ok: false, path: write.path, code, message });
-      }
-    }
-
-    if (plan.length) {
-      await requireApproval(ctx, {
-        workspaceId: workspace.id,
-        action: "workspace.files.session.write",
-        summary: `Write ${plan.length} file(s) via file session`,
-        paths: plan.map((item) => item.absPath),
-      });
-    }
-
-    for (const entry of plan) {
-      try {
-        const before = (await exists(entry.absPath)) ? await stat(entry.absPath) : null;
-        const currentRevision = before ? fileRevision(before) : null;
-        if (!entry.force && entry.ifMatchRevision && currentRevision !== entry.ifMatchRevision) {
-          items.push({
-            ok: false,
-            path: entry.path,
-            code: "conflict",
-            message: "File changed before write could be applied",
-            expectedRevision: entry.ifMatchRevision,
-            currentRevision,
-          });
-          continue;
-        }
-
-        await ensureDir(dirname(entry.absPath));
-        const tmp = `${entry.absPath}.tmp-${shortId()}`;
-        await writeFile(tmp, entry.bytes);
-        await rename(tmp, entry.absPath);
-        const after = await stat(entry.absPath);
-        const revision = fileRevision(after);
-
-        recordWorkspaceFileEvent(workspace.id, { type: "write", path: entry.path, revision });
-
-        await recordAudit(workspace.path, {
-          id: shortId(),
-          workspaceId: workspace.id,
-          actor: ctx.actor ?? { type: "remote" },
-          action: "workspace.files.session.write",
-          target: entry.absPath,
-          summary: `Wrote ${entry.path} via file session`,
-          timestamp: Date.now(),
-        });
-
-        items.push({
-          ok: true,
-          path: entry.path,
-          bytes: entry.bytes.byteLength,
-          updatedAt: after.mtimeMs,
-          revision,
-          previousRevision: entry.beforeRevision,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Failed to write file";
-        items.push({ ok: false, path: entry.path, code: "write_failed", message });
-      }
-    }
-
-    const events = fileSessions.listWorkspaceEvents(workspace.id, Number.MAX_SAFE_INTEGER);
-    return jsonResponse({ items, cursor: events.cursor });
   });
 
   addRoute(routes, "POST", "/files/sessions/:sessionId/ops", "client", async (ctx) => {
@@ -1027,13 +1073,13 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
 
   addRoute(routes, "GET", "/workspace/:id/files/content", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
-    const requested = (ctx.url.searchParams.get("path") ?? "").trim();
+    const requested = ctx.url.searchParams.get("path") ?? "";
     const relativePath = normalizeWorkspaceRelativePath(requested, { allowSubdirs: true });
     if (!isSupportedWorkspaceTextFilePath(relativePath)) {
       throw new ApiError(400, "invalid_path", "Only supported text artifact files can be read inline");
     }
 
-    const absPath = resolveSafeChildPath(workspace.path, relativePath);
+    const absPath = await resolveConversationFilePath(workspace, relativePath, ctx.url.searchParams.get("session"), ctx.url.searchParams.get("fileScope"));
     if (!(await exists(absPath))) {
       throw new ApiError(404, "file_not_found", "File not found");
     }
@@ -1053,7 +1099,7 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
 
   addRoute(routes, "GET", "/workspace/:id/files/stat", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
-    const requested = (ctx.url.searchParams.get("path") ?? "").trim();
+    const requested = ctx.url.searchParams.get("path") ?? "";
     const relativePath = normalizeWorkspaceRelativePath(requested, { allowSubdirs: true });
     const absPath = resolveSafeChildPath(workspace.path, relativePath);
     if (!(await exists(absPath))) {
@@ -1072,9 +1118,9 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
 
   addRoute(routes, "GET", "/workspace/:id/files/raw", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
-    const requested = (ctx.url.searchParams.get("path") ?? "").trim();
+    const requested = ctx.url.searchParams.get("path") ?? "";
     const relativePath = normalizeWorkspaceRelativePath(requested, { allowSubdirs: true });
-    const absPath = resolveSafeChildPath(workspace.path, relativePath);
+    const absPath = await resolveConversationFilePath(workspace, relativePath, ctx.url.searchParams.get("session"), ctx.url.searchParams.get("fileScope"));
     if (!(await exists(absPath))) {
       throw new ApiError(404, "file_not_found", "File not found");
     }
@@ -1086,7 +1132,7 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     const headers = new Headers();
     headers.set("Content-Type", contentTypeForPath(relativePath));
     headers.set("Content-Length", String(info.size));
-    headers.set("Content-Disposition", `inline; filename="${basename(relativePath)}"`);
+    headers.set("Content-Disposition", contentDisposition("inline", basename(relativePath)));
     const stream = Readable.toWeb(createReadStream(absPath)) as unknown as ReadableStream;
     return new Response(stream, { status: 200, headers });
   });
@@ -1116,7 +1162,7 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
     const baseUpdatedAt =
       typeof baseUpdatedAtRaw === "number" && Number.isFinite(baseUpdatedAtRaw) ? baseUpdatedAtRaw : null;
     const force = body.force === true;
-    const absPath = resolveSafeChildPath(workspace.path, relativePath);
+    const absPath = await resolveConversationFilePath(workspace, relativePath, body.sessionId, body.fileScope);
     const before = (await exists(absPath)) ? await stat(absPath) : null;
     if (before && !before.isFile()) {
       throw new ApiError(400, "invalid_path", "Path must point to a file");
@@ -1179,7 +1225,7 @@ export function registerFileRoutes(options: RegisterFileRoutesOptions): void {
       typeof baseUpdatedAtRaw === "number" && Number.isFinite(baseUpdatedAtRaw) ? baseUpdatedAtRaw : null;
     const force = body.force === true;
 
-    const absPath = resolveSafeChildPath(workspace.path, relativePath);
+    const absPath = await resolveConversationFilePath(workspace, relativePath, body.sessionId, body.fileScope);
 
     const before = (await exists(absPath)) ? await stat(absPath) : null;
     if (before && !before.isFile()) {

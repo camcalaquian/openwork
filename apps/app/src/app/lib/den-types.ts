@@ -1,7 +1,3 @@
-// Den wire types shared across module boundaries (den.ts, den-session-events,
-// openwork-server, desktop cloud sync). Extracted from den.ts so that modules
-// needing only the shapes do not import the 2k-line client implementation —
-// den.ts re-exports everything here, so existing imports keep working.
 import type {
   OpenWorkExtensionManifest,
   OpenWorkExtensionSourceFormat,
@@ -30,7 +26,8 @@ export type DenPluginConfigObjectType =
   | "mcp"
   | "hook"
   | "context"
-  | "custom";
+  | "custom"
+  | "workflow";
 
 export type DenPluginConfigObjectVersion = {
   id: string;
@@ -94,7 +91,6 @@ export type DenOrgPlugin = {
   memberCount: number;
   updatedAt: string | null;
   componentCounts: Record<string, number>;
-  /** Preferred Den surface: plugins are normalized into OpenWork extensions. */
   extension?: DenOrgExtensionProjection | null;
   cloudReadiness?: DenPluginCloudReadiness;
 };
@@ -111,7 +107,6 @@ export type DenOrgMarketplace = {
 export type DenOrgPluginResolved = {
   plugin: DenOrgPlugin;
   memberships: DenPluginMembership[];
-  /** Future Den extension manifest; absent while Claude plugin imports are resource-only. */
   extension?: DenOrgExtensionProjection | null;
 };
 
@@ -120,6 +115,12 @@ export type DenAssignedMarketplaceCapability = {
   marketplaceId: string | null;
   objectType: DenPluginConfigObjectType;
   pluginId: string;
+};
+
+export type DenMeLibraryPlugin = {
+  id: string;
+  name: string;
+  description: string | null;
 };
 
 export type DenResourceSnapshotConfigItem = {

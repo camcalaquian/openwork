@@ -1,5 +1,7 @@
 "use client";
 
+import { detectPlatform, type DetectedPlatform } from "@openwork/ui/react";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
   getDesktopHandoffGrant,
@@ -7,14 +9,12 @@ import {
   rememberDesktopHandoffGrant,
 } from "../_lib/desktop-handoff";
 import { getErrorMessage, requestJson } from "../_lib/den-flow";
-import { createOrganizationInstallLink } from "../_lib/install-link-data";
+import { getInstallConfigErrorMessage } from "../_lib/install-errors";
+import { detectedInstallPlatform, downloadCtaLabel, installDownloadHref } from "../_lib/install-download";
 import { isMobileUserAgent } from "../_lib/platform";
 import { useDesktopHandoffStatus } from "../_lib/use-desktop-handoff-status";
-import { OnboardingCard } from "./onboarding-card";
-import { OnboardingShell } from "./onboarding-shell";
-import { OrganizationBrandIdentity, type OrganizationBrand } from "./organization-brand-identity";
-
-const OPENWORK_DOWNLOAD_URL = "https://openworklabs.com/download";
+import { JoinAlert, JoinFrame, JoinHeading, JoinPrimaryButton, JoinQuietButton, JoinText } from "./join-frame";
+import type { OrganizationBrand } from "./organization-brand-identity";
 
 function ReturnToOpenWorkStatus({
   openworkUrl,
@@ -72,7 +72,6 @@ function ReturnToOpenWorkStatus({
 }
 
 type JoinOrgSuccessProps = {
-  organizationId: string;
   organizationName: string;
   brand: OrganizationBrand;
   desktopAuthRequested: boolean;
@@ -81,7 +80,6 @@ type JoinOrgSuccessProps = {
 };
 
 export function JoinOrgSuccess({
-  organizationId,
   organizationName,
   brand,
   desktopAuthRequested,
@@ -89,6 +87,8 @@ export function JoinOrgSuccess({
   onContinueInBrowser,
 }: JoinOrgSuccessProps) {
   const [isMobile, setIsMobile] = useState<boolean | null>(null);
+  const [detected, setDetected] = useState<DetectedPlatform | null>(null);
+  const [platformReady, setPlatformReady] = useState(false);
   const [installBusy, setInstallBusy] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
   const [emailSent, setEmailSent] = useState(false);
@@ -96,17 +96,56 @@ export function JoinOrgSuccess({
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [desktopOpenworkUrl, setDesktopOpenworkUrl] = useState<string | null>(null);
   const [desktopGrant, setDesktopGrant] = useState<string | null>(null);
+  const [downloadHref, setDownloadHref] = useState<string | null>(null);
 
   useEffect(() => {
     setIsMobile(isMobileUserAgent());
+    let cancelled = false;
+    void detectPlatform()
+      .then((platform) => {
+        if (cancelled) {
+          return;
+        }
+        setDetected(platform ?? { os: "macos", arch: "arm64", osVersion: null, source: "ua" });
+        setPlatformReady(true);
+      })
+      .catch(() => {
+        if (cancelled) {
+          return;
+        }
+        setDetected({ os: "macos", arch: "arm64", osVersion: null, source: "ua" });
+        setPlatformReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  function startInstallerDownload(href: string) {
+    const link = document.createElement("a");
+    link.href = href;
+    link.rel = "noopener noreferrer";
+    link.target = "_blank";
+    link.setAttribute("data-testid", "join-org-download-link");
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
 
   async function handleGetApp() {
     setInstallBusy(true);
     setActionError(null);
 
     try {
-      window.location.assign(await createOrganizationInstallLink(organizationId, false));
+      const { response, payload } = await requestJson("/v1/me/install-config", { method: "GET" }, 12000);
+      if (!response.ok) {
+        throw new Error(getInstallConfigErrorMessage(payload, response.status));
+      }
+
+      const platform = detectedInstallPlatform(detected) ?? "mac-arm64";
+      const href = installDownloadHref(platform);
+      setDownloadHref(href);
+      startInstallerDownload(href);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not prepare your download.");
     } finally {
@@ -166,94 +205,64 @@ export function JoinOrgSuccess({
   }
 
   return (
-    <OnboardingShell state="joined" width="wide">
-      <section data-testid="join-org-success">
-        <OnboardingCard organization={{ name: organizationName, brand }}>
-          <div className="grid gap-3">
-            <h1 className="m-0 grid max-w-full gap-1 text-[30px] font-semibold leading-[38px] tracking-[-0.03em] text-slate-950 sm:text-[38px] sm:leading-[46px]">
-              <span>You&apos;re in, welcome to</span>
-              {/* No horizontal gap: the possessive must hug the org identity
-                  ("Acme Robotics's OpenWork", not "Acme Robotics 's"). */}
-              <span className="flex min-w-0 flex-wrap items-center gap-y-1">
-                <OrganizationBrandIdentity organizationName={organizationName} brand={brand} />
-                <span className="whitespace-nowrap">&apos;s {brand.appName}</span>
-              </span>
-            </h1>
-            <p className="m-0 max-w-2xl text-[15px] leading-[23px] text-slate-600">
-              {desktopAuthRequested
+    <JoinFrame state="joined" organization={{ name: organizationName, brand }} testId="join-org-success">
+            <JoinHeading
+              title={`You're in. Welcome to ${organizationName}.`}
+              copy={desktopAuthRequested
                 ? "Your team setup is ready. Return to OpenWork to continue where you left off."
-                : "The desktop app is where OpenWork runs on your computer and puts your team's setup to work."}
-            </p>
-          </div>
+                : `Get the desktop app to start working with ${organizationName}'s setup.`}
+            />
 
           {isMobile === null ? (
-            <p className="m-0 text-sm text-slate-500">Preparing your next step...</p>
+            <JoinText muted>Preparing your next step...</JoinText>
           ) : isMobile ? (
             <div className="grid gap-3">
-              <div className="grid gap-2 rounded-2xl bg-slate-50 p-4" data-testid="join-org-mobile-note">
+              <div className="grid gap-2 rounded-lg bg-[#fafafa] p-3.5" data-testid="join-org-mobile-note">
                 <p className="m-0 text-sm font-medium text-slate-950">OpenWork runs on your computer.</p>
                 <p className="m-0 text-sm leading-6 text-slate-600">
                   Email the install link to yourself and continue when you&apos;re back at your desk.
                 </p>
               </div>
-              <button
-                type="button"
-                className="den-button-primary min-h-12 w-full"
-                onClick={() => void handleEmailDownload()}
-                disabled={emailBusy || emailSent}
-                data-testid="join-org-email-download"
-              >
-                {emailBusy ? "Sending..." : emailSent ? "Sent" : "Email me the download link"}
-              </button>
-              {emailSent ? <div className="den-notice is-info">Sent — check your inbox when you&apos;re back at your desk.</div> : null}
+              <JoinPrimaryButton onClick={() => void handleEmailDownload()} disabled={emailBusy || emailSent} testId="join-org-email-download">
+{emailBusy ? "Sending..." : emailSent ? "Sent" : "Email me the download link"}
+</JoinPrimaryButton>
+              {emailSent ? <JoinText muted>Sent. Check your inbox when you&apos;re back at your desk.</JoinText> : null}
             </div>
           ) : desktopAuthRequested ? (
             desktopOpenworkUrl ? (
               <ReturnToOpenWorkStatus openworkUrl={desktopOpenworkUrl} grant={desktopGrant} organizationName={organizationName} />
             ) : (
-              <button
-                type="button"
-                className="den-button-primary min-h-12 w-full"
-                onClick={() => void handleReturnToOpenWork()}
-                disabled={handoffBusy}
-                data-testid="join-org-return-openwork"
-              >
-                {handoffBusy ? "Returning to OpenWork..." : "Return to OpenWork"}
-              </button>
+              <JoinPrimaryButton onClick={() => void handleReturnToOpenWork()} disabled={handoffBusy} testId="join-org-return-openwork">
+{handoffBusy ? "Returning to OpenWork..." : "Return to OpenWork"}
+</JoinPrimaryButton>
             )
+          ) : !platformReady ? (
+            <JoinText muted>Preparing your next step...</JoinText>
           ) : (
-            <button
-              type="button"
-              className="den-button-primary min-h-12 w-full"
-              onClick={() => void handleGetApp()}
-              disabled={installBusy}
-              data-testid="join-org-get-app"
-            >
-              {installBusy ? "Preparing your download..." : "Get the desktop app"}
-            </button>
+            <div className="grid gap-3">
+              <JoinPrimaryButton onClick={() => void handleGetApp()} disabled={installBusy} testId="join-org-get-app" downloadHref={downloadHref ?? undefined}>
+{installBusy ? "Preparing your download..." : downloadCtaLabel(detected?.os ?? null)}
+</JoinPrimaryButton>
+              <JoinQuietButton onClick={() => void handleReturnToOpenWork()} disabled={handoffBusy} testId="join-org-open-app">
+{handoffBusy ? "Opening OpenWork..." : "Already have OpenWork? Open it."}
+</JoinQuietButton>
+            </div>
           )}
 
-          <button
-            type="button"
-            className="min-h-12 w-full rounded-full px-3 text-sm font-medium text-slate-500 underline-offset-4 hover:text-slate-950 hover:underline"
-            onClick={onContinueInBrowser}
-            data-testid="join-org-continue-browser"
-          >
-            Continue in the browser
-          </button>
+          <JoinQuietButton onClick={onContinueInBrowser} testId="join-org-continue-browser">
+Continue in the browser
+</JoinQuietButton>
 
           {actionError ? (
             <div className="grid gap-3">
-              <div className="den-notice is-error">{actionError}</div>
+              <JoinAlert>{actionError}</JoinAlert>
               {desktopAuthRequested ? null : (
-                <a href={OPENWORK_DOWNLOAD_URL} className="den-button-secondary min-h-12 w-full">
-                  Open the public download page
-                </a>
+                <Link href="/install" className="den-button-secondary min-h-12 w-full">
+                  Open the download page
+                </Link>
               )}
             </div>
           ) : null}
-        </OnboardingCard>
-      </section>
-    </OnboardingShell>
+    </JoinFrame>
   );
 }

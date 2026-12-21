@@ -1,35 +1,16 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { infiniteQueryOptions, queryOptions, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { mcpAppProjectionSchema } from "@openwork/types/mcp-app";
+import { parseSkillMarkdown } from "@openwork-ee/utils";
 import { getErrorMessage, getRequestError, requestJson } from "../../_lib/den-flow";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 import {
   type ConnectedIntegration,
   integrationQueryKeys,
 } from "./integration-data";
-
-/**
- * Plugin primitives — mirror OpenCode / Claude Code's plugin surface:
- *
- *  A plugin is a *bundle* of reusable pieces that extend an agent runtime:
- *   - skills      natural-language playbooks/instructions agents can load on demand
- *   - hooks       lifecycle callbacks (PreToolUse / PostToolUse / SessionStart, etc.)
- *   - mcps        Model Context Protocol servers that expose external tools/resources
- *   - agents      custom sub-agents with their own system prompt and tool set
- *   - commands    slash-commands that shortcut common workflows
- *
- * This file models the frontend shape only. Mock data is served through
- * React Query so we can swap the queryFn for a real API call later without
- * touching any consumers.
- *
- * Gating: the catalog is empty until the user has connected at least one
- * integration (GitHub or Bitbucket) on the Integrations page. The queryFn
- * reads the integrations cache and derives which plugins are visible from
- * the set of connected repositories. Integration mutations invalidate
- * `["plugins"]`, so connections and disconnections propagate automatically.
- */
-
-// ── Primitive types ────────────────────────────────────────────────────────
+import { parsePluginAccessGrants, pluginAccessQueryKeys } from "./plugin-access-data";
+import { isSourceManagedSkill } from "./skill-preview-model";
 
 export type PluginCategory =
   | "integrations"
@@ -42,6 +23,8 @@ export type PluginSkill = {
   id: string;
   name: string;
   description: string;
+  body?: string;
+  synced?: boolean;
 };
 
 export type PluginHookEvent =
@@ -64,6 +47,7 @@ export type PluginMcpTransport = "stdio" | "http" | "sse";
 
 export type PluginMcp = {
   configObjectId?: string;
+  connectionId?: string | null;
   id: string;
   name: string;
   description: string;
@@ -83,6 +67,31 @@ export type PluginCommand = {
   id: string;
   name: string;
   description: string;
+};
+
+export type PluginWorkflow = {
+  id: string;
+  name: string;
+  description: string;
+  versionId: string | null;
+  inputSchema: Record<string, unknown> | null;
+  outputSchema: Record<string, unknown> | null;
+  requiredCapabilityCount: number;
+};
+
+export type PluginAuthoredApp = {
+  id: string;
+  name: string;
+  description: string;
+  revisionId: string;
+};
+
+export type PluginRemoteMcpApp = {
+  id: string;
+  name: string;
+  description: string;
+  version: string | null;
+  sourceUrl: string | null;
 };
 
 export type PluginSource =
@@ -105,6 +114,7 @@ export type DenPlugin = {
   category: PluginCategory;
   installed: boolean;
   source: PluginSource;
+  sourceRepositoryUrl?: string | null;
   status?: "active" | "archived";
   marketplaces?: PluginMarketplaceRef[];
   skills: PluginSkill[];
@@ -112,19 +122,14 @@ export type DenPlugin = {
   mcps: PluginMcp[];
   agents: PluginAgent[];
   commands: PluginCommand[];
+  workflows: PluginWorkflow[];
+  apps: PluginRemoteMcpApp[];
+  authoredApps: PluginAuthoredApp[];
   createdAt: string;
   createdByOrgMembershipId: string | null;
   updatedAt: string;
-  /**
-   * Opt-in gating: which connected integration provider exposes this plugin.
-   * - "any"      → visible once ANY integration is connected (e.g. marketplace output styles)
-   * - "github"   → only visible after a GitHub account is connected
-   * - "bitbucket"→ only visible after a Bitbucket account is connected
-   */
   requiresProvider: "any" | "github" | "bitbucket";
 };
-
-// ── Display helpers ────────────────────────────────────────────────────────
 
 export function getPluginCategoryLabel(category: PluginCategory): string {
   switch (category) {
@@ -140,7 +145,6 @@ export function getPluginCategoryLabel(category: PluginCategory): string {
       return "Infrastructure";
   }
 }
-
 export function formatPluginTimestamp(value: string | null): string {
   if (!value) {
     return "Recently updated";
@@ -160,16 +164,27 @@ export function formatPluginTimestamp(value: string | null): string {
 
 export function getPluginComponentCount(plugin: DenPlugin): number {
   return (
+    plugin.apps.length +
+    plugin.authoredApps.length +
     plugin.skills.length +
     plugin.hooks.length +
     plugin.mcps.length +
     plugin.agents.length +
     plugin.commands.length
+    + plugin.workflows.length
   );
 }
 
 export function getPluginPartsSummary(plugin: DenPlugin): string {
   const parts: string[] = [];
+  const artifactCount = plugin.authoredApps.length;
+  if (artifactCount > 0) {
+    parts.push(`${artifactCount} ${artifactCount === 1 ? "Artifact" : "Artifacts"}`);
+  }
+  const appCount = plugin.apps.length;
+  if (appCount > 0) {
+    parts.push(`${appCount} ${appCount === 1 ? "MCP App" : "MCP Apps"}`);
+  }
   if (plugin.skills.length > 0) {
     parts.push(`${plugin.skills.length} ${plugin.skills.length === 1 ? "Skill" : "Skills"}`);
   }
@@ -185,13 +200,11 @@ export function getPluginPartsSummary(plugin: DenPlugin): string {
   if (plugin.commands.length > 0) {
     parts.push(`${plugin.commands.length} ${plugin.commands.length === 1 ? "Command" : "Commands"}`);
   }
+  if (plugin.workflows.length > 0) {
+    parts.push(`${plugin.workflows.length} ${plugin.workflows.length === 1 ? "Workflow" : "Workflows"}`);
+  }
   return parts.length > 0 ? parts.join(" · ") : "Empty bundle";
 }
-
-// ── Mock data ──────────────────────────────────────────────────────────────
-//
-// These are shaped to mirror real marketplaces (Anthropic's official catalog,
-// internal team bundles, etc.) so the UI exercises realistic content.
 
 const MOCK_PLUGINS: DenPlugin[] = [
   {
@@ -236,6 +249,9 @@ const MOCK_PLUGINS: DenPlugin[] = [
     commands: [
       { id: "cmd_gh_pr", name: "/gh:pr", description: "Create a pull request from the current branch." },
     ],
+    workflows: [],
+    apps: [],
+    authoredApps: [],
     createdAt: "2026-04-10T12:00:00Z",
     createdByOrgMembershipId: null,
     updatedAt: "2026-04-10T12:00:00Z",
@@ -264,6 +280,9 @@ const MOCK_PLUGINS: DenPlugin[] = [
       { id: "cmd_cc_push", name: "/push", description: "Push current branch and track upstream." },
       { id: "cmd_cc_pr", name: "/pr", description: "Open a pull request." },
     ],
+    workflows: [],
+    apps: [],
+    authoredApps: [],
     createdAt: "2026-04-07T09:00:00Z",
     createdByOrgMembershipId: null,
     updatedAt: "2026-04-07T09:00:00Z",
@@ -300,6 +319,9 @@ const MOCK_PLUGINS: DenPlugin[] = [
     ],
     agents: [],
     commands: [],
+    workflows: [],
+    apps: [],
+    authoredApps: [],
     createdAt: "2026-03-28T16:45:00Z",
     createdByOrgMembershipId: null,
     updatedAt: "2026-03-28T16:45:00Z",
@@ -335,6 +357,9 @@ const MOCK_PLUGINS: DenPlugin[] = [
     commands: [
       { id: "cmd_lin_new", name: "/linear:new", description: "File a new issue from the current context." },
     ],
+    workflows: [],
+    apps: [],
+    authoredApps: [],
     createdAt: "2026-04-02T18:12:00Z",
     createdByOrgMembershipId: null,
     updatedAt: "2026-04-02T18:12:00Z",
@@ -370,6 +395,9 @@ const MOCK_PLUGINS: DenPlugin[] = [
     commands: [
       { id: "cmd_ow_release", name: "/release", description: "Run the standardized release workflow." },
     ],
+    workflows: [],
+    apps: [],
+    authoredApps: [],
     createdAt: "2026-04-14T08:30:00Z",
     createdByOrgMembershipId: null,
     updatedAt: "2026-04-14T08:30:00Z",
@@ -401,6 +429,9 @@ const MOCK_PLUGINS: DenPlugin[] = [
     ],
     agents: [],
     commands: [],
+    workflows: [],
+    apps: [],
+    authoredApps: [],
     createdAt: "2026-03-20T11:00:00Z",
     createdByOrgMembershipId: null,
     updatedAt: "2026-03-20T11:00:00Z",
@@ -429,6 +460,9 @@ const MOCK_PLUGINS: DenPlugin[] = [
     mcps: [],
     agents: [],
     commands: [],
+    workflows: [],
+    apps: [],
+    authoredApps: [],
     createdAt: "2026-03-12T14:22:00Z",
     createdByOrgMembershipId: null,
     updatedAt: "2026-03-12T14:22:00Z",
@@ -454,14 +488,10 @@ function filterByConnectedProviders(
   });
 }
 
-// ── Query hooks ────────────────────────────────────────────────────────────
-//
-// Keep the surface identical to what a real API-backed version would return,
-// so swapping `queryFn` for `requestJson(...)` later is a one-line change.
-
 export const pluginQueryKeys = {
   all: ["plugins"] as const,
   list: () => [...pluginQueryKeys.all, "list"] as const,
+  summaries: () => [...pluginQueryKeys.list(), "summaries"] as const,
   detail: (id: string) => [...pluginQueryKeys.all, "detail", id] as const,
 };
 
@@ -487,7 +517,16 @@ function pluginMcpTransport(config: Record<string, unknown>): PluginMcpTransport
   return asString(config.url) ? "http" : "stdio";
 }
 
+function isFileDerivedMcpTitle(title: string, currentRelativePath: string | null | undefined) {
+  const normalized = title.trim().toLowerCase();
+  if (normalized === ".mcp" || normalized === "mcp") return true;
+  const fileName = currentRelativePath?.split("/").filter(Boolean).at(-1);
+  if (!fileName) return false;
+  return normalized === fileName.replace(/\.[^.]+$/, "").toLowerCase();
+}
+
 export function pluginMcpEntries(item: {
+  currentRelativePath?: string | null;
   description: string;
   id: string;
   normalizedPayload: Record<string, unknown> | null;
@@ -502,12 +541,15 @@ export function pluginMcpEntries(item: {
   const servers = entries.length > 0
     ? entries
     : [[item.title, payload] satisfies [string, Record<string, unknown>]];
+  const useTitle = servers.length === 1 && !isFileDerivedMcpTitle(item.title, item.currentRelativePath);
+  const description = /^"?(mcpServers|mcp)"?\s*:\s*\{?$/.test(item.description.trim()) ? "" : item.description;
 
   return servers.map(([serverName, config], index) => ({
     configObjectId: item.id,
-    description: item.description,
+    connectionId: asString(config.externalMcpConnectionId),
+    description,
     id: servers.length === 1 ? item.id : `${item.id}:${index}`,
-    name: servers.length === 1 ? item.title : serverName,
+    name: useTitle ? item.title : serverName,
     serverName,
     toolCount: typeof config.toolCount === "number" ? config.toolCount : 0,
     transport: pluginMcpTransport(config),
@@ -523,10 +565,11 @@ function parseMembershipConfigObject(entry: unknown) {
   const configObject = entry.configObject;
   const id = asString(configObject.id);
   const title = asString(configObject.title);
-  const description = asString(configObject.description) ?? "Imported from a connected repository.";
+  const description = asString(configObject.description) ?? "";
   const objectType = asString(configObject.objectType);
   const currentRelativePath = asString(configObject.currentRelativePath);
   const latestVersion = isRecord(configObject.latestVersion) ? configObject.latestVersion : null;
+  const latestVersionId = latestVersion ? asString(latestVersion.id) : null;
   const normalizedPayload = latestVersion && isRecord(latestVersion.normalizedPayloadJson)
     ? latestVersion.normalizedPayloadJson
     : null;
@@ -539,17 +582,36 @@ function parseMembershipConfigObject(entry: unknown) {
     currentRelativePath,
     description,
     id,
+    latestVersionId,
+    rawSourceText: latestVersion ? asString(latestVersion.rawSourceText) : null,
     normalizedPayload,
     objectType,
+    synced: isSourceManagedSkill(configObject.sourceMode, configObject.connectorInstanceId),
     title,
   };
 }
 
-function derivePluginCategory(input: { agents: PluginAgent[]; commands: PluginCommand[]; hooks: PluginHook[]; mcps: PluginMcp[]; skills: PluginSkill[] }): PluginCategory {
+export function parsePluginAuthoredApps(payload: unknown): PluginAuthoredApp[] {
+  if (!isRecord(payload) || !Array.isArray(payload.items)) return [];
+  return payload.items.flatMap((entry): PluginAuthoredApp[] => {
+    const item = parseMembershipConfigObject(entry);
+    if (!item || item.objectType !== "app") return [];
+    const app = mcpAppProjectionSchema.strip().safeParse(item.normalizedPayload);
+    if (!app.success || app.data.appId !== item.id || app.data.revisionId !== item.latestVersionId) return [];
+    return [{
+      id: app.data.appId,
+      name: app.data.title,
+      description: app.data.description ?? "",
+      revisionId: app.data.revisionId,
+    }];
+  });
+}
+
+function derivePluginCategory(input: { agents: PluginAgent[]; apps: PluginRemoteMcpApp[]; authoredApps: PluginAuthoredApp[]; commands: PluginCommand[]; hooks: PluginHook[]; mcps: PluginMcp[]; skills: PluginSkill[]; workflows: PluginWorkflow[] }): PluginCategory {
   if (input.mcps.length > 0 || input.hooks.length > 0) {
     return "integrations";
   }
-  if (input.agents.length > 0 || input.commands.length > 0 || input.skills.length > 0) {
+  if (input.agents.length > 0 || input.apps.length > 0 || input.authoredApps.length > 0 || input.commands.length > 0 || input.workflows.length > 0 || input.skills.length > 0) {
     return "workflows";
   }
   return "output-styles";
@@ -570,43 +632,73 @@ function parsePluginHookEvent(value: string | null): PluginHookEvent {
   }
 }
 
+function requestPluginContents(id: string) {
+  return requestJson(`/v1/plugins/${encodeURIComponent(id)}/resolved`, { method: "GET" }, 15000);
+}
+
+function pluginContentsPayload({ response, payload }: Awaited<ReturnType<typeof requestPluginContents>>) {
+  if (!response.ok) {
+    throw new Error(getErrorMessage(payload, `Failed to load plugin contents (${response.status}).`));
+  }
+  return payload;
+}
+
 async function fetchResolvedPlugin(id: string): Promise<DenPlugin | null> {
   const [pluginResult, membershipsResult] = await Promise.all([
     requestJson(`/v1/plugins/${encodeURIComponent(id)}`, { method: "GET" }, 15000),
-    requestJson(`/v1/plugins/${encodeURIComponent(id)}/resolved`, { method: "GET" }, 15000),
+    requestPluginContents(id),
   ]);
 
   if (!pluginResult.response.ok) {
     throw new Error(getErrorMessage(pluginResult.payload, `Failed to load plugin (${pluginResult.response.status}).`));
   }
-  if (!membershipsResult.response.ok) {
-    throw new Error(getErrorMessage(membershipsResult.payload, `Failed to load plugin contents (${membershipsResult.response.status}).`));
-  }
+  const contents = pluginContentsPayload(membershipsResult);
 
   const pluginItem = isRecord(pluginResult.payload) && isRecord(pluginResult.payload.item) ? pluginResult.payload.item : null;
-  if (!pluginItem) {
-    return null;
-  }
+  return pluginItem ? buildDenPlugin(pluginItem, contents) : null;
+}
 
+function buildDenPlugin(pluginItem: Record<string, unknown>, contents: unknown): DenPlugin | null {
   const pluginId = asString(pluginItem.id);
   const name = asString(pluginItem.name);
   if (!pluginId || !name) {
     return null;
   }
 
-  const membershipItems = isRecord(membershipsResult.payload) && Array.isArray(membershipsResult.payload.items)
-    ? membershipsResult.payload.items.map(parseMembershipConfigObject).filter((value): value is NonNullable<typeof value> => Boolean(value))
+  const membershipItems = isRecord(contents) && Array.isArray(contents.items)
+    ? contents.items.map(parseMembershipConfigObject).filter((value): value is NonNullable<typeof value> => Boolean(value))
     : [];
 
   const skills = membershipItems
     .filter((item) => item.objectType === "skill")
-    .map((item) => ({ id: item.id, name: item.title, description: item.description } satisfies PluginSkill));
+    .map((item) => ({
+      id: item.id,
+      name: item.title,
+      description: item.description,
+      body: item.rawSourceText ? parseSkillMarkdown(item.rawSourceText).body.trim() : "",
+      synced: item.synced,
+    } satisfies PluginSkill));
   const agents = membershipItems
     .filter((item) => item.objectType === "agent")
     .map((item) => ({ id: item.id, name: item.title, description: item.description } satisfies PluginAgent));
   const commands = membershipItems
     .filter((item) => item.objectType === "command")
     .map((item) => ({ id: item.id, name: item.currentRelativePath?.split("/").pop()?.replace(/\.md$/i, "") ?? item.title, description: item.description } satisfies PluginCommand));
+  const workflows = membershipItems
+    .filter((item) => item.objectType === "workflow")
+    .map((item) => ({
+      id: item.id,
+      name: item.title,
+      description: item.description,
+      versionId: item.latestVersionId,
+      inputSchema: isRecord(item.normalizedPayload?.inputSchema) ? item.normalizedPayload.inputSchema : null,
+      outputSchema: isRecord(item.normalizedPayload?.outputSchema) ? item.normalizedPayload.outputSchema : null,
+      requiredCapabilityCount: Array.isArray(item.normalizedPayload?.requiredCapabilities)
+        ? item.normalizedPayload.requiredCapabilities.length
+        : 0,
+    } satisfies PluginWorkflow));
+  const apps: PluginRemoteMcpApp[] = [];
+  const authoredApps = parsePluginAuthoredApps(contents);
   const hooks = membershipItems
     .filter((item) => item.objectType === "hook")
     .map((item) => ({
@@ -617,7 +709,7 @@ async function fetchResolvedPlugin(id: string): Promise<DenPlugin | null> {
     } satisfies PluginHook));
   const mcps = membershipItems
     .filter((item) => item.objectType === "mcp")
-    .flatMap(pluginMcpEntries);
+    .flatMap((item) => pluginMcpEntries(item));
 
   const marketplaces = Array.isArray(pluginItem.marketplaces)
     ? pluginItem.marketplaces.flatMap((entry) => {
@@ -631,12 +723,14 @@ async function fetchResolvedPlugin(id: string): Promise<DenPlugin | null> {
 
   return {
     agents,
+    apps,
+    authoredApps,
     author: "Connected repository",
-    category: derivePluginCategory({ agents, commands, hooks, mcps, skills }),
+    category: derivePluginCategory({ agents, apps, authoredApps, commands, hooks, mcps, skills, workflows }),
     commands,
     createdAt: asString(pluginItem.createdAt) ?? new Date().toISOString(),
     createdByOrgMembershipId: asString(pluginItem.createdByOrgMembershipId),
-    description: asString(pluginItem.description) ?? "Imported from a connected repository.",
+    description: asString(pluginItem.description) ?? "",
     hooks,
     id: pluginId,
     installed: true,
@@ -644,19 +738,50 @@ async function fetchResolvedPlugin(id: string): Promise<DenPlugin | null> {
     mcps,
     name,
     requiresProvider: "github",
+    workflows,
     skills,
     slug: slugifyPluginName(name),
     source: marketplaces[0]
       ? { type: "marketplace", marketplace: marketplaces[0].name }
       : { type: "github", repo: "Connected repository" },
+    sourceRepositoryUrl: asString(pluginItem.sourceRepositoryUrl),
     status: asString(pluginItem.status) === "archived" ? "archived" : "active",
     updatedAt: asString(pluginItem.updatedAt) ?? new Date().toISOString(),
     version: null,
   } satisfies DenPlugin;
 }
 
-export function usePlugins() {
+function listItems(payload: unknown) {
+  return (isRecord(payload) && Array.isArray(payload.items) ? payload.items : []).filter(isRecord);
+}
+
+async function requestPluginsContents(ids: string[]): Promise<Map<string, unknown>> {
+  if (ids.length === 0) return new Map();
+  const { response, payload } = await requestJson(
+    `/v1/resolved-plugins?pluginIds=${ids.map((id) => encodeURIComponent(id)).join(",")}`,
+    { method: "GET" },
+    20000,
+  );
+  if (response.status === 404) {
+    return new Map(await Promise.all(ids.map(async (id) => [id, pluginContentsPayload(await requestPluginContents(id))] as const)));
+  }
+  if (!response.ok) {
+    throw new Error(getErrorMessage(payload, `Failed to load plugin contents (${response.status}).`));
+  }
+  const plugins = isRecord(payload) && isRecord(payload.plugins) ? payload.plugins : {};
+  const failures = isRecord(payload) && isRecord(payload.failures) ? payload.failures : {};
+  return new Map(ids.map((id) => {
+    const failure = failures[id];
+    if (isRecord(failure)) {
+      throw new Error(getErrorMessage(failure, `Failed to load plugin contents (${String(failure.status)}).`));
+    }
+    return [id, plugins[id]];
+  }));
+}
+
+export function usePlugins({ enabled = true }: { enabled?: boolean } = {}) {
   return useQuery({
+    enabled,
     queryKey: pluginQueryKeys.list(),
     queryFn: async () => {
       const { response, payload } = await requestJson("/v1/plugins?status=active&limit=100", { method: "GET" }, 20000);
@@ -664,24 +789,126 @@ export function usePlugins() {
         throw new Error(getErrorMessage(payload, `Failed to load plugins (${response.status}).`));
       }
 
-      const items = isRecord(payload) && Array.isArray(payload.items) ? payload.items : [];
-      const pluginIds = items.flatMap((entry) => {
-        const id = isRecord(entry) ? asString(entry.id) : null;
-        return id ? [id] : [];
+      const items = listItems(payload);
+      const contents = await requestPluginsContents(items.flatMap((item) => asString(item.id) ?? []));
+      return items.flatMap((item) => {
+        const id = asString(item.id);
+        const plugin = id ? buildDenPlugin(item, contents.get(id)) : null;
+        return plugin ? [plugin] : [];
       });
-
-      const plugins = await Promise.all(pluginIds.map((id) => fetchResolvedPlugin(id)));
-      return plugins.filter((plugin): plugin is DenPlugin => Boolean(plugin));
     },
   });
 }
 
-export function usePlugin(id: string) {
-  return useQuery({
+export type DenPluginSummary = Pick<DenPlugin, "id" | "name" | "slug" | "description" | "status" | "createdByOrgMembershipId"> & {
+  accessIncluded: boolean;
+  updatedAt?: string;
+};
+
+function parsePluginSummary(item: Record<string, unknown>): DenPluginSummary | null {
+  const id = asString(item.id);
+  const name = asString(item.name);
+  if (!id || !name) return null;
+  return {
+    accessIncluded: Array.isArray(item.access),
+    updatedAt: asString(item.updatedAt) ?? undefined,
+    createdByOrgMembershipId: asString(item.createdByOrgMembershipId),
+    description: asString(item.description) ?? "",
+    id,
+    name,
+    slug: slugifyPluginName(name),
+    status: asString(item.status) === "archived" ? "archived" : "active",
+  };
+}
+
+export function pluginSummariesQueryOptions() {
+  return queryOptions({
+    queryKey: pluginQueryKeys.summaries(),
+    queryFn: async ({ client }): Promise<DenPluginSummary[]> => {
+      const { response, payload } = await requestJson("/v1/plugins?status=active&limit=100&includeAccess=true", { method: "GET" }, 20000);
+      if (!response.ok) {
+        throw new Error(getErrorMessage(payload, `Failed to load plugins (${response.status}).`));
+      }
+
+      return listItems(payload).flatMap((item) => {
+        const summary = parsePluginSummary(item);
+        if (!summary) return [];
+        if (summary.accessIncluded) {
+          client.setQueryData(pluginAccessQueryKeys.detail(summary.id), parsePluginAccessGrants(item.access));
+        }
+        return [summary];
+      });
+    },
+  });
+}
+
+export function usePluginSummaries({ enabled = true }: { enabled?: boolean } = {}) {
+  return useQuery({ ...pluginSummariesQueryOptions(), enabled });
+}
+
+export function pluginDirectoryParams(filters: { q: string; teamId: string | null; memberId: string | null; ownerId?: string | null }, cursor: string) {
+  const params = new URLSearchParams({ status: "active", limit: "50", includeAccess: "true" });
+  if (!cursor) { params.set("includeTotal", "true"); params.set("includeFacets", "true"); }
+  if (filters.q) params.set("name", filters.q);
+  if (filters.teamId) params.set("teamId", filters.teamId);
+  if (filters.memberId) params.set("memberId", filters.memberId);
+  if (filters.ownerId) params.set("ownerId", filters.ownerId);
+  if (cursor) params.set("cursor", cursor);
+  return params;
+}
+
+export function pluginDirectoryQueryKey(orgId: string | null, viewerId: string | null, filters: { q: string; teamId: string | null; memberId: string | null; ownerId?: string | null }) {
+  return [...pluginQueryKeys.summaries(), "directory", orgId, viewerId, filters.q, filters.teamId, filters.memberId, filters.ownerId ?? null];
+}
+
+function parseDirectoryCounts(value: unknown): Record<string, number> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return Object.fromEntries(value.flatMap((entry) => isRecord(entry) && typeof entry.id === "string" && typeof entry.count === "number" ? [[entry.id, entry.count]] : []));
+}
+
+export function usePluginDirectory(filters: { q: string; teamId: string | null; memberId: string | null; ownerId?: string | null }) {
+  const client = useQueryClient();
+  const { orgId, orgContext } = useOrgDashboard();
+  return useInfiniteQuery(pluginDirectoryOptions(client, orgId, orgContext?.currentMember.id ?? null, filters));
+}
+
+export function pluginDirectoryOptions(client: QueryClient, orgId: string | null, viewerId: string | null, filters: Parameters<typeof pluginDirectoryQueryKey>[2]) {
+  return infiniteQueryOptions({
+    queryKey: pluginDirectoryQueryKey(orgId, viewerId, filters),
+    enabled: Boolean(orgId && viewerId),
+    initialPageParam: "",
+    queryFn: async ({ pageParam, signal }) => {
+      const params = pluginDirectoryParams(filters, pageParam);
+      const { response, payload } = await requestJson(`/v1/plugins?${params}`, { method: "GET", signal }, 20000);
+      if (!response.ok) throw new Error(getErrorMessage(payload, `Failed to load plugins (${response.status}).`));
+      const items = listItems(payload).flatMap((item) => {
+        const summary = parsePluginSummary(item);
+        if (!summary) return [];
+        if (summary.accessIncluded) client.setQueryData(pluginAccessQueryKeys.detail(summary.id), parsePluginAccessGrants(item.access));
+        return [summary];
+      });
+      return {
+        items,
+        nextCursor: isRecord(payload) ? asString(payload.nextCursor) : null,
+        total: isRecord(payload) && typeof payload.total === "number" ? payload.total : null,
+        teamCounts: parseDirectoryCounts(isRecord(payload) ? payload.teamCounts : null),
+        ownerCounts: parseDirectoryCounts(isRecord(payload) ? payload.ownerCounts : null),
+      };
+    },
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+  });
+}
+
+export function pluginDetailQueryOptions(id: string) {
+  return queryOptions({
     queryKey: pluginQueryKeys.detail(id),
     queryFn: async () => fetchResolvedPlugin(id),
     enabled: Boolean(id),
   });
+}
+
+export function usePlugin(id: string) {
+  return useQuery(pluginDetailQueryOptions(id));
 }
 
 export function useUpdatePlugin() {
@@ -733,6 +960,37 @@ export function useArchivePlugin() {
     onSuccess: (pluginId) => {
       queryClient.removeQueries({ queryKey: pluginQueryKeys.detail(pluginId) });
       queryClient.invalidateQueries({ queryKey: pluginQueryKeys.list() });
+    },
+  });
+}
+
+export function useAttachWorkflowToPlugin(pluginId: string) {
+  const queryClient = useQueryClient();
+  const { runReauthableAction } = useOrgDashboard();
+
+  return useMutation({
+    mutationFn: async (workflowId: string) => {
+      await runReauthableAction("attach-workflow-to-plugin", async () => {
+        const { response, payload } = await requestJson(
+          `/v1/plugins/${encodeURIComponent(pluginId)}/config-objects`,
+          {
+            method: "POST",
+            body: JSON.stringify({ configObjectId: workflowId, membershipSource: "manual" }),
+          },
+          15000,
+        );
+        if (!response.ok) {
+          throw getRequestError(payload, response, `Failed to add Workflow (${response.status}).`);
+        }
+      });
+      return workflowId;
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: pluginQueryKeys.detail(pluginId) }),
+        queryClient.invalidateQueries({ queryKey: pluginQueryKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: ["me", "library"] }),
+      ]);
     },
   });
 }

@@ -32,15 +32,6 @@ export interface QuestionMetadata extends ToolMetadata {
   answers: string[][];
 }
 
-export interface EnvVarRequestInput {
-  key: string;
-  label?: string;
-  description?: string;
-  placeholder?: string;
-  helpUrl?: string;
-  followUpPrompt?: string;
-}
-
 export interface BashInput {
   command: string;
   timeout?: number;
@@ -233,7 +224,8 @@ export interface RepoOverviewMetadata extends ToolMetadata {
 }
 
 export interface SkillInput {
-  name: string;
+  id?: string;
+  name?: string;
 }
 
 export interface SkillMetadata extends ToolMetadata {
@@ -300,6 +292,18 @@ type BuiltInDynamicToolPart<ToolName extends string, Input, Output = string> =
       }
   );
 
+export function sandboxToolRenderer(name: string) {
+  switch (name) {
+    case "sandbox_shell": return "bash";
+    case "sandbox_read": return "read";
+    case "sandbox_write": return "write";
+    case "sandbox_edit": return "edit";
+    case "sandbox_glob": return "glob";
+    case "sandbox_grep": return "grep";
+    default: return name;
+  }
+}
+
 export type BashToolPart = BuiltInDynamicToolPart<"bash", BashInput>;
 
 export function isBashToolPart(part: ToolUIPart | DynamicToolUIPart): part is BashToolPart {
@@ -350,6 +354,12 @@ export function isApplyPatchToolPart(part: ToolUIPart | DynamicToolUIPart): part
 
 export type SkillToolPart = BuiltInDynamicToolPart<"skill", SkillInput>;
 
+export function skillDisplayName(input: Partial<SkillInput> | undefined): string {
+  const raw = (input?.id ?? input?.name ?? "").trim();
+  if (!raw.startsWith("openwork-cloud-")) return raw;
+  return raw.slice("openwork-cloud-".length).replace(/(?:-[0-9a-hjkmnp-tv-z]{8})+$/, "");
+}
+
 export function isSkillToolPart(part: ToolUIPart | DynamicToolUIPart): part is SkillToolPart {
   return part.type === "dynamic-tool" && part.toolName === "skill";
 }
@@ -378,14 +388,13 @@ export function isQuestionToolPart(part: ToolUIPart | DynamicToolUIPart): part i
   return part.type === "dynamic-tool" && part.toolName === "question";
 }
 
-export type EnvVarRequestToolPart = BuiltInDynamicToolPart<"request_env_var" | "env_var_request", EnvVarRequestInput, unknown>;
-
-export function isEnvVarRequestToolPart(part: ToolUIPart | DynamicToolUIPart): part is EnvVarRequestToolPart {
-  return part.type === "dynamic-tool" && (part.toolName === "request_env_var" || part.toolName === "env_var_request");
-}
-
 export type TaskToolPart = BuiltInDynamicToolPart<"task", TaskInput>;
 
 export function isTaskToolPart(part: ToolUIPart | DynamicToolUIPart): part is TaskToolPart {
   return part.type === "dynamic-tool" && part.toolName === "task";
+}
+
+export function taskChildSessionId(part: TaskToolPart): string | null {
+  const value = part.callProviderMetadata?.openwork?.childSessionId;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

@@ -14,17 +14,21 @@ import type {
 import {
   CLOUD_MCP_SERVER_NAME,
   clearCloudMcpScopedMetadata,
+  clearCloudMcpUnhealthyRemintAttempt,
   clearCloudMcpUserState,
   getCloudMcpScopeKey,
   isCloudMcpSyncMarkerFresh,
   normalizeCloudMcpScope,
   readCloudMcpSyncMarker,
+  readCloudMcpUnhealthyRemintAttempt,
   readCloudMcpUserState,
   writeCloudMcpSyncMarker,
+  writeCloudMcpUnhealthyRemintAttempt,
   writeCloudMcpUserState,
   type CloudMcpScope,
   type CloudMcpUserState,
 } from "./cloud-mcp-user-state";
+import { markCloudCredentialRefreshed } from "./cloud-credential-revision";
 
 export const OPENWORK_CLOUD_EXPECTED_TOOLS = [
   "openwork-cloud_search_capabilities",
@@ -41,6 +45,10 @@ export type CloudMcpClient = {
   reconcileOpenworkCloudMcp: (
     workspaceId: string,
     payload: OpenworkCloudMcpReconcilePayload,
+  ) => Promise<OpenworkCloudMcpHealth>;
+  refreshOpenworkCloudMcpCatalog?: (
+    workspaceId: string,
+    providerModel?: OpenworkCloudMcpProviderModelContext,
   ) => Promise<OpenworkCloudMcpHealth>;
   refreshOpenworkCloudMcpEngine?: (
     workspaceId: string,
@@ -90,11 +98,6 @@ type CloudMcpReconcilerInput = {
   refreshMarginMs: number;
   now?: number;
   configuredEnabled?: boolean | null;
-  /**
-   * Ask the OpenWork server to also verify the Cloud endpoint directly
-   * (initialize + tools/list outside the engine). Only meaningful for
-   * mode "health"; repair reconciles always probe on the server.
-   */
   probe?: boolean;
 };
 
@@ -110,6 +113,7 @@ type CleanupClient = {
 };
 
 const repairInFlight = new Map<string, Promise<CloudMcpOperationResult>>();
+const APP_HOST_AUTHORIZATION_RETRY_MS = 60 * 60 * 1_000;
 
 const APP_VERSION = String(import.meta.env.VITE_OPENWORK_APP_VERSION ?? "").trim();
 const APP_BUILD_SHA = String(import.meta.env.VITE_OPENWORK_BUILD_SHA ?? import.meta.env.VITE_OPENWORK_GIT_SHA ?? "").trim();
@@ -190,6 +194,9 @@ export function buildOpenworkCloudMcpReconcilePayload(input: {
       headers: { Authorization: `Bearer ${input.token.token}` },
       oauth: false,
     },
+    ...(input.token.appHostToken
+      ? { appHostAuthorization: `Bearer ${input.token.appHostToken}` }
+      : {}),
     tokenMetadata: tokenMetadata(input.token),
     org: orgMetadata(input.context),
     ...(app ? { app, appVersion: typeof app.version === "string" ? app.version : undefined, buildSha: typeof app.buildSha === "string" ? app.buildSha : undefined } : {}),
@@ -219,10 +226,6 @@ export function isCloudMcpAuthTokenFailureCode(code: string | null | undefined):
   return normalized === "openwork_cloud_auth_required" ||
     normalized === "openwork_cloud_auth_invalid" ||
     normalized === "openwork_cloud_token_expired" ||
-    // The Den rejects an expired/missing first-party bearer with exactly these
-    // codes; the `_mcp_` infix means the `invalid_token` substring below never
-    // matches them (field incident: token sat expired for 7 days because the
-    // remint retry never fired).
     normalized === "invalid_mcp_token" ||
     normalized === "missing_mcp_token" ||
     normalized.includes("invalid_token") ||
@@ -231,11 +234,6 @@ export function isCloudMcpAuthTokenFailureCode(code: string | null | undefined):
     normalized.includes("auth");
 }
 
-/**
- * Health failures carry the primary `code` plus optional `aliases` (e.g. the
- * direct-probe 401 reports code `invalid_mcp_token` with alias
- * `openwork_cloud_token_expired`). Remint decisions must consider both.
- */
 export function isCloudMcpAuthTokenFailure(failure: Pick<OpenworkCloudMcpFailure, "code" | "aliases"> | null | undefined): boolean {
   if (!failure) return false;
   if (isCloudMcpAuthTokenFailureCode(failure.code)) return true;
@@ -250,22 +248,33 @@ function shouldSkipForPrerequisite(input: CloudMcpReconcilerInput, scope: CloudM
   if (input.configuredEnabled === false) {
     return { status: "skipped", health: null, skippedReason: "disabled", attempts: 0, markerWritten: false, reminted: false };
   }
-  // Recorded user intent only blocks provisioning (entry absent/unknown). A
-  // known-enabled entry must keep its token fresh even when a stale
-  // disabled/removed intent is still recorded.
   if (input.configuredEnabled !== true && readCloudMcpUserState(scope) !== null) {
     return { status: "skipped", health: null, skippedReason: "disabled", attempts: 0, markerWritten: false, reminted: false };
   }
   return null;
 }
 
+function usableForOrganization(
+  health: OpenworkCloudMcpHealth | null,
+  scope: CloudMcpScope,
+): health is OpenworkCloudMcpHealth {
+  if (!health?.usable) return false;
+  const organizationId = health.desired.token.metadata.organizationId ?? health.desired.org?.id;
+  return typeof organizationId !== "string" || !organizationId.trim() || organizationId.trim() === scope.orgId;
+}
+
 function writeUsableMarker(input: {
   health: OpenworkCloudMcpHealth | null;
   scope: CloudMcpScope;
   expiresAt: string | null;
+  lastRealProbeAt?: number;
 }): boolean {
-  if (!input.health?.usable || !input.expiresAt) return false;
-  writeCloudMcpSyncMarker({ ...input.scope, expiresAt: input.expiresAt });
+  if (!usableForOrganization(input.health, input.scope) || !input.expiresAt) return false;
+  writeCloudMcpSyncMarker({
+    ...input.scope,
+    expiresAt: input.expiresAt,
+    ...(input.lastRealProbeAt !== undefined ? { lastRealProbeAt: input.lastRealProbeAt } : {}),
+  });
   return true;
 }
 
@@ -276,8 +285,16 @@ async function probeHealth(input: CloudMcpReconcilerInput, scope: CloudMcpScope,
     input.probe ? { probe: true } : undefined,
   );
   const marker = options?.writeFreshnessMarker ? readCloudMcpSyncMarker(scope) : null;
+  const desiredExpiresAt = typeof health.desired.token.metadata.expiresAt === "string"
+    ? health.desired.token.metadata.expiresAt
+    : null;
   const markerWritten = options?.writeFreshnessMarker === true
-    ? writeUsableMarker({ health, scope, expiresAt: marker?.expiresAt ?? null })
+    ? writeUsableMarker({
+      health,
+      scope,
+      expiresAt: desiredExpiresAt ?? marker?.expiresAt ?? null,
+      ...(input.probe ? { lastRealProbeAt: input.now ?? Date.now() } : {}),
+    })
     : false;
   return {
     status: health.usable ? "ready" : "checked",
@@ -303,24 +320,63 @@ async function mintAndPost(input: CloudMcpReconcilerInput, scope: CloudMcpScope)
   };
 }
 
+function needsAppHostAuthorizationRepair(health: OpenworkCloudMcpHealth, scope: CloudMcpScope, now: number): boolean {
+  if (health.appHostAuthorizationReady !== false) return false;
+  const attempt = readCloudMcpUnhealthyRemintAttempt(scope);
+  if (!attempt) return true;
+  const elapsed = now - attempt.attemptedAt;
+  return elapsed < 0 || elapsed >= APP_HOST_AUTHORIZATION_RETRY_MS;
+}
+
+async function refreshHealthyCloudCatalog(
+  input: CloudMcpReconcilerInput,
+  scope: CloudMcpScope,
+  result: CloudMcpOperationResult,
+): Promise<CloudMcpOperationResult> {
+  if (result.health?.appHostAuthorizationReady !== true || !input.client.refreshOpenworkCloudMcpCatalog) return result;
+  const health = await input.client.refreshOpenworkCloudMcpCatalog(scope.workspaceId, input.context.providerModel);
+  const refreshed = health.connectCatalogDiagnostic === "ready" || health.connectCatalogDiagnostic === "empty";
+  return { ...result, health, status: !health.usable ? "failed" : refreshed ? "repaired" : "unchanged" };
+}
+
 async function repairCloudMcp(input: CloudMcpReconcilerInput, scope: CloudMcpScope): Promise<CloudMcpOperationResult> {
+  const now = input.now ?? Date.now();
+  let appHostOnlyHealth: OpenworkCloudMcpHealth | null = null;
   if (!input.force) {
     const healthResult = await probeHealth(input, scope, { writeFreshnessMarker: true });
-    if (healthResult.health?.usable) return { ...healthResult, status: "unchanged" };
+    if (healthResult.health?.appHostAuthorizationReady === true) clearCloudMcpUnhealthyRemintAttempt(scope);
+    if (usableForOrganization(healthResult.health, scope) && !needsAppHostAuthorizationRepair(healthResult.health, scope, now)) {
+      return refreshHealthyCloudCatalog(input, scope, { ...healthResult, status: "unchanged" });
+    }
+    if (usableForOrganization(healthResult.health, scope)) appHostOnlyHealth = healthResult.health;
   }
 
   const marker = readCloudMcpSyncMarker(scope);
-  if (!input.force && marker && isCloudMcpSyncMarkerFresh({
+  if (!input.force && input.probe && marker && isCloudMcpSyncMarkerFresh({
     expiresAt: marker.expiresAt,
-    now: input.now ?? Date.now(),
+    now,
     refreshMarginMs: input.refreshMarginMs,
   })) {
     const health = await input.client.getOpenworkCloudMcpHealth(scope.workspaceId, input.context.providerModel);
-    if (health.usable) return { status: "unchanged", health, attempts: 0, markerWritten: false, reminted: false };
+    if (usableForOrganization(health, scope) && !needsAppHostAuthorizationRepair(health, scope, now)) {
+      return refreshHealthyCloudCatalog(input, scope, { status: "unchanged", health, attempts: 0, markerWritten: false, reminted: false });
+    }
+    appHostOnlyHealth = usableForOrganization(health, scope) ? health : null;
   }
 
-  const first = await mintAndPost(input, scope);
+  const deferAppHostRepair = (): CloudMcpOperationResult => {
+    writeCloudMcpUnhealthyRemintAttempt({ ...scope, attemptedAt: now });
+    return { status: "failed", health: appHostOnlyHealth, attempts: 1, markerWritten: false, reminted: false };
+  };
+  let first: Awaited<ReturnType<typeof mintAndPost>>;
+  try {
+    first = await mintAndPost(input, scope);
+  } catch (error) {
+    if (!appHostOnlyHealth) throw error;
+    return deferAppHostRepair();
+  }
   if (!first.token) {
+    if (appHostOnlyHealth) return deferAppHostRepair();
     return { status: "skipped", health: null, skippedReason: "mint_failed", attempts: 1, markerWritten: false, reminted: false };
   }
 
@@ -336,9 +392,16 @@ async function repairCloudMcp(input: CloudMcpReconcilerInput, scope: CloudMcpSco
     if (second.health) health = second.health;
   }
 
-  const markerWritten = writeUsableMarker({ health, scope, expiresAt: token.expiresAt });
+  if (health?.appHostAuthorizationReady === false) {
+    writeCloudMcpUnhealthyRemintAttempt({ ...scope, attemptedAt: now });
+  } else if (health?.appHostAuthorizationReady === true) {
+    clearCloudMcpUnhealthyRemintAttempt(scope);
+  }
+  const markerWritten = writeUsableMarker({ health, scope, expiresAt: token.expiresAt, lastRealProbeAt: now });
+  const repaired = health?.usable === true && health.appHostAuthorizationReady !== false;
+  if (repaired) markCloudCredentialRefreshed(scope);
   return {
-    status: health?.usable ? "repaired" : "failed",
+    status: repaired ? "repaired" : "failed",
     health,
     attempts,
     markerWritten,
@@ -374,12 +437,6 @@ export type CloudMcpEngineRefreshRunResult = {
 
 const engineRefreshInFlight = new Map<string, Promise<CloudMcpEngineRefreshRunResult>>();
 
-/**
- * Force the engine to drop its openwork-cloud MCP client and reconnect.
- * OpenCode keeps a failed MCP failed forever (no automatic retry), so this is
- * the explicit "try again from scratch" lever: engine disconnect, then
- * re-registration from the persisted desired config, then a direct probe.
- */
 export async function runOpenworkCloudMcpEngineRefresh(input: {
   client: CloudMcpClient;
   context: CloudMcpOperationContext;

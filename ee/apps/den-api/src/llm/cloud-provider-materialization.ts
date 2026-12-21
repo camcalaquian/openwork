@@ -1,21 +1,45 @@
+import { buildManagedProviderConfig } from "@openwork/types/managed-provider-config"
 import { createHash } from "node:crypto"
-import { and, asc, eq, inArray, isNull } from "@openwork-ee/den-db/drizzle"
+import { materializeLegacyFastProviders } from "@openwork/types/cloud-model-fast"
+import type { GatewayProviderSummary } from "@openwork/types/den/gateway"
+import { and, asc, eq, inArray, isNull, sql } from "@openwork-ee/den-db/drizzle"
 import {
+  GatewayProviderTable,
+  LlmProviderMemberCredentialTable,
   LlmProviderModelTable,
   LlmProviderTable,
+  MemberTable,
+  TeamMemberTable,
+  TeamTable,
   WorkerTable,
   WorkerTokenTable,
 } from "@openwork-ee/den-db/schema"
 import { db } from "../db.js"
+import { env } from "../env.js"
+import { ensureMemberGatewayKey } from "../gateway-keys.js"
+import { organizationAllowsManagedModels } from "../inference.js"
 import { appLogger } from "../observability/logger.js"
-import { decodeProviderCredential, readProviderEnvNames } from "./provider-credentials.js"
+import { listAccessibleLlmProviderAccess } from "../routes/org/llm-provider-access.js"
+import { fetchPreviewNoRedirect, fetchWithConnectRetry, previewFetch } from "../workers/preview-fetch.js"
+import { gatewaySummary } from "./gateway-matrix.js"
+import {
+  decodeProviderCredential,
+  readProviderEnvNames,
+  runtimeProviderEnvNames,
+  runtimeProviderEnvTag,
+  selectLegacyScalarCredentialEnvName,
+  selectPrimaryCredentialEnvName,
+  toRuntimeProviderEnv,
+} from "./provider-credentials.js"
 
 type JsonRecord = Record<string, unknown>
 type OrganizationId = typeof LlmProviderTable.$inferSelect.organizationId
+type LlmProviderId = typeof LlmProviderTable.$inferSelect.id
+type LlmProviderCredentialMode = typeof LlmProviderTable.$inferSelect.credentialMode
+type MemberId = typeof MemberTable.$inferSelect.id
 type WorkerId = typeof WorkerTable.$inferSelect.id
 type WorkerTokenScope = typeof WorkerTokenTable.$inferSelect.scope
-type LlmProviderId = typeof LlmProviderTable.$inferSelect.id
-type LlmProviderSource = typeof LlmProviderTable.$inferSelect.source
+type LlmProviderSource = typeof LlmProviderTable.$inferSelect.source | "openwork_gateway"
 
 type EnvEntry = {
   key: string
@@ -30,12 +54,13 @@ type WorkerToken = {
 }
 
 export type CloudProviderMaterializationProvider = {
-  id: LlmProviderId
+  id: string
   source: LlmProviderSource
   providerId: string
   name: string
   providerConfig: JsonRecord
   apiKey: string | null
+  credentialMode?: LlmProviderCredentialMode
   models: Array<{
     modelId: string
     name: string
@@ -44,7 +69,7 @@ export type CloudProviderMaterializationProvider = {
 }
 
 export type CloudProviderMaterializationStore = {
-  listProviders: (organizationId: OrganizationId) => Promise<CloudProviderMaterializationProvider[]>
+  listProviders: (organizationId: OrganizationId, workerId: WorkerId) => Promise<CloudProviderMaterializationProvider[]>
   getActiveTokens: (workerId: WorkerId) => Promise<WorkerToken[]>
 }
 
@@ -59,6 +84,8 @@ type PreparedMaterialization = {
   fingerprint: string
   providers: MaterializedProvider[]
   envEntries: EnvEntry[]
+  supersededEntries: EnvEntry[]
+  skipped: CloudProviderMaterializationProvider[]
 }
 
 type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>
@@ -68,12 +95,18 @@ type MaterializationLogger = {
   error: (message: string, metadata?: JsonRecord) => void
 }
 
+export type MissingMemberCredentialProvider = {
+  id: string
+  name: string
+}
+
 export type CloudProviderMaterializationResult =
   | {
       ok: true
       status: "applied" | "noop" | "cached"
       fingerprint: string
       providers: number
+      missingMemberCredentials: MissingMemberCredentialProvider[]
     }
   | {
       ok: false
@@ -98,79 +131,175 @@ export type MaterializeCloudWorkerProviders = typeof materializeCloudWorkerProvi
 
 const logger = appLogger.child({ component: "cloud_provider_materialization" })
 const requestTimeoutMs = 8_000
-/**
- * Cache of what we have already materialized, keyed by worker AND instance.
- *
- * Keying by worker alone was a bug: a recycle onto a new snapshot replaces the
- * sandbox, and the new instance starts with an empty env store (only the runtime
- * config survives, on the shared volume). With a worker-only key den-api kept
- * answering "cached" and never wrote the credential into the new instance, so
- * every provider failed with "API key is missing" while still showing up in the
- * picker.
- */
 const materializedFingerprintByWorkerInstance = new Map<string, string>()
+const materializationFailureByWorkerInstance = new Map<string, {
+  failedAt: number
+  result: Extract<CloudProviderMaterializationResult, { ok: false }>
+}>()
 
 function materializationCacheKey(workerId: WorkerId, instanceUrl: string): string {
   return `${workerId}\u0000${instanceUrl}`
 }
 const unsupportedLogFingerprintByWorker = new Map<WorkerId, string>()
-const modelConfigPassthroughKeys = [
-  "family",
-  "release_date",
-  "attachment",
-  "reasoning",
-  "temperature",
-  "tool_call",
-  "interleaved",
-  "cost",
-  "limit",
-  "modalities",
-  "status",
-  "options",
-  "headers",
-  "provider",
-  "variants",
-]
+
+
+async function resolveWorkerOwnerMemberId(organizationId: OrganizationId, workerId: WorkerId): Promise<MemberId | null> {
+  const [owner] = await db
+    .select({ memberId: MemberTable.id })
+    .from(WorkerTable)
+    .innerJoin(MemberTable, and(
+      eq(MemberTable.organizationId, organizationId),
+      eq(MemberTable.userId, WorkerTable.created_by_user_id),
+      isNull(MemberTable.removedAt),
+    ))
+    .where(and(eq(WorkerTable.id, workerId), eq(WorkerTable.org_id, organizationId)))
+    .limit(1)
+  return owner?.memberId ?? null
+}
+
+async function listOwnerMemberCredentials(input: {
+  organizationId: OrganizationId
+  ownerMemberId: MemberId
+  llmProviderIds: LlmProviderId[]
+}): Promise<Map<LlmProviderId, string>> {
+  const credentials = await db
+    .select({
+      llmProviderId: LlmProviderMemberCredentialTable.llmProviderId,
+      secret: LlmProviderMemberCredentialTable.secret,
+    })
+    .from(LlmProviderMemberCredentialTable)
+    .where(and(
+      eq(LlmProviderMemberCredentialTable.organizationId, input.organizationId),
+      eq(LlmProviderMemberCredentialTable.orgMembershipId, input.ownerMemberId),
+      eq(LlmProviderMemberCredentialTable.state, "active"),
+      inArray(LlmProviderMemberCredentialTable.llmProviderId, input.llmProviderIds),
+    ))
+  if (credentials.length === 0) return new Map()
+
+  const teams = await db
+    .select({ id: TeamMemberTable.teamId })
+    .from(TeamMemberTable)
+    .innerJoin(TeamTable, eq(TeamMemberTable.teamId, TeamTable.id))
+    .where(and(
+      eq(TeamTable.organizationId, input.organizationId),
+      eq(TeamMemberTable.orgMembershipId, input.ownerMemberId),
+    ))
+  const access = await listAccessibleLlmProviderAccess({
+    organizationId: input.organizationId,
+    currentMemberId: input.ownerMemberId,
+    teamIds: teams.map((team) => team.id),
+  })
+  const granted = new Set(access.map((entry) => entry.llmProviderId))
+  return new Map(
+    credentials
+      .filter((credential) => granted.has(credential.llmProviderId))
+      .map((credential) => [credential.llmProviderId, credential.secret]),
+  )
+}
+
+async function listLegacyProviders(organizationId: OrganizationId, ownerMemberId: MemberId | null): Promise<CloudProviderMaterializationProvider[]> {
+  const managedModelsAllowed = await organizationAllowsManagedModels(organizationId)
+  const providers = await db
+    .select()
+    .from(LlmProviderTable)
+    .where(and(
+      eq(LlmProviderTable.organizationId, organizationId),
+      managedModelsAllowed ? undefined : sql`${LlmProviderTable.source} <> 'openwork'`,
+    ))
+    .orderBy(asc(LlmProviderTable.id))
+
+  if (providers.length === 0) return []
+
+  const providerIds = providers.map((provider) => provider.id)
+  const models = await db
+    .select()
+    .from(LlmProviderModelTable)
+    .where(inArray(LlmProviderModelTable.llmProviderId, providerIds))
+    .orderBy(asc(LlmProviderModelTable.llmProviderId), asc(LlmProviderModelTable.modelId))
+
+  const modelsByProvider = new Map<string, CloudProviderMaterializationProvider["models"]>()
+  for (const model of models) {
+    const existing = modelsByProvider.get(model.llmProviderId) ?? []
+    existing.push({
+      modelId: model.modelId,
+      name: model.name,
+      modelConfig: model.modelConfig,
+    })
+    modelsByProvider.set(model.llmProviderId, existing)
+  }
+
+  const perMemberProviderIds = providers
+    .filter((provider) => provider.credentialMode === "per_member")
+    .map((provider) => provider.id)
+  const ownerCredentials = ownerMemberId && perMemberProviderIds.length > 0
+    ? await listOwnerMemberCredentials({ organizationId, ownerMemberId, llmProviderIds: perMemberProviderIds })
+    : new Map<LlmProviderId, string>()
+
+  return providers.map((provider) => ({
+    id: provider.id,
+    source: provider.source,
+    providerId: provider.providerId,
+    name: provider.name,
+    providerConfig: provider.providerConfig,
+    credentialMode: provider.credentialMode,
+    apiKey: provider.credentialMode === "per_member"
+      ? ownerCredentials.get(provider.id) ?? null
+      : provider.apiKey ?? null,
+    models: modelsByProvider.get(provider.id) ?? [],
+  }))
+}
+
+export function gatewayMaterializationProvider(summary: GatewayProviderSummary, memberKey: string): CloudProviderMaterializationProvider {
+  const runtimePrefix = `${runtimeProviderEnvTag(summary.id)}_`
+  const envNames = readProviderEnvNames(summary.providerConfig).map((name) => name.startsWith(runtimePrefix) ? name.slice(runtimePrefix.length) : name)
+  const credential = envNames.length > 1
+    ? JSON.stringify(Object.fromEntries(envNames.map((name) => [name, memberKey])))
+    : memberKey
+  return {
+    id: summary.id,
+    source: "openwork_gateway",
+    providerId: summary.providerId,
+    name: summary.name,
+    providerConfig: { ...summary.providerConfig, env: envNames },
+    apiKey: credential,
+    models: summary.models.map((model) => ({
+      modelId: model.id,
+      name: model.name,
+      modelConfig: model.config,
+    })),
+  }
+}
+
+async function listGatewayProviders(organizationId: OrganizationId, ownerMemberId: MemberId | null): Promise<CloudProviderMaterializationProvider[]> {
+  if (!ownerMemberId) return []
+
+  const providers = await db
+    .select()
+    .from(GatewayProviderTable)
+    .where(and(
+      eq(GatewayProviderTable.organization_id, organizationId),
+      eq(GatewayProviderTable.status, "active"),
+    ))
+    .orderBy(asc(GatewayProviderTable.id))
+  const materialized: CloudProviderMaterializationProvider[] = []
+  let memberKey: string | null = null
+  for (const provider of providers) {
+    const summary = await gatewaySummary(provider, ownerMemberId, env.gatewayPublicBaseUrl, false)
+    if (summary.models.length === 0) continue
+    memberKey ??= await ensureMemberGatewayKey({ organizationId, memberId: ownerMemberId })
+    materialized.push(gatewayMaterializationProvider(summary, memberKey))
+  }
+  return materialized
+}
 
 const databaseMaterializationStore: CloudProviderMaterializationStore = {
-  async listProviders(organizationId) {
-    const providers = await db
-      .select()
-      .from(LlmProviderTable)
-      .where(eq(LlmProviderTable.organizationId, organizationId))
-      .orderBy(asc(LlmProviderTable.id))
-
-    if (providers.length === 0) {
-      return []
-    }
-
-    const providerIds = providers.map((provider) => provider.id)
-    const models = await db
-      .select()
-      .from(LlmProviderModelTable)
-      .where(inArray(LlmProviderModelTable.llmProviderId, providerIds))
-      .orderBy(asc(LlmProviderModelTable.llmProviderId), asc(LlmProviderModelTable.modelId))
-
-    const modelsByProvider = new Map<LlmProviderId, CloudProviderMaterializationProvider["models"]>()
-    for (const model of models) {
-      const existing = modelsByProvider.get(model.llmProviderId) ?? []
-      existing.push({
-        modelId: model.modelId,
-        name: model.name,
-        modelConfig: model.modelConfig,
-      })
-      modelsByProvider.set(model.llmProviderId, existing)
-    }
-
-    return providers.map((provider) => ({
-      id: provider.id,
-      source: provider.source,
-      providerId: provider.providerId,
-      name: provider.name,
-      providerConfig: provider.providerConfig,
-      apiKey: provider.apiKey ?? null,
-      models: modelsByProvider.get(provider.id) ?? [],
-    }))
+  async listProviders(organizationId, workerId) {
+    const ownerMemberId = await resolveWorkerOwnerMemberId(organizationId, workerId)
+    const [legacy, gateway] = await Promise.all([
+      listLegacyProviders(organizationId, ownerMemberId),
+      listGatewayProviders(organizationId, ownerMemberId),
+    ])
+    return [...legacy, ...gateway]
   },
   async getActiveTokens(workerId) {
     return db
@@ -227,7 +356,7 @@ function runtimeProviderId(provider: Pick<CloudProviderMaterializationProvider, 
 }
 
 function isCloudManagedProviderKey(providerId: string) {
-  return /^lpr_/i.test(providerId) || providerId.trim() === "openwork"
+  return /^(?:lpr_|ipr_)/i.test(providerId) || providerId.trim() === "openwork"
 }
 
 function upsertEnvEntry(entries: EnvEntry[], key: string, value: string) {
@@ -261,8 +390,14 @@ function readOpenWorkInferenceBaseUrl(providerConfig: JsonRecord) {
 
 function providerEnvEntries(provider: CloudProviderMaterializationProvider): EnvEntry[] {
   const entries: EnvEntry[] = []
-  const envNames = readProviderEnvNames(provider.providerConfig)
-  const credential = decodeProviderCredential(provider.apiKey)
+  const stored = decodeProviderCredential(provider.apiKey)
+  const credential = toRuntimeProviderEnv({
+    id: provider.id,
+    source: provider.source,
+    providerConfig: provider.providerConfig,
+    apiKeys: stored.apiKeys,
+  })
+  const envNames = readProviderEnvNames(credential.providerConfig)
 
   if (credential.apiKeys) {
     const keys = Object.keys(credential.apiKeys)
@@ -275,11 +410,16 @@ function providerEnvEntries(provider: CloudProviderMaterializationProvider): Env
     }
   }
 
-  if (credential.apiKey && envNames[0]) {
-    upsertEnvEntry(entries, envNames[0], credential.apiKey)
+  if (stored.apiKey && envNames[0]) {
+    upsertEnvEntry(
+      entries,
+      selectLegacyScalarCredentialEnvName(envNames) ?? envNames[0],
+      stored.apiKey,
+    )
   }
 
-  const primaryCredential = credential.apiKey?.trim() || entries[0]?.value || ""
+  const primaryCredentialEnvName = selectPrimaryCredentialEnvName(envNames, entries.map((entry) => entry.key))
+  const primaryCredential = stored.apiKey?.trim() || entries.find((entry) => entry.key === primaryCredentialEnvName)?.value || ""
   if (provider.source === "openwork" && primaryCredential) {
     upsertEnvEntry(entries, "OPENWORK_API_KEY", primaryCredential)
     const baseUrl = readOpenWorkInferenceBaseUrl(provider.providerConfig)
@@ -291,81 +431,36 @@ function providerEnvEntries(provider: CloudProviderMaterializationProvider): Env
   return entries
 }
 
-function buildModelConfig(model: CloudProviderMaterializationProvider["models"][number]) {
-  const next: JsonRecord = {
-    id: model.modelId,
-    name: model.name,
-  }
-
-  for (const key of modelConfigPassthroughKeys) {
-    const value = model.modelConfig[key]
-    if (value !== undefined) {
-      next[key] = value
-    }
-  }
-
-  return next
-}
-
-function buildProviderConfig(provider: CloudProviderMaterializationProvider) {
-  const models: JsonRecord = {}
-  const sortedModels = [...provider.models].sort((left, right) => left.modelId.localeCompare(right.modelId))
-  for (const model of sortedModels) {
-    models[model.modelId] = buildModelConfig(model)
-  }
-
-  const config: JsonRecord = {
-    id: provider.providerId,
-    name: provider.name,
-    env: readProviderEnvNames(provider.providerConfig),
-  }
-
-  if (Object.keys(models).length > 0 || provider.source !== "openwork") {
-    config.models = models
-  }
-
-  const npm = readString(provider.providerConfig.npm)
-  if (npm) {
-    config.npm = npm
-  }
-
-  const api = readString(provider.providerConfig.api)
-  if (api) {
-    config.api = api
-  }
-
-  const options = provider.providerConfig.options
-  if (isRecord(options)) {
-    config.options = options
-  }
-
-  const whitelist = readStringList(provider.providerConfig.whitelist)
-  if (whitelist.length > 0) {
-    config.whitelist = whitelist
-  }
-
-  const blacklist = readStringList(provider.providerConfig.blacklist)
-  if (blacklist.length > 0) {
-    config.blacklist = blacklist
-  }
-
-  return config
+function buildProviderConfig(provider: CloudProviderMaterializationProvider): JsonRecord {
+  const runtime = toRuntimeProviderEnv({
+    id: provider.id,
+    source: provider.source,
+    providerConfig: provider.providerConfig,
+    apiKeys: decodeProviderCredential(provider.apiKey).apiKeys,
+  })
+  return buildManagedProviderConfig({
+    ...provider,
+    providerConfig: runtime.providerConfig,
+    models: provider.models.map((model) => ({ id: model.modelId, name: model.name, config: model.modelConfig })),
+  })
 }
 
 function providerHasRequiredCredential(provider: CloudProviderMaterializationProvider, envEntries: EnvEntry[]) {
-  const envNames = readProviderEnvNames(provider.providerConfig)
+  const envNames = runtimeProviderEnvNames(provider)
   if (envNames.length === 0) {
     return true
   }
 
-  return envEntries.some((entry) => envNames.includes(entry.key))
+  return selectPrimaryCredentialEnvName(envNames, envEntries.map((entry) => entry.key)) !== null
 }
 
 function prepareMaterialization(providers: CloudProviderMaterializationProvider[]): PreparedMaterialization {
+  const skipped: CloudProviderMaterializationProvider[] = []
   const materialized = providers
     .map((provider) => {
       const envEntries = providerEnvEntries(provider)
       if (!providerHasRequiredCredential(provider, envEntries)) {
+        skipped.push(provider)
         return null
       }
 
@@ -385,6 +480,18 @@ function prepareMaterialization(providers: CloudProviderMaterializationProvider[
       upsertEnvEntry(envEntries, entry.key, entry.value)
     }
   }
+  const desiredKeys = new Set(envEntries.map((entry) => entry.key))
+  const supersededEntries: EnvEntry[] = []
+  for (const { provider, envEntries: written } of materialized) {
+    const declared = readProviderEnvNames(provider.providerConfig)
+    runtimeProviderEnvNames(provider).forEach((runtimeName, index) => {
+      const declaredName = declared[index]
+      const value = written.find((entry) => entry.key === runtimeName)?.value
+      if (declaredName && declaredName !== runtimeName && value !== undefined && !desiredKeys.has(declaredName)) {
+        upsertEnvEntry(supersededEntries, declaredName, value)
+      }
+    })
+  }
 
   const fingerprintPayload = materialized.map((entry) => ({
     id: entry.provider.id,
@@ -401,7 +508,19 @@ function prepareMaterialization(providers: CloudProviderMaterializationProvider[
     fingerprint: `owp:v1:${hashString(stableJson(fingerprintPayload))}`,
     providers: materialized,
     envEntries,
+    supersededEntries,
+    skipped,
   }
+}
+
+function missingMemberCredentials(prepared: PreparedMaterialization): MissingMemberCredentialProvider[] {
+  return prepared.skipped
+    .filter((provider) => provider.credentialMode === "per_member")
+    .map((provider) => ({ id: provider.id, name: provider.name }))
+}
+
+function staleSupersededKeys(supersededEntries: EnvEntry[], snapshot: EnvSnapshot) {
+  return supersededEntries.filter((entry) => snapshot.get(entry.key) === entry.value).map((entry) => entry.key)
 }
 
 export function computeCloudProviderMaterializationFingerprint(providers: CloudProviderMaterializationProvider[]) {
@@ -412,7 +531,7 @@ async function fetchWithTimeout(fetchImpl: FetchImpl, url: string, init: Request
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), requestTimeoutMs)
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal })
+    return await fetchPreviewNoRedirect(fetchImpl, url, { ...init, signal: controller.signal })
   } finally {
     clearTimeout(timeout)
   }
@@ -575,12 +694,14 @@ function buildRuntimeProviderPatch(prepared: PreparedMaterialization, currentMan
 }
 
 function materializedProviderStateMatches(prepared: PreparedMaterialization, currentManagedProviders: JsonRecord) {
-  const desiredManagedProviders: JsonRecord = {}
+  const desiredManagedProviders: Record<string, JsonRecord> = {}
   for (const provider of prepared.providers) {
     desiredManagedProviders[provider.runtimeProviderId] = provider.config
   }
 
-  return stableJson(currentManagedProviders) === stableJson(desiredManagedProviders)
+  const current = stableJson(currentManagedProviders)
+  return current === stableJson(desiredManagedProviders)
+    || current === stableJson(materializeLegacyFastProviders(desiredManagedProviders))
 }
 
 function materializedEnvStateMatches(entries: EnvEntry[], snapshot: EnvSnapshot) {
@@ -626,20 +747,32 @@ async function readEnvSnapshot(input: {
   fetchImpl: FetchImpl
   instanceUrl: string
   hostToken: string
-  entries: EnvEntry[]
+  keys: string[]
 }): Promise<EnvSnapshot> {
-  const snapshot: EnvSnapshot = new Map()
-  for (const entry of input.entries) {
-    if (snapshot.has(entry.key)) {
-      continue
+  const keys = [...new Set(input.keys)]
+  const snapshot: EnvSnapshot = new Map(keys.map((key) => [key, null]))
+  let nextIndex = 0
+  let failed = false
+  const reads = await Promise.allSettled(Array.from({ length: Math.min(4, keys.length) }, async () => {
+    while (!failed) {
+      const key = keys[nextIndex++]
+      if (key === undefined) return
+      try {
+        const existing = await readEnvEntry({
+          fetchImpl: input.fetchImpl,
+          instanceUrl: input.instanceUrl,
+          hostToken: input.hostToken,
+          key,
+        })
+        snapshot.set(key, existing?.value ?? null)
+      } catch (error) {
+        failed = true
+        throw error
+      }
     }
-    const existing = await readEnvEntry({
-      fetchImpl: input.fetchImpl,
-      instanceUrl: input.instanceUrl,
-      hostToken: input.hostToken,
-      key: entry.key,
-    })
-    snapshot.set(entry.key, existing?.value ?? null)
+  }))
+  for (const read of reads) {
+    if (read.status === "rejected") throw read.reason
   }
 
   return snapshot
@@ -734,22 +867,12 @@ async function patchRuntimeProviders(input: {
     throw new MaterializationHttpError("runtime_provider_patch", response.status, await response.text())
   }
 
-  // An instance older than this route answers 200 with the SPA index.html
-  // instead of 404, because the web root is the catch-all. Observed on a real
-  // worker still running openwork-server 0.18.3: the patch "succeeded", the
-  // engine ended up with zero providers, and the org saw an opaque failure
-  // instead of "this workspace needs an update". Treat a non-JSON body as an
-  // unsupported route so the caller can degrade honestly.
   const body = await response.text()
   if (!looksLikeJsonObject(body)) {
     throw new MaterializationHttpError("runtime_provider_patch", UNSUPPORTED_ROUTE_STATUS, body.slice(0, 200))
   }
 }
 
-/**
- * Synthetic status for "this instance does not implement the route", used when
- * the instance answers 200 with something that is not the route's JSON.
- */
 const UNSUPPORTED_ROUTE_STATUS = 501
 
 function looksLikeJsonObject(body: string): boolean {
@@ -883,6 +1006,23 @@ function logFailure(input: {
   input.logger.warn("cloud provider materialization failed", metadata)
 }
 
+function logSkippedProviders(input: {
+  logger: MaterializationLogger
+  workerId: WorkerId
+  organizationId: OrganizationId
+  skipped: CloudProviderMaterializationProvider[]
+}) {
+  for (const provider of input.skipped) {
+    input.logger.warn("cloud provider skipped without a usable credential", {
+      worker_id: input.workerId,
+      organization_id: input.organizationId,
+      provider_id: provider.id,
+      source: provider.source,
+      credential_mode: provider.credentialMode ?? "shared",
+    })
+  }
+}
+
 async function logUnsupportedOnce(input: {
   logger: MaterializationLogger
   workerId: WorkerId
@@ -915,8 +1055,6 @@ async function logUnsupportedOnce(input: {
   })
 }
 
-// den-api must tolerate instances older than itself: sandbox images ship on the
-// release/snapshot cadence while den-api deploys from dev.
 export async function materializeCloudWorkerProviders(input: {
   organizationId: OrganizationId
   workerId: WorkerId
@@ -927,28 +1065,48 @@ export async function materializeCloudWorkerProviders(input: {
   store?: CloudProviderMaterializationStore
   fetchImpl?: FetchImpl
   logger?: MaterializationLogger
+  now?: () => number
 }): Promise<CloudProviderMaterializationResult> {
   const materializationLogger = input.logger ?? logger
   const store = input.store ?? databaseMaterializationStore
-  const fetchImpl = input.fetchImpl ?? fetch
+  const fetchImpl = input.fetchImpl ?? ((url, init = {}) => fetchWithConnectRetry({
+    fetchImpl: previewFetch(),
+    url,
+    init,
+  }))
+  const now = input.now ?? Date.now
   const instanceUrl = normalizeBaseUrl(input.instanceUrl)
+  const cacheKey = materializationCacheKey(input.workerId, instanceUrl)
   let fingerprint: string | null = null
   let providerCount = 0
+  let writePhaseStarted = false
 
   try {
     if (!instanceUrl) {
       throw new Error("instance_url_missing")
     }
 
-    const providers = await store.listProviders(input.organizationId)
+    const recentFailure = materializationFailureByWorkerInstance.get(cacheKey)
+    if (!input.force && recentFailure && now() - recentFailure.failedAt < env.cloudMaterializationFailureCooldownMs) {
+      return recentFailure.result
+    }
+
+    const providers = await store.listProviders(input.organizationId, input.workerId)
     const prepared = prepareMaterialization(providers)
     fingerprint = prepared.fingerprint
     providerCount = prepared.providers.length
 
-    const cacheKey = materializationCacheKey(input.workerId, instanceUrl)
     if (!input.force && materializedFingerprintByWorkerInstance.get(cacheKey) === fingerprint) {
-      return { ok: true, status: "cached", fingerprint, providers: providerCount }
+      materializationFailureByWorkerInstance.delete(cacheKey)
+      return { ok: true, status: "cached", fingerprint, providers: providerCount, missingMemberCredentials: missingMemberCredentials(prepared) }
     }
+
+    logSkippedProviders({
+      logger: materializationLogger,
+      workerId: input.workerId,
+      organizationId: input.organizationId,
+      skipped: prepared.skipped,
+    })
 
     const tokens = await resolveTokens({
       workerId: input.workerId,
@@ -960,31 +1118,43 @@ export async function materializeCloudWorkerProviders(input: {
       throw new Error("worker_tokens_missing")
     }
     const desiredProviderIds = prepared.providers.map((provider) => provider.runtimeProviderId)
-    const currentManagedProviders = await readRuntimeManagedProviders({
-      fetchImpl,
-      instanceUrl,
-      clientToken: tokens.clientToken,
-    })
+    const [providerRead, envRead] = await Promise.allSettled([
+      readRuntimeManagedProviders({
+        fetchImpl,
+        instanceUrl,
+        clientToken: tokens.clientToken,
+      }),
+      readEnvSnapshot({
+        fetchImpl,
+        instanceUrl,
+        hostToken: tokens.hostToken,
+        keys: [...prepared.envEntries, ...prepared.supersededEntries].map((entry) => entry.key),
+      }),
+    ])
+    if (providerRead.status === "rejected") throw providerRead.reason
+    if (envRead.status === "rejected") throw envRead.reason
+    const currentManagedProviders = providerRead.value
+    const envSnapshot = envRead.value
     const providerPatch = buildRuntimeProviderPatch(prepared, currentManagedProviders)
     const providerRollbackPatch = buildRuntimeProviderRollbackPatch(prepared, currentManagedProviders)
-    const envSnapshot = await readEnvSnapshot({
-      fetchImpl,
-      instanceUrl,
-      hostToken: tokens.hostToken,
-      entries: prepared.envEntries,
-    })
+    const staleKeys = staleSupersededKeys(prepared.supersededEntries, envSnapshot)
+    const touchedKeys = new Set([...prepared.envEntries.map((entry) => entry.key), ...staleKeys])
+    const envRollbackSnapshot: EnvSnapshot = new Map([...envSnapshot].filter(([key]) => touchedKeys.has(key)))
     if (
       materializedProviderStateMatches(prepared, currentManagedProviders)
       && materializedEnvStateMatches(prepared.envEntries, envSnapshot)
+      && staleKeys.length === 0
     ) {
       materializedFingerprintByWorkerInstance.set(cacheKey, fingerprint)
-      return { ok: true, status: "noop", fingerprint, providers: providerCount }
+      materializationFailureByWorkerInstance.delete(cacheKey)
+      return { ok: true, status: "noop", fingerprint, providers: providerCount, missingMemberCredentials: missingMemberCredentials(prepared) }
     }
 
     let envWritten = false
     let providerPatched = false
 
     try {
+      writePhaseStarted = true
       await writeEnvEntries({
         fetchImpl,
         instanceUrl,
@@ -1020,11 +1190,13 @@ export async function materializeCloudWorkerProviders(input: {
           instanceUrl,
           clientToken: tokens.clientToken,
         })
-        return unsupportedResult({
+        const result = unsupportedResult({
           reason: unsupportedReason,
           fingerprint: prepared.fingerprint,
           providers: providerCount,
         })
+        materializationFailureByWorkerInstance.set(cacheKey, { failedAt: now(), result })
+        return result
       }
 
       if (providerPatched) {
@@ -1046,7 +1218,7 @@ export async function materializeCloudWorkerProviders(input: {
           fetchImpl,
           instanceUrl,
           hostToken: tokens.hostToken,
-          snapshot: envSnapshot,
+          snapshot: envRollbackSnapshot,
         }).catch((rollbackError) => {
           materializationLogger.warn("cloud provider env rollback failed", {
             worker_id: input.workerId,
@@ -1058,8 +1230,22 @@ export async function materializeCloudWorkerProviders(input: {
       throw error
     }
 
+    for (const key of staleKeys) {
+      await deleteEnvEntry({ fetchImpl, instanceUrl, hostToken: tokens.hostToken, key, ignoreNotFound: true }).catch(
+        (deleteError) => {
+          materializationLogger.warn("cloud provider stale env cleanup failed", {
+            worker_id: input.workerId,
+            organization_id: input.organizationId,
+            env_key: key,
+            reason: deleteError instanceof Error ? deleteError.message : "env_delete_failed",
+          })
+        },
+      )
+    }
+
     materializedFingerprintByWorkerInstance.set(cacheKey, fingerprint)
-    return { ok: true, status: "applied", fingerprint, providers: providerCount }
+    materializationFailureByWorkerInstance.delete(cacheKey)
+    return { ok: true, status: "applied", fingerprint, providers: providerCount, missingMemberCredentials: missingMemberCredentials(prepared) }
   } catch (error) {
     const result = failureResult({
       reason: error instanceof Error ? error.message : "provider_materialization_failed",
@@ -1074,6 +1260,9 @@ export async function materializeCloudWorkerProviders(input: {
       result,
       cause: error,
     })
+    if (writePhaseStarted) {
+      materializationFailureByWorkerInstance.set(cacheKey, { failedAt: now(), result })
+    }
     return result
   }
 }

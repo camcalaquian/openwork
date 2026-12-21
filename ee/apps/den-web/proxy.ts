@@ -1,38 +1,46 @@
+import { parseAndValidateFlightRouterState } from "next/dist/server/app-render/parse-and-validate-flight-router-state";
 import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
+import type { NextRequest, ProxyConfig } from "next/server";
 
 const POSTHOG_PROXY_PATH = "/ow";
-const POSTHOG_API_HOST = "us.i.posthog.com";
-const POSTHOG_ASSETS_HOST = "us-assets.i.posthog.com";
 
 export function proxy(request: NextRequest) {
-  const url = request.nextUrl.clone();
-  const { pathname } = url;
+  const { pathname } = request.nextUrl;
 
-  if (!pathname.startsWith(POSTHOG_PROXY_PATH)) {
+  if (pathname === "/_next" || pathname.startsWith("/_next/")) {
     return NextResponse.next();
   }
 
-  const hostname = pathname.startsWith(`${POSTHOG_PROXY_PATH}/static/`)
-    ? POSTHOG_ASSETS_HOST
-    : POSTHOG_API_HOST;
-  const requestHeaders = new Headers(request.headers);
+  if (pathname === POSTHOG_PROXY_PATH || pathname.startsWith(`${POSTHOG_PROXY_PATH}/`)) {
+    const requestHeaders = new Headers(request.headers);
+    requestHeaders.delete("cookie");
+    requestHeaders.delete("authorization");
+    requestHeaders.delete("referer");
 
-  requestHeaders.set("host", hostname);
-  requestHeaders.delete("cookie");
+    return NextResponse.next({ request: { headers: requestHeaders } });
+  }
 
-  url.protocol = "https";
-  url.hostname = hostname;
-  url.port = "443";
-  url.pathname = pathname.replace(/^\/ow/, "") || "/";
-
-  return NextResponse.rewrite(url, {
-    request: {
-      headers: requestHeaders
+  const routerState = request.headers.get("next-router-state-tree");
+  if (request.headers.get("rsc") === "1" && routerState !== null) {
+    try {
+      parseAndValidateFlightRouterState(routerState);
+    } catch {
+      return new NextResponse("Invalid router state", {
+        status: 400,
+        headers: { "Cache-Control": "no-store" }
+      });
     }
-  });
+  }
+
+  return NextResponse.next();
 }
 
-export const config = {
-  matcher: "/ow/:path*"
+export const config: ProxyConfig = {
+  matcher: [
+    "/ow/:path*",
+    {
+      source: "/((?!(?:api|_next|ow|\\.well-known)(?:/|$)|.*\\.(?:svg|png)$).*)",
+      has: [{ type: "header", key: "rsc", value: "1" }]
+    }
+  ]
 };

@@ -4,9 +4,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { MarkdownBlock } from "@/components/markdown/markdown"
+import { MarkdownBlock, type RenderedMarkdownListener } from "@/components/markdown/markdown"
 import { cn } from "@/lib/utils"
-import { motion } from "motion/react"
 
 const messageContentClassName =
   "rounded-lg p-2 text-foreground leading-relaxed bg-secondary prose wrap-break-word whitespace-normal"
@@ -51,16 +50,26 @@ export type MessageContentProps = {
   children: React.ReactNode
   markdown?: boolean
   isStreaming?: boolean
+  finalAssistantReply?: boolean
+  sessionReferences?: boolean
   highlightQuery?: string
+  githubReferences?: boolean
+  onRunCommand?: (command: string) => void
+  onRenderedMarkdown?: RenderedMarkdownListener
   className?: string
-} & React.ComponentProps<typeof motion.div>
+} & React.ComponentProps<"div">
 
 const MessageContent = ({
   children,
   markdown = false,
   className,
   isStreaming,
+  finalAssistantReply,
+  sessionReferences,
   highlightQuery,
+  githubReferences,
+  onRunCommand,
+  onRenderedMarkdown,
   ...props
 }: MessageContentProps) => {
   if (markdown) {
@@ -69,19 +78,24 @@ const MessageContent = ({
         className={cn(messageContentClassName, className)}
         text={children as string}
         streaming={isStreaming}
+        finalAssistantReply={finalAssistantReply}
+        sessionReferences={sessionReferences}
         highlightQuery={highlightQuery}
+        githubReferences={githubReferences}
+        onRunCommand={onRunCommand}
+        onRenderedMarkdown={onRenderedMarkdown}
         {...props}
       />
     )
   }
 
   return (
-    <motion.div
+    <div
       className={cn(messageContentClassName, className)}
       {...props}
     >
       {children}
-    </motion.div>
+    </div>
   )
 }
 

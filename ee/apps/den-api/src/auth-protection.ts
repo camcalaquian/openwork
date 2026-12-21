@@ -1,19 +1,26 @@
-import { createHash } from "node:crypto"
+import { createHash, createHmac } from "node:crypto"
 import { eq } from "@openwork-ee/den-db/drizzle"
 import { RateLimitTable } from "@openwork-ee/den-db/schema"
 import { createDenTypeId } from "@openwork-ee/utils/typeid"
+import { ZxcvbnFactory } from "@zxcvbn-ts/core"
+import { adjacencyGraphs, dictionary as commonPasswordDictionary } from "@zxcvbn-ts/language-common"
+import { dictionary as englishPasswordDictionary, translations as englishPasswordTranslations } from "@zxcvbn-ts/language-en"
+import { firstFailedPasswordRule } from "@openwork/types/den/password-policy"
 import { db } from "./db.js"
 import { env } from "./env.js"
+import { appLogger } from "./observability/logger.js"
 
 export const EMAIL_PASSWORD_SIGN_IN_PATH = "/api/auth/sign-in/email"
 export const EMAIL_PASSWORD_SIGN_UP_PATH = "/api/auth/sign-up/email"
 export const CHANGE_PASSWORD_PATH = "/api/auth/change-password"
 export const RESET_PASSWORD_PATH = "/api/auth/reset-password"
-export const MIN_PASSWORD_LENGTH = 8
+export const MIN_PASSWORD_STRENGTH_SCORE = 3
 export const LOGIN_LOCKOUT_FAILURE_THRESHOLD = 5
 export const LOGIN_LOCKOUT_FAILURE_WINDOW_MS = 60 * 60 * 1000
 export const LOGIN_LOCKOUT_BASE_MS = 5 * 60 * 1000
 export const LOGIN_LOCKOUT_MAX_MS = 60 * 60 * 1000
+const PASSWORD_SCREENING_TIMEOUT_MS = 5_000
+const PASSWORD_SCREENING_MAX_ATTEMPTS = 2
 
 type LoginAttempt = {
   email: string
@@ -30,6 +37,20 @@ type LockoutStatus = {
 }
 
 type PwnedPasswordsFetch = (input: string, init?: RequestInit) => Promise<Response>
+
+type PasswordPolicyViolation = {
+  error: string
+  message: string
+}
+
+const passwordStrengthEstimator = new ZxcvbnFactory({
+  translations: englishPasswordTranslations,
+  graphs: adjacencyGraphs,
+  dictionary: {
+    ...commonPasswordDictionary,
+    ...englishPasswordDictionary,
+  },
+})
 
 function normalizedPath(request: Request) {
   const path = new URL(request.url).pathname
@@ -58,7 +79,7 @@ async function readJsonObject(request: Request) {
   }
 }
 
-function jsonError(status: number, body: { error: string; message: string }, headers?: HeadersInit) {
+function jsonError(status: number, body: { error: string; message: string; feedback?: { warning: string | null; suggestions: string[] } }, headers?: HeadersInit) {
   const responseHeaders = new Headers(headers)
   responseHeaders.set("content-type", "application/json")
   return new Response(JSON.stringify(body), {
@@ -68,7 +89,7 @@ function jsonError(status: number, body: { error: string; message: string }, hea
 }
 
 function lockoutKey(email: string) {
-  const digest = createHash("sha256").update(email).digest("base64url")
+  const digest = createHmac("sha256", env.betterAuthSecret).update(email).digest("base64url")
   return `auth:email-password-lockout:${digest}`
 }
 
@@ -102,7 +123,7 @@ export function getLoginLockoutStatus(state: LoginFailureState | null, now = Dat
   }
 }
 
-export async function readEmailPasswordSignInAttempt(request: Request): Promise<LoginAttempt | null> {
+export async function readEmailSignInAttempt(request: Request): Promise<LoginAttempt | null> {
   if (request.method !== "POST" || normalizedPath(request) !== EMAIL_PASSWORD_SIGN_IN_PATH) {
     return null
   }
@@ -113,7 +134,7 @@ export async function readEmailPasswordSignInAttempt(request: Request): Promise<
 }
 
 async function readLoginFailureState(email: string): Promise<LoginFailureState | null> {
-  const [row] = await db
+  const [row] = await db.$primary
     .select({
       count: RateLimitTable.count,
       lastRequest: RateLimitTable.lastRequest,
@@ -139,9 +160,9 @@ export async function getEmailPasswordLockoutResponse(attempt: LoginAttempt, now
   })
 }
 
-export async function recordEmailPasswordSignInFailure(attempt: LoginAttempt, now = Date.now()) {
+export async function recordEmailSignInFailure(attempt: LoginAttempt, now = Date.now()) {
   const key = lockoutKey(attempt.email)
-  const [row] = await db
+  const [row] = await db.$primary
     .select({
       id: RateLimitTable.id,
       count: RateLimitTable.count,
@@ -168,20 +189,20 @@ export async function recordEmailPasswordSignInFailure(attempt: LoginAttempt, no
     .where(eq(RateLimitTable.id, row.id))
 }
 
-export async function clearEmailPasswordSignInFailures(attempt: LoginAttempt) {
+export async function clearEmailSignInFailures(attempt: LoginAttempt) {
   await db
     .delete(RateLimitTable)
     .where(eq(RateLimitTable.key, lockoutKey(attempt.email)))
 }
 
-export async function recordEmailPasswordSignInResult(attempt: LoginAttempt, response: Response, now = Date.now()) {
+export async function recordEmailSignInResult(attempt: LoginAttempt, response: Response, now = Date.now()) {
   if (response.status === 401) {
-    await recordEmailPasswordSignInFailure(attempt, now)
+    await recordEmailSignInFailure(attempt, now)
     return
   }
 
   if (response.status >= 200 && response.status < 400) {
-    await clearEmailPasswordSignInFailures(attempt)
+    await clearEmailSignInFailures(attempt)
   }
 }
 
@@ -205,28 +226,80 @@ export async function readPasswordForBreachCheck(request: Request) {
   return typeof password === "string" && password ? password : null
 }
 
+async function readSignUpPasswordStrengthInput(request: Request) {
+  if (request.method !== "POST" || normalizedPath(request) !== EMAIL_PASSWORD_SIGN_UP_PATH) {
+    return null
+  }
+
+  const body = await readJsonObject(request)
+  const password = body?.password
+  if (typeof password !== "string" || !password) {
+    return null
+  }
+
+  const userInputs = [
+    normalizeEmail(body.email),
+    typeof body.name === "string" ? body.name.trim() : null,
+  ].filter((value): value is string => Boolean(value))
+
+  return { password, userInputs }
+}
+
+function getPasswordStrengthMessage(feedback: { warning: string | null; suggestions: string[] }) {
+  return feedback.warning?.trim() || feedback.suggestions.find((suggestion) => suggestion.trim().length > 0)?.trim() || "Password is too weak."
+}
+
+function getPasswordPolicyViolation(password: string): PasswordPolicyViolation | null {
+  const rule = firstFailedPasswordRule(password)
+  return rule ? { error: rule.id, message: rule.message } : null
+}
+
 export async function isPasswordCompromised(password: string, fetchPasswordRange: PwnedPasswordsFetch = fetch) {
   const hash = hashPasswordForRangeLookup(password)
   const prefix = hash.slice(0, 5)
   const suffix = hash.slice(5)
-  const response = await fetchPasswordRange(`https://api.pwnedpasswords.com/range/${prefix}`, {
-    headers: {
-      "add-padding": "true",
-      "user-agent": "OpenWork den-api password screening",
-    },
-  })
+  for (let attempt = 1; attempt <= PASSWORD_SCREENING_MAX_ATTEMPTS; attempt += 1) {
+    let response: Response
+    let body = ""
+    try {
+      response = await fetchPasswordRange(`https://api.pwnedpasswords.com/range/${prefix}`, {
+        headers: {
+          "add-padding": "true",
+          "user-agent": "OpenWork den-api password screening",
+        },
+        signal: AbortSignal.timeout(PASSWORD_SCREENING_TIMEOUT_MS),
+      })
+      if (response.ok) body = await response.text()
+    } catch (error) {
+      const cause = error instanceof Error && isRecord(error.cause) ? error.cause : null
+      const code = cause?.code
+      appLogger.warn("Password breach screening connection failed", {
+        component: "auth",
+        attempt,
+        retrying: attempt < PASSWORD_SCREENING_MAX_ATTEMPTS,
+        error_name: error instanceof Error && ["Error", "TypeError", "TimeoutError", "AbortError"].includes(error.name) ? error.name : "Error",
+        error_code: typeof code === "string" && /^[A-Z0-9_]{1,64}$/.test(code) ? code : undefined,
+      })
+      if (attempt < PASSWORD_SCREENING_MAX_ATTEMPTS) continue
+      throw new Error("password_screening_unavailable")
+    }
 
-  if (!response.ok) {
-    throw new Error("password_screening_unavailable")
-  }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      const retrying = attempt < PASSWORD_SCREENING_MAX_ATTEMPTS && [500, 502, 503, 504].includes(response.status)
+      appLogger.warn("Password breach screening HTTP request failed", {
+        component: "auth", attempt, retrying, upstream_status: response.status,
+      })
+      if (retrying) continue
+      throw new Error("password_screening_unavailable")
+    }
 
-  const body = await response.text()
-  return body
-    .split(/\r?\n/g)
-    .some((line) => {
+    return body.split(/\r?\n/g).some((line) => {
       const [entry] = line.trim().split(":")
       return entry === suffix
     })
+  }
+  throw new Error("password_screening_unavailable")
 }
 
 export async function getBreachedPasswordResponse(
@@ -243,34 +316,49 @@ export async function getBreachedPasswordResponse(
     return null
   }
 
-  let compromised: boolean
   try {
-    compromised = await isPasswordCompromised(password, fetchPasswordRange)
+    const compromised = await isPasswordCompromised(password, fetchPasswordRange)
+    return compromised
+      ? jsonError(400, {
+          error: "password_compromised",
+          message: "This password appeared in a data breach. Choose a different one.",
+        })
+      : null
   } catch {
     return jsonError(503, {
       error: "password_screening_unavailable",
       message: "Something went wrong. Please try again in a moment.",
     })
   }
-
-  if (!compromised) {
-    return null
-  }
-
-  return jsonError(400, {
-    error: "password_compromised",
-    message: "This password appeared in a data breach. Choose a different one.",
-  })
 }
 
-export async function getShortPasswordResponse(request: Request) {
+export async function getPasswordPolicyResponse(request: Request) {
   const password = await readPasswordForBreachCheck(request)
-  if (password === null || password.length >= MIN_PASSWORD_LENGTH) {
+  if (password === null) {
+    return null
+  }
+
+  const violation = getPasswordPolicyViolation(password)
+  if (!violation) {
+    return null
+  }
+  return jsonError(400, violation)
+}
+
+export async function getWeakPasswordResponse(request: Request) {
+  const input = await readSignUpPasswordStrengthInput(request)
+  if (!input) {
+    return null
+  }
+
+  const result = passwordStrengthEstimator.check(input.password, input.userInputs)
+  if (result.score >= MIN_PASSWORD_STRENGTH_SCORE) {
     return null
   }
 
   return jsonError(400, {
-    error: "password_too_short",
-    message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
+    error: "password_too_weak",
+    message: getPasswordStrengthMessage(result.feedback),
+    feedback: result.feedback,
   })
 }

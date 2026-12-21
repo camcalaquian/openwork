@@ -1,35 +1,157 @@
-// Shared pure helpers for the workspace-scoped routes (session-route,
-// settings-route). These were duplicated in both route files and had drifted:
-// settings-route was missing the remote-workspace clobber fix in
-// mergeRouteWorkspaces and used older session-status logic. One copy now.
-
 import type { Session } from "@opencode-ai/sdk/v2/client";
 
-import type { OpenworkWorkspaceInfo } from "@/app/lib/openwork-server";
+import { describeOpencodeConfigError } from "@openwork/types/opencode-config-error";
+import { createClient, unwrap } from "@/app/lib/opencode";
+import { createClientV2, isOpencodeV2BaseUrl } from "@/app/lib/opencode-v2-adapter";
+import { sessionWorkHeld } from "@/app/lib/opencode-interruption";
+import { deleteNativeSession } from "@/app/lib/opencode-session-native";
+import { OpenworkServerError, type OpenworkWorkspaceInfo } from "@/app/lib/openwork-server";
+import type { ResolvedWorkspaceEndpoint } from "@/app/lib/workspace-endpoint";
 import type { WorkspaceInfo } from "@/app/lib/desktop-types";
 import type { WorkspaceSessionGroup } from "@/app/types";
+import type { SessionLink } from "@openwork/types/session-link";
 import {
   normalizeDirectoryPath,
   normalizeSessionStatus,
   safeStringify,
 } from "@/app/utils";
 import { t } from "@/i18n";
+import { proxyFailure } from "@/react-app/kernel/sandbox-transition";
 
 export type RouteWorkspace = OpenworkWorkspaceInfo & {
   displayNameResolved: string;
 };
 
-/**
- * Sessions as the routes handle them: SDK sessions from
- * openwork-server's listSessions, optionally enriched with run-status
- * fields that the sidebar probes defensively via getSessionStatus.
- */
 export type RouteSession = Session & {
   status?: unknown;
   state?: unknown;
   runStatus?: unknown;
   slug?: string | null;
+  openworkSessionLink?: SessionLink | null;
 };
+
+type RouteSessionListResult = { nextCursor?: string | null } & (
+  | { data: RouteSession[]; error?: undefined; request: Request; response: Response }
+  | { data?: undefined; error: unknown; request: Request; response: Response });
+export type RouteSessionListTransport = (input: {
+  endpoint: ResolvedWorkspaceEndpoint;
+  limit: number;
+  cursor?: string;
+}) => Promise<RouteSessionListResult>;
+
+const nativeRouteSessionList: RouteSessionListTransport = async ({ endpoint, limit }) => {
+  const client = createClient(endpoint.opencodeBaseUrl, undefined, {
+    mode: "openwork",
+    token: endpoint.token,
+  });
+  return client.session.list({ limit });
+};
+
+const v2RouteClient = (endpoint: ResolvedWorkspaceEndpoint) =>
+  createClientV2(`${endpoint.mountedBaseUrl}/opencode2`, undefined, { token: endpoint.token });
+
+export const v2RouteSessionList: RouteSessionListTransport = async ({ endpoint, limit, cursor }) =>
+  v2RouteClient(endpoint).listSessionsPage({ limit, cursor });
+
+export async function routeSessionEndpoint(endpoint: ResolvedWorkspaceEndpoint): Promise<ResolvedWorkspaceEndpoint> {
+  if (!endpoint.client) return endpoint;
+  const status = await endpoint.client.getEngineV2PreviewStatus().catch((error: unknown) => {
+    if (error instanceof OpenworkServerError && error.status === 404) return null;
+    throw error;
+  });
+  return status?.enabled && status.chatRouting
+    ? { ...endpoint, opencodeBaseUrl: `${endpoint.mountedBaseUrl}/opencode2` }
+    : endpoint;
+}
+
+export async function createRouteSessionOnEngine(
+  endpoint: ResolvedWorkspaceEndpoint,
+  directory?: string,
+  link?: SessionLink,
+  options?: { requireSideChatLink?: boolean },
+): Promise<{ session: Session; endpoint: ResolvedWorkspaceEndpoint }> {
+  const native = await routeSessionEndpoint(endpoint);
+  if (options?.requireSideChatLink) {
+    if (link?.kind !== "side" || !isOpencodeV2BaseUrl(native.opencodeBaseUrl)) {
+      throw new Error(t("session_management.side_chat_engine_unsupported"));
+    }
+    if (sessionWorkHeld(native.opencodeBaseUrl, link.parentID)) throw new Error(t("session_management.side_chat_parent_unavailable"));
+  }
+  if (isOpencodeV2BaseUrl(native.opencodeBaseUrl)) {
+    const client = createClientV2(native.opencodeBaseUrl, directory, { token: native.token });
+    return { session: unwrap(await client.session.create({ directory, ...(link ? { link } : {}) })), endpoint: native };
+  }
+  const client = createClient(native.opencodeBaseUrl, directory, { token: native.token, mode: "openwork" });
+  return { session: unwrap(await client.session.create({ directory })), endpoint: native };
+}
+
+export async function createRouteSession(endpoint: ResolvedWorkspaceEndpoint, directory?: string): Promise<Session> {
+  return (await createRouteSessionOnEngine(endpoint, directory)).session;
+}
+
+export async function deleteRouteSession(endpoint: ResolvedWorkspaceEndpoint, sessionId: string): Promise<boolean> {
+  return deleteNativeSession(await routeSessionEndpoint(endpoint), sessionId);
+}
+
+function openworkConfigErrorMessage(error: unknown): string | null {
+  if (!error || typeof error !== "object" || !("code" in error) || error.code !== "opencode_config_invalid") return null;
+  return "message" in error && typeof error.message === "string" && error.message.trim() ? error.message : null;
+}
+
+export async function listRouteSessions(
+  endpoint: ResolvedWorkspaceEndpoint,
+  transport: RouteSessionListTransport = nativeRouteSessionList,
+): Promise<RouteSession[]> {
+  if (transport === v2RouteSessionList && !endpoint.client) {
+    const client = v2RouteClient(endpoint);
+    if (client.archivedSessions === "separate") {
+      const [active, archived] = await Promise.all([
+        listRouteSessionPages(endpoint, transport),
+        listRouteSessionPages(endpoint, ({ limit, cursor }) => client.listSessionsPage({ limit, cursor, archived: true })),
+      ]);
+      return [...new Map([...archived, ...active].map((session) => [session.id, session])).values()];
+    }
+  }
+  return listRouteSessionPages(endpoint, transport);
+}
+
+async function listRouteSessionPages(endpoint: ResolvedWorkspaceEndpoint, transport: RouteSessionListTransport): Promise<RouteSession[]> {
+  let limit = 200;
+  let cursor: string | undefined;
+  const cursors = new Set<string>();
+  const sessions = new Map<string, RouteSession>();
+  for (;;) {
+    const result = await transport({ endpoint, limit, ...(cursor === undefined ? {} : { cursor }) });
+    let items: RouteSession[];
+    try {
+      items = unwrap(result);
+    } catch (thrown) {
+      const configMessage = describeOpencodeConfigError(result.error) ?? openworkConfigErrorMessage(result.error);
+      const error = configMessage
+        ? Object.assign(new Error(configMessage), { code: "opencode_config_invalid" })
+        : thrown;
+      if (error instanceof Error) {
+        Object.assign(error, { status: result.response.status });
+        if (!configMessage && result.error && typeof result.error === "object" && "code" in result.error && typeof result.error.code === "string") {
+          Object.assign(error, { code: result.error.code });
+        }
+      }
+      throw error;
+    }
+    if (result.nextCursor !== undefined) {
+      for (const session of items) {
+        if (!sessions.has(session.id)) sessions.set(session.id, session);
+      }
+      if (result.nextCursor === null) return [...sessions.values()];
+      if (cursors.has(result.nextCursor)) throw new Error("Session list cursor did not advance.");
+      cursors.add(result.nextCursor);
+      cursor = result.nextCursor;
+    } else {
+      if (items.length < limit) return items;
+      limit *= 2;
+    }
+  }
+}
 
 export function mapDesktopWorkspace(workspace: WorkspaceInfo): RouteWorkspace {
   return {
@@ -45,29 +167,10 @@ export function mapDesktopWorkspace(workspace: WorkspaceInfo): RouteWorkspace {
 export function workspaceLabel(workspace: OpenworkWorkspaceInfo) {
   return (
     workspace.displayName?.trim() ||
-    workspace.openworkWorkspaceName?.trim() ||
     workspace.name?.trim() ||
     workspace.path?.trim() ||
     t("session.workspace_fallback")
   );
-}
-
-export function workspaceExportFilename(workspace: OpenworkWorkspaceInfo) {
-  const slug = workspaceLabel(workspace).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-  return `${slug || "workspace"}-openwork-export.json`;
-}
-
-export function downloadWorkspaceJson(filename: string, payload: unknown) {
-  if (typeof document === "undefined") return;
-  const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
 }
 
 export function folderNameFromPath(path: string) {
@@ -87,6 +190,8 @@ export function isTransientStartupError(message: string | null | undefined) {
 }
 
 export function describeRouteError(error: unknown) {
+  const { message } = proxyFailure(error);
+  if (message) return message;
   if (error instanceof Error) {
     return error.message;
   }
@@ -95,17 +200,85 @@ export function describeRouteError(error: unknown) {
 }
 
 export function classifyRouteSessionReadError(error: unknown): "not-found" | "retryable" | "error" {
-  const status = error instanceof Error && "status" in error && typeof error.status === "number"
-    ? error.status
-    : null;
-  const code = error instanceof Error && "code" in error && typeof error.code === "string"
-    ? error.code
-    : "";
+  const { code, status } = proxyFailure(error);
   if (code === "session_not_found") return "not-found";
-  if (status === 502 || status === 503 || status === 504 || isTransientStartupError(describeRouteError(error))) {
+  if (
+    code === "opencode_unconfigured" ||
+    code === "opencode_engine_unreachable" ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    isTransientStartupError(describeRouteError(error))
+  ) {
     return "retryable";
   }
   return "error";
+}
+
+export async function withTransientEngineRetry<T>(input: {
+  load: () => Promise<T>;
+  retryDelaysMs?: readonly number[];
+  wait?: (delayMs: number) => Promise<void>;
+  onRetry?: (attempt: number, error: unknown) => void;
+}): Promise<T> {
+  const retryDelaysMs = input.retryDelaysMs ?? [];
+  const wait = input.wait ?? ((delayMs: number) => new Promise<void>((resolve) => {
+    window.setTimeout(resolve, delayMs);
+  }));
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await input.load();
+    } catch (error) {
+      const retryDelayMs = retryDelaysMs[attempt];
+      if (retryDelayMs === undefined || classifyRouteSessionReadError(error) !== "retryable") {
+        throw error;
+      }
+      input.onRetry?.(attempt + 1, error);
+      await wait(retryDelayMs);
+    }
+  }
+}
+
+export const readRouteSessionsWithRetry = withTransientEngineRetry;
+
+export const TASK_CREATE_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000];
+
+export type TaskCreateFailure = {
+  kind: "not_responding" | "unavailable";
+  title: string;
+  description: string;
+};
+
+export function describeTaskCreateFailure(error: unknown, attempts: number): TaskCreateFailure {
+  const message = describeRouteError(error);
+  if (classifyRouteSessionReadError(error) === "retryable") {
+    return {
+      kind: "not_responding",
+      title: t("session.engine_not_responding_title"),
+      description: t("session.engine_not_responding_detail", { attempts: String(attempts) }),
+    };
+  }
+  return { kind: "unavailable", title: t("session.engine_unavailable_title"), description: message };
+}
+
+export type TaskCreateRetryNotice = { title: string; description: string };
+
+export function describeTaskCreateRetry(input: {
+  developerMode: boolean;
+  attempt: number;
+  attempts: number;
+}): TaskCreateRetryNotice {
+  if (input.developerMode) {
+    return {
+      title: t("session.engine_catching_up_title"),
+      description: t("session.engine_catching_up_detail", { attempt: input.attempt, total: input.attempts }),
+    };
+  }
+  return {
+    title: t("session.still_loading_title"),
+    description: t("session.still_loading_detail"),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -154,22 +327,36 @@ export async function refreshRouteWorkspaceListState(input: {
   desktopWorkspaces: RouteWorkspace[];
   previousWorkspaces: RouteWorkspace[];
   orderIds: string[];
+  retryDelaysMs?: readonly number[];
+  wait?: (delayMs: number) => Promise<void>;
 }): Promise<RouteWorkspaceListState> {
-  try {
-    return resolveRouteWorkspaceListState({
-      list: await input.load(),
-      desktopWorkspaces: input.desktopWorkspaces,
-      previousWorkspaces: input.previousWorkspaces,
-      orderIds: input.orderIds,
-    });
-  } catch (error) {
-    const state = resolveRouteWorkspaceListState({
-      list: null,
-      desktopWorkspaces: input.desktopWorkspaces,
-      previousWorkspaces: input.previousWorkspaces,
-      orderIds: input.orderIds,
-    });
-    return { ...state, error };
+  const retryDelaysMs = input.retryDelaysMs ?? [];
+  const wait = input.wait ?? ((delayMs: number) => new Promise<void>((resolve) => {
+    window.setTimeout(resolve, delayMs);
+  }));
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return resolveRouteWorkspaceListState({
+        list: await input.load(),
+        desktopWorkspaces: input.desktopWorkspaces,
+        previousWorkspaces: input.previousWorkspaces,
+        orderIds: input.orderIds,
+      });
+    } catch (error) {
+      const retryDelayMs = retryDelaysMs[attempt];
+      if (retryDelayMs !== undefined && isTransientStartupError(describeRouteError(error))) {
+        await wait(retryDelayMs);
+        continue;
+      }
+      const state = resolveRouteWorkspaceListState({
+        list: null,
+        desktopWorkspaces: input.desktopWorkspaces,
+        previousWorkspaces: input.previousWorkspaces,
+        orderIds: input.orderIds,
+      });
+      return { ...state, error };
+    }
   }
 }
 
@@ -199,27 +386,15 @@ export function mergeRouteWorkspaces(
     }),
   );
 
-  // If a server workspace's id matches a desktop workspace marked as remote,
-  // skip the server's view entirely. The local OpenWork server may have stale
-  // registrations from earlier (buggy) activate calls that show up here as
-  // `workspaceType: "local"`, which would otherwise clobber the desktop's
-  // remote routing fields and send workspace-scoped requests back to the
-  // local server.
-  const remoteDesktopIds = new Set(
-    desktopWorkspaces.flatMap((workspace) => workspace.workspaceType === "remote" ? [workspace.id] : []),
-  );
-  const filteredServer = serverWorkspaceList.filter((workspace) => !remoteDesktopIds.has(workspace.id));
-
-  const mergedServer = filteredServer.map((workspace) => {
+  const mergedServer = serverWorkspaceList.map((workspace) => {
     const match =
       desktopById.get(workspace.id) ??
       desktopByPath.get(normalizeDirectoryPath(workspace.path ?? ""));
-    // For local workspaces, prefer the server's view (which knows things like
-    // `path` and per-workspace runtime fields) and only fall back to the
-    // desktop's display name when the server doesn't provide one.
     const merged = match
       ? {
           ...workspace,
+          ...(match.chatHome && workspace.workspaceType === "local" && normalizeDirectoryPath(match.path) === normalizeDirectoryPath(workspace.path)
+            ? { chatHome: true, firstLaunchChatHome: match.firstLaunchChatHome } : {}),
           displayName: workspace.displayName?.trim()
             ? workspace.displayName
             : match.displayName,
@@ -241,6 +416,7 @@ export function mergeRouteWorkspaces(
   );
 
   const missingDesktop = desktopWorkspaces.filter((workspace) => {
+    if (workspace.chatHome) return false;
     if (mergedIds.has(workspace.id)) return false;
     const normalizedPath = normalizeDirectoryPath(workspace.path ?? "");
     if (normalizedPath && mergedPaths.has(normalizedPath)) return false;
@@ -270,6 +446,33 @@ export function orderRouteWorkspaces(workspaces: RouteWorkspace[], orderIds: str
   }
 
   return ordered;
+}
+
+export function stabilizeRouteWorkspaceOrder(
+  workspaces: RouteWorkspace[],
+  orderIds: string[],
+): { orderIds: string[]; workspaces: RouteWorkspace[] } {
+  const stableOrderIds: string[] = [];
+  const seenIds = new Set<string>();
+
+  for (const value of orderIds) {
+    const id = value.trim();
+    if (!id || seenIds.has(id)) continue;
+    stableOrderIds.push(id);
+    seenIds.add(id);
+  }
+
+  for (const workspace of workspaces) {
+    const id = workspace.id.trim();
+    if (!id || seenIds.has(id)) continue;
+    stableOrderIds.push(id);
+    seenIds.add(id);
+  }
+
+  return {
+    orderIds: stableOrderIds,
+    workspaces: orderRouteWorkspaces(workspaces, stableOrderIds),
+  };
 }
 
 export function toSessionGroups(

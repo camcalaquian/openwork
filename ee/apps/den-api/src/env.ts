@@ -1,203 +1,28 @@
 import os from "node:os"
+import { readFileSync } from "node:fs"
 import path from "node:path"
+import { CLIENT_IP_SECRET_MIN_LENGTH } from "@openwork-ee/utils/client-ip-signature"
+import { denUrls } from "@openwork-ee/utils/den-urls"
+import { parseGatewayDeploymentEnv } from "@openwork-ee/utils/gateway-env"
+import { readReplicaCredentialsFromEnv } from "@openwork-ee/den-db"
 import { DEN_WORKER_POLL_INTERVAL_MS } from "./CONSTS.js"
+import { DEN_API_KEY_RATE_LIMIT_MAX_DEFAULT } from "./api-key-constants.js"
 import { normalizeConfiguredPublicApiBaseUrl } from "./request-url.js"
 import { resolveDenServiceVersion } from "./service-version.js"
 import { denApiAppVersion } from "./version.js"
-import { z } from "zod"
+import { resolveArtifactStorageConfig } from "./mcp-app-storage/config.js"
+import { readFreeInferenceConfig } from "@openwork/types/den/inference"
+import { readWorkbotFreeGrantSecret } from "@openwork/free-auto/node"
+import { parseFeatureEnvironment } from "@openwork/features"
+import { partitionConfigSecretEnvAllowlist } from "./config-blobs/env-secrets.js"
+import { parseDeploymentSandboxLink } from "./sandbox-link/deployment.js"
+import { EnvSchema } from "./env-schema.js"
 
-export const DEFAULT_DEN_DIAGNOSTICS_ORIGIN = "https://diagnostic.openworklabs.com"
-
-const EnvSchema = z.object({
-  DATABASE_URL: z.string().min(1).optional(),
-  DATABASE_HOST: z.string().min(1).optional(),
-  DATABASE_USERNAME: z.string().min(1).optional(),
-  DATABASE_PASSWORD: z.string().optional(),
-  DEN_DB_ENCRYPTION_KEY: z.string().trim().min(32),
-  DB_MODE: z.enum(["mysql", "planetscale"]).optional(),
-  BETTER_AUTH_SECRET: z.string().min(32),
-  BETTER_AUTH_URL: z.string().min(1),
-  DEN_MCP_RESOURCE_URL: z.string().optional(),
-  DEN_MCP_ADDITIONAL_RESOURCES: z.string().optional(),
-  DEN_BETTER_AUTH_TRUSTED_ORIGINS: z.string().optional(),
-  DEN_WEB_APP_HOSTS: z.string().optional(),
-  GITHUB_CLIENT_ID: z.string().optional(),
-  GITHUB_CLIENT_SECRET: z.string().optional(),
-  GITHUB_CONNECTOR_APP_ID: z.string().optional(),
-  GITHUB_CONNECTOR_APP_CLIENT_ID: z.string().optional(),
-  GITHUB_CONNECTOR_APP_CLIENT_SECRET: z.string().optional(),
-  GITHUB_CONNECTOR_APP_PRIVATE_KEY: z.string().optional(),
-  GITHUB_CONNECTOR_APP_WEBHOOK_SECRET: z.string().optional(),
-  GOOGLE_CLIENT_ID: z.string().optional(),
-  GOOGLE_CLIENT_SECRET: z.string().optional(),
-  EMAIL_FROM: z.string().optional(),
-  DEN_ORG_MODE: z.string().optional(),
-  DEN_SINGLE_ORG_NAME: z.string().optional(),
-  DEN_SINGLE_ORG_SLUG: z.string().optional(),
-  DEN_SINGLE_ORG_OWNER_EMAILS: z.string().optional(),
-  DEN_SINGLE_ORG_ALLOW_PUBLIC_SIGNUP: z.string().optional(),
-  DEN_REQUIRE_EMAIL_VERIFICATION: z.string().optional(),
-  DEN_PASSWORD_BREACH_SCREENING_ENABLED: z.string().optional(),
-  RESEND_API_KEY: z.string().optional(),
-  SMTP_HOST: z.string().optional(),
-  SMTP_PORT: z.string().optional(),
-  SMTP_USER: z.string().optional(),
-  SMTP_PASS: z.string().optional(),
-  SMTP_SECURE: z.string().optional(),
-  LOOPS_API_KEY: z.string().optional(),
-  LOOPS_MARKETING_ENABLED: z.string().optional(),
-  LINEAR_API_KEY: z.string().optional(),
-  LINEAR_COMPLIANCE_TEAM_ID: z.string().optional(),
-  LINEAR_API_BASE: z.string().optional(),
-  LINEAR_COMPLIANCE_COMPLETED_STATE_ID: z.string().optional(),
-  OPENWORK_DEV_MODE: z.string().optional(),
-  DEN_BOTID_PROTECTION_ENABLED: z.string().optional(),
-  DEN_ALLOW_PRIVATE_MCP_URLS: z.string().optional(),
-  DEN_DIAGNOSTICS_ORIGIN: z.string().optional(),
-  DEN_DIAGNOSTICS_BEARER_TOKEN: z.string().optional(),
-  DEN_GATEWAY_KEY: z.string().optional(),
-  DEN_GATEWAY_ORIGIN: z.string().optional(),
-  DEN_GOOGLE_OAUTH_AUTHORIZE_URL: z.string().optional(),
-  DEN_GOOGLE_OAUTH_TOKEN_URL: z.string().optional(),
-  DEN_GOOGLE_OAUTH_USERINFO_URL: z.string().optional(),
-  DEN_GOOGLE_API_BASE_URL: z.string().optional(),
-  DEN_MICROSOFT_OAUTH_AUTHORIZE_URL: z.string().optional(),
-  DEN_MICROSOFT_OAUTH_TOKEN_URL: z.string().optional(),
-  DEN_MICROSOFT_GRAPH_BASE_URL: z.string().optional(),
-  PORT: z.string().optional(),
-  CORS_ORIGINS: z.string().optional(),
-  DEN_API_PUBLIC_URL: z.string().optional(),
-  DEN_API_VERSION: z.string().optional(),
-  RENDER_GIT_COMMIT: z.string().optional(),
-  OPENWORK_INSTALLER_ARTIFACTS_DIR: z.string().optional(),
-  OPENWORK_INSTALLER_RELEASE_TAG: z.string().optional(),
-  OPENWORK_INSTALLER_RELEASE_REPO: z.string().optional(),
-  OPENWORK_INSTALLER_CACHE_DIR: z.string().optional(),
-  DEN_DESKTOP_DEN_BASE_URL: z.string().optional(),
-  DEN_MARKETING_URL: z.string().optional(),
-  DEN_MCP_CLAIM_NAMESPACE: z.string().optional(),
-  DEN_BOOTSTRAP_ADMIN_EMAILS: z.string().optional(),
-  WORKER_PROXY_PORT: z.string().optional(),
-  WORKER_PROVISIONING_RECONCILE_INTERVAL_MS: z.string().optional(),
-  WORKER_PROVISIONING_RECONCILE_STALE_MS: z.string().optional(),
-  WORKER_PROVISIONING_RECONCILE_BATCH_SIZE: z.string().optional(),
-  CLOUD_IDLE_STOP_MINUTES: z.string().optional(),
-  CLOUD_IDLE_LOOP_SECONDS: z.string().optional(),
-  CLOUD_IDLE_STOP_BATCH_SIZE: z.string().optional(),
-  PROVISIONER_MODE: z.enum(["stub", "render", "daytona"]).optional(),
-  WORKER_URL_TEMPLATE: z.string().optional(),
-  WORKER_ACTIVITY_BASE_URL: z.string().optional(),
-  OPENWORK_DAYTONA_ENV_PATH: z.string().optional(),
-  RENDER_API_BASE: z.string().optional(),
-  RENDER_API_KEY: z.string().optional(),
-  RENDER_OWNER_ID: z.string().optional(),
-  RENDER_WORKER_REPO: z.string().optional(),
-  RENDER_WORKER_BRANCH: z.string().optional(),
-  RENDER_WORKER_ROOT_DIR: z.string().optional(),
-  RENDER_WORKER_PLAN: z.string().optional(),
-  RENDER_WORKER_REGION: z.string().optional(),
-  RENDER_WORKER_OPENWORK_VERSION: z.string().optional(),
-  RENDER_WORKER_NAME_PREFIX: z.string().optional(),
-  RENDER_WORKER_PUBLIC_DOMAIN_SUFFIX: z.string().optional(),
-  RENDER_CUSTOM_DOMAIN_READY_TIMEOUT_MS: z.string().optional(),
-  RENDER_PROVISION_TIMEOUT_MS: z.string().optional(),
-  RENDER_HEALTHCHECK_TIMEOUT_MS: z.string().optional(),
-  RENDER_POLL_INTERVAL_MS: z.string().optional(),
-  VERCEL_API_BASE: z.string().optional(),
-  VERCEL_TOKEN: z.string().optional(),
-  VERCEL_TEAM_ID: z.string().optional(),
-  VERCEL_TEAM_SLUG: z.string().optional(),
-  VERCEL_DNS_DOMAIN: z.string().optional(),
-  DEN_PLAN_GATING_ENABLED: z.string().optional(),
-  DEN_INSTALL_LINKS_GATING_ENABLED: z.string().optional(),
-  DEN_CONNECT_LINK_MODE: z.enum(["exchange", "signed"]).optional(),
-  DEN_CONNECT_LINK_PRIVATE_KEY: z.string().optional(),
-  DEN_CONNECT_LINK_KEY_ID: z.string().max(64).optional(),
-  DEN_MCP_CONNECTIONS_GATING_ENABLED: z.string().optional(),
-  SCIM_MAINTENANCE_INTERVAL_MS: z.string().optional(),
-  POLAR_FEATURE_GATE_ENABLED: z.string().optional(),
-  POLAR_API_BASE: z.string().optional(),
-  POLAR_ACCESS_TOKEN: z.string().optional(),
-  POLAR_PRODUCT_ID: z.string().optional(),
-  POLAR_BENEFIT_ID: z.string().optional(),
-  POLAR_SUCCESS_URL: z.string().optional(),
-  POLAR_RETURN_URL: z.string().optional(),
-  DAYTONA_API_URL: z.string().optional(),
-  DAYTONA_API_KEY: z.string().optional(),
-  DAYTONA_TARGET: z.string().optional(),
-  DAYTONA_SNAPSHOT: z.string().optional(),
-  DAYTONA_SANDBOX_IMAGE: z.string().optional(),
-  DAYTONA_SANDBOX_CPU: z.string().optional(),
-  DAYTONA_SANDBOX_MEMORY: z.string().optional(),
-  DAYTONA_SANDBOX_DISK: z.string().optional(),
-  DAYTONA_SANDBOX_PUBLIC: z.string().optional(),
-  DAYTONA_SANDBOX_AUTO_STOP_INTERVAL: z.string().optional(),
-  DAYTONA_SANDBOX_AUTO_ARCHIVE_INTERVAL: z.string().optional(),
-  DAYTONA_SANDBOX_AUTO_DELETE_INTERVAL: z.string().optional(),
-  DAYTONA_SIGNED_PREVIEW_EXPIRES_SECONDS: z.string().optional(),
-  DAYTONA_WORKER_PROXY_BASE_URL: z.string().optional(),
-  DAYTONA_SANDBOX_NAME_PREFIX: z.string().optional(),
-  DAYTONA_SHARED_VOLUME_NAME: z.string().optional(),
-  DAYTONA_VOLUME_NAME_PREFIX: z.string().optional(),
-  DAYTONA_WORKSPACE_MOUNT_PATH: z.string().optional(),
-  DAYTONA_DATA_MOUNT_PATH: z.string().optional(),
-  DAYTONA_RUNTIME_WORKSPACE_PATH: z.string().optional(),
-  DAYTONA_RUNTIME_DATA_PATH: z.string().optional(),
-  DAYTONA_SIDECAR_DIR: z.string().optional(),
-  DAYTONA_OPENWORK_PORT: z.string().optional(),
-  DAYTONA_OPENCODE_PORT: z.string().optional(),
-  DAYTONA_CREATE_TIMEOUT_SECONDS: z.string().optional(),
-  DAYTONA_DELETE_TIMEOUT_SECONDS: z.string().optional(),
-  DAYTONA_STOP_TIMEOUT_SECONDS: z.string().optional(),
-  DAYTONA_HEALTHCHECK_TIMEOUT_MS: z.string().optional(),
-  DEN_CKPT_INTERVAL_SECONDS: z.string().optional(),
-  DEN_CKPT_KEEP: z.string().optional(),
-  INFERENCE_PROXY_BASE_URL: z.string().optional(),
-  OPENROUTER_MANAGEMENT_API_KEY: z.string().optional(),
-  OPENROUTER_WORKSPACE_ID: z.string().optional(),
-  STRIPE_SECRET_KEY: z.string().optional(),
-  STRIPE_WEBHOOK_SECRET: z.string().optional(),
-  STRIPE_INFERENCE_PRICE_ID: z.string().optional(),
-  STRIPE_SEAT_PRICE_ID: z.string().optional(),
-  STRIPE_BILLING_SUCCESS_URL: z.string().optional(),
-  STRIPE_BILLING_CANCEL_URL: z.string().optional(),
-}).superRefine((value, ctx) => {
-  const inferredMode = value.DB_MODE ?? (value.DATABASE_URL ? "mysql" : "planetscale")
-
-  if (inferredMode === "mysql" && !value.DATABASE_URL) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: "DATABASE_URL is required when using mysql mode",
-      path: ["DATABASE_URL"],
-    })
-  }
-
-  if (inferredMode === "planetscale") {
-    for (const key of ["DATABASE_HOST", "DATABASE_USERNAME", "DATABASE_PASSWORD"] as const) {
-      if (!value[key]) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: `${key} is required when using planetscale mode`,
-          path: [key],
-        })
-      }
-    }
-  }
-
-  if (value.PROVISIONER_MODE === "daytona") {
-    for (const key of ["DAYTONA_API_KEY", "DAYTONA_WORKER_PROXY_BASE_URL"] as const) {
-      if (!value[key]) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: `${key} is required when PROVISIONER_MODE=daytona`,
-          path: [key],
-        })
-      }
-    }
-  }
+const gatewayDeployment = parseGatewayDeploymentEnv(process.env)
+const parsed = EnvSchema.parse({
+  ...process.env,
+  GATEWAY_PROXY_BASE_URL: process.env.GATEWAY_PROXY_BASE_URL ?? process.env.INFERENCE_PROXY_BASE_URL,
 })
-
-const parsed = EnvSchema.parse(process.env)
 
 function splitCsv(value: string | undefined) {
   return (value ?? "")
@@ -206,9 +31,30 @@ function splitCsv(value: string | undefined) {
     .filter(Boolean)
 }
 
+function uniqueStrings(values: readonly string[]) {
+  return Array.from(new Set(values.filter(Boolean)))
+}
+
+function automationTuning(value: string | undefined, fallback: number) {
+  const tuned = Number(value)
+  return Number.isSafeInteger(tuned) && tuned > 0 ? tuned : fallback
+}
+
 function optionalString(value: string | undefined) {
   const trimmed = value?.trim()
   return trimmed ? trimmed : undefined
+}
+
+function readOptionalSecretFile(envName: string, pathValue: string | undefined) {
+  const filePath = optionalString(pathValue)
+  if (!filePath) {
+    return undefined
+  }
+  try {
+    return readFileSync(filePath, "utf8").trim()
+  } catch {
+    throw new Error(`${envName} must point to a readable file`)
+  }
 }
 
 export type DenOrgMode = "single_org" | "multi_org"
@@ -257,6 +103,36 @@ export function parseSingleOrgAllowPublicSignup(value: string | undefined, orgMo
   throw new Error("DEN_SINGLE_ORG_ALLOW_PUBLIC_SIGNUP must be true or false")
 }
 
+export function parseApiKeyRateLimitMax(value: string | undefined): number {
+  const trimmed = value?.trim()
+  if (!trimmed) return DEN_API_KEY_RATE_LIMIT_MAX_DEFAULT
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error("DEN_API_KEY_RATE_LIMIT_MAX must be a whole number of at least 1")
+  }
+  return parsed
+}
+
+export function parseScimRateLimitMax(value: string | undefined): number {
+  const trimmed = value?.trim()
+  if (!trimmed) return 1500
+  const parsed = Number(trimmed)
+  if (!/^\d+$/.test(trimmed) || parsed < 60 || parsed > 6000) {
+    throw new Error("DEN_SCIM_RATE_LIMIT_MAX must be a whole number from 60 to 6000")
+  }
+  return parsed
+}
+
+function parseShutdownDrainMs(value: string | undefined): number {
+  if (value === undefined) return 240_000
+  const trimmed = value.trim()
+  const parsed = Number(trimmed)
+  if (!/^\d+$/.test(trimmed) || parsed < 1_000 || parsed > 3_600_000) {
+    throw new Error("DEN_SHUTDOWN_DRAIN_MS must be a whole number from 1000 to 3600000")
+  }
+  return parsed
+}
+
 function normalizeOrigin(origin: string) {
   const value = origin.trim()
   if (value === "*") {
@@ -265,26 +141,69 @@ function normalizeOrigin(origin: string) {
   return value.replace(/\/+$/, "")
 }
 
-function normalizeDiagnosticsOrigin(value: string | undefined, allowInsecureHttp: boolean) {
-  const configured = optionalString(value) ?? DEFAULT_DEN_DIAGNOSTICS_ORIGIN
+function normalizePublicWebOrigin(origin: string) {
+  const value = origin.trim()
+  const url = new URL(value)
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("BETTER_AUTH_URL or DEN_BASE_URL must use http or https")
+  }
+  return url.origin
+}
+
+function isLoopbackHostname(hostname: string) {
+  return hostname === "localhost" || hostname === "0.0.0.0" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]"
+}
+
+function denBaseUrlIsLoopback(denBaseUrl: string | undefined) {
+  if (!denBaseUrl) return false
+  try {
+    return isLoopbackHostname(new URL(denBaseUrl).hostname)
+  } catch {
+    return false
+  }
+}
+
+function deriveApiPublicUrlFromWebOrigin(input: { devMode: boolean; port: number; webOrigin: string }) {
+  const web = new URL(input.webOrigin)
+  if (input.devMode && isLoopbackHostname(web.hostname)) {
+    return `http://127.0.0.1:${input.port}`
+  }
+  const api = new URL(web.toString())
+  api.hostname = `api.${web.hostname}`
+  return api.origin
+}
+
+function isLocalRedisHost(hostname: string) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1"
+}
+
+function parseBooleanFlag(value: string | undefined) {
+  const normalized = value?.trim().toLowerCase()
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on"
+}
+
+function normalizeRedisUrl(value: string | undefined, allowInsecureInternal: boolean) {
+  const configured = optionalString(value)
+  if (!configured) {
+    return undefined
+  }
 
   let url: URL
   try {
     url = new URL(configured)
   } catch {
-    throw new Error("DEN_DIAGNOSTICS_ORIGIN must be an absolute http or https origin.")
+    throw new Error("DATABASE_REDIS_URL must be an absolute redis:// or rediss:// URL.")
   }
 
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error("DEN_DIAGNOSTICS_ORIGIN must be an absolute http or https origin.")
+  if (url.protocol !== "redis:" && url.protocol !== "rediss:") {
+    throw new Error("DATABASE_REDIS_URL must use redis:// or rediss://.")
   }
-  if (url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) {
-    throw new Error("DEN_DIAGNOSTICS_ORIGIN cannot contain credentials, a path, a query string, or a fragment.")
+
+  if (url.protocol === "redis:" && !isLocalRedisHost(url.hostname) && !allowInsecureInternal) {
+    throw new Error("DATABASE_REDIS_URL must use rediss:// for non-local Redis endpoints unless DATABASE_REDIS_ALLOW_INSECURE_INTERNAL=1 is set for a trusted private network.")
   }
-  if (url.protocol !== "https:" && !allowInsecureHttp) {
-    throw new Error("DEN_DIAGNOSTICS_ORIGIN must use HTTPS outside development.")
-  }
-  return url.origin
+
+  return url.toString()
 }
 
 function normalizeOptionalHttpsOrigin(envName: string, value: string | undefined) {
@@ -330,78 +249,165 @@ function normalizeAbsoluteUrlCsv(envName: string, value: string | undefined) {
   return entries.map((entry) => normalizeOrigin(entry))
 }
 
-const corsOrigins = splitCsv(parsed.CORS_ORIGINS).map((origin) => normalizeOrigin(origin))
-const betterAuthTrustedOrigins = splitCsv(parsed.DEN_BETTER_AUTH_TRUSTED_ORIGINS)
-  .map((origin) => normalizeOrigin(origin))
-const mcpResourceUrl = optionalString(parsed.DEN_MCP_RESOURCE_URL)
+const configuredDenUrls = optionalString(parsed.DEN_BASE_URL)
+  ? denUrls({ DEN_BASE_URL: parsed.DEN_BASE_URL })
+  : undefined
+const configuredDenWebOrigin = configuredDenUrls?.web
+const betterAuthUrlInput = optionalString(parsed.BETTER_AUTH_URL) ?? configuredDenUrls?.web
+if (!betterAuthUrlInput) {
+  throw new Error("BETTER_AUTH_URL or DEN_BASE_URL is required")
+}
+const betterAuthUrl = normalizeOrigin(betterAuthUrlInput)
+const betterAuthPublicWebOrigin = normalizePublicWebOrigin(betterAuthUrl)
+const derivedWebOrigins = uniqueStrings([
+  ...(configuredDenWebOrigin ? [configuredDenWebOrigin] : []),
+  betterAuthPublicWebOrigin,
+])
+const corsOrigins = uniqueStrings([
+  ...derivedWebOrigins,
+  ...splitCsv(parsed.CORS_ORIGINS).map((origin) => normalizeOrigin(origin)),
+])
+const betterAuthTrustedOrigins = uniqueStrings([
+  ...derivedWebOrigins,
+  ...splitCsv(parsed.DEN_BETTER_AUTH_TRUSTED_ORIGINS).map((origin) => normalizeOrigin(origin)),
+])
+const configuredMcpResourceUrl = optionalString(parsed.DEN_MCP_RESOURCE_URL)
 const mcpAdditionalResources = normalizeAbsoluteUrlCsv(
   "DEN_MCP_ADDITIONAL_RESOURCES",
   parsed.DEN_MCP_ADDITIONAL_RESOURCES,
 )
 
-const polarFeatureGateEnabled =
-  (parsed.POLAR_FEATURE_GATE_ENABLED ?? "false").toLowerCase() === "true"
-
 const planGatingEnabled =
   (parsed.DEN_PLAN_GATING_ENABLED ?? "false").toLowerCase() === "true"
 
-// Deprecated compatibility knob for organization install links. The environment
-// variable is still parsed so existing deployment configs keep starting, but
-// organizationInstallLinksEnabled ignores this value: install links are
-// default-on unless org metadata explicitly disables them.
-const installLinksGatingEnabled =
-  (parsed.DEN_INSTALL_LINKS_GATING_ENABLED ?? String(planGatingEnabled)).toLowerCase() === "true"
+const initialAdminBootstrapCode = optionalString(parsed.DEN_INITIAL_ADMIN_BOOTSTRAP_CODE)
+  ?? readOptionalSecretFile("DEN_INITIAL_ADMIN_BOOTSTRAP_CODE_FILE", parsed.DEN_INITIAL_ADMIN_BOOTSTRAP_CODE_FILE)
+const generatedArtifactViewsEnabled =
+  (parsed.DEN_GENERATED_ARTIFACT_VIEWS_ENABLED ?? "false").trim().toLowerCase() === "true"
 
-// Exchange mode is the zero-config default. Signed mode is an explicit v2
-// opt-in because its public key must already be trusted by the desktop build.
-const connectLinkMode = parsed.DEN_CONNECT_LINK_MODE ?? "exchange"
-const connectLinkPrivateKeyPem = optionalString(parsed.DEN_CONNECT_LINK_PRIVATE_KEY)
-const connectLinkKid = optionalString(parsed.DEN_CONNECT_LINK_KEY_ID)
-if (connectLinkMode === "signed" && (!connectLinkPrivateKeyPem || !connectLinkKid)) {
-  throw new Error(
-    "DEN_CONNECT_LINK_MODE=signed requires DEN_CONNECT_LINK_PRIVATE_KEY and DEN_CONNECT_LINK_KEY_ID.",
-  )
+const appMcpServersEnabled = parseBooleanFlag(optionalString(parsed.DEN_APP_MCP_SERVERS_ENABLED) ?? "true")
+
+const automationsRuntimeEnabled = parseBooleanFlag(
+  parsed.DEN_AUTOMATIONS_RUNTIME_ENABLED
+    ?? parsed.DEN_AUTOMATIONS_ENABLED
+    ?? "true",
+)
+const automationsEnabled = automationsRuntimeEnabled
+  && parseBooleanFlag(parsed.DEN_AUTOMATIONS_ENABLED ?? "true")
+const dashboardsEnabled = parseBooleanFlag(parsed.DEN_DASHBOARDS_ENABLED ?? "false")
+
+const featureEnvironment = parseFeatureEnvironment(process.env)
+const fatalFeatureProblems = featureEnvironment.problems.filter((problem) => problem.fatal)
+if (fatalFeatureProblems.length > 0) {
+  throw new Error(fatalFeatureProblems.map((problem) => `${problem.variable} ${problem.message}`).join(" "))
 }
-const connectLink = connectLinkMode === "signed" && connectLinkPrivateKeyPem && connectLinkKid
-  ? { privateKeyPem: connectLinkPrivateKeyPem, kid: connectLinkKid }
-  : null
+for (const problem of featureEnvironment.problems) {
+  console.warn(`[features] ${problem.variable} ${problem.message}`)
+}
 
-// Deprecated compatibility knob for member-facing org MCP connections. The
-// environment variable is still parsed so existing deployment configs keep
-// starting, but memberFacingMcpConnectionsEnabled ignores this value: Connect is
-// default-on unless org metadata explicitly disables it.
-const mcpConnectionsGatingEnabled =
-  (parsed.DEN_MCP_CONNECTIONS_GATING_ENABLED ?? "false").toLowerCase() === "true"
+const corsHandledByEdge = parseBooleanFlag(parsed.DEN_CORS_HANDLED_BY_EDGE ?? "false")
+const openworkWebEnabled = parseBooleanFlag(parsed.DEN_OPENWORK_WEB_ENABLED ?? "false")
+
+const configSecretEnvAllowlist = partitionConfigSecretEnvAllowlist(splitCsv(parsed.DEN_CONFIG_BLOB_SECRET_ENV_ALLOWLIST))
+for (const { entry, problem } of configSecretEnvAllowlist.ignored) {
+  console.warn(`[config-blobs] DEN_CONFIG_BLOB_SECRET_ENV_ALLOWLIST entry "${entry}" is ignored: ${problem}`)
+}
 
 const devMode = (parsed.OPENWORK_DEV_MODE ?? "0").trim() === "1"
-const botIdProtectionEnabled = (parsed.DEN_BOTID_PROTECTION_ENABLED ?? "0").trim() === "1"
-const diagnosticsOrigin = normalizeDiagnosticsOrigin(parsed.DEN_DIAGNOSTICS_ORIGIN, devMode)
-const diagnosticsBearerToken = optionalString(parsed.DEN_DIAGNOSTICS_BEARER_TOKEN)
-if (diagnosticsBearerToken && diagnosticsBearerToken.length < 24) {
-  throw new Error("DEN_DIAGNOSTICS_BEARER_TOKEN must contain at least 24 characters.")
-}
-const apiPublicUrl = normalizeConfiguredPublicApiBaseUrl(parsed.DEN_API_PUBLIC_URL, {
-  allowInsecureHttp: devMode,
+const artifactStorage = resolveArtifactStorageConfig({
+  backend: parsed.DEN_ARTIFACT_STORAGE_BACKEND,
+  localDir: parsed.DEN_ARTIFACT_STORAGE_LOCAL_DIR,
+  cellUrl: parsed.DEN_ARTIFACT_STORAGE_CELL_URL,
+  cellToken: parsed.DEN_ARTIFACT_STORAGE_CELL_TOKEN,
+  workerdUrl: parsed.DEN_ARTIFACT_STORAGE_WORKERD_URL,
+  workerdToken: parsed.DEN_ARTIFACT_STORAGE_WORKERD_TOKEN,
+  celldUrl: parsed.DEN_ARTIFACT_STORAGE_CELLD_URL,
+  celldToken: parsed.DEN_ARTIFACT_STORAGE_CELLD_TOKEN,
+  maxBytes: parsed.DEN_ARTIFACT_STORAGE_MAX_BYTES,
+  maxRows: parsed.DEN_ARTIFACT_STORAGE_MAX_ROWS,
+  devMode,
 })
+const port = Number(parsed.PORT ?? "8790")
+const botIdProtectionEnabled = (parsed.DEN_BOTID_PROTECTION_ENABLED ?? "0").trim() === "1"
+const maintenanceToken = optionalString(parsed.DEN_MAINTENANCE_TOKEN)
+if (maintenanceToken && maintenanceToken.length < 24) {
+  throw new Error("DEN_MAINTENANCE_TOKEN must contain at least 24 characters.")
+}
+const headlessRunnerCallbackToken = optionalString(parsed.DEN_HEADLESS_RUNNER_CALLBACK_TOKEN)
+if (headlessRunnerCallbackToken && headlessRunnerCallbackToken.length < 32) {
+  throw new Error("DEN_HEADLESS_RUNNER_CALLBACK_TOKEN must contain at least 32 characters.")
+}
+if (headlessRunnerCallbackToken && headlessRunnerCallbackToken === optionalString(parsed.DEN_HEADLESS_RUNNER_TOKEN)) {
+  throw new Error("DEN_HEADLESS_RUNNER_CALLBACK_TOKEN must differ from DEN_HEADLESS_RUNNER_TOKEN.")
+}
+const webClientIpSecret = optionalString(parsed.DEN_WEB_CLIENT_IP_SECRET)
+if (webClientIpSecret && webClientIpSecret.length < CLIENT_IP_SECRET_MIN_LENGTH) {
+  throw new Error(`DEN_WEB_CLIENT_IP_SECRET must contain at least ${CLIENT_IP_SECRET_MIN_LENGTH} characters.`)
+}
+const derivedDenApiPublicUrl = configuredDenUrls && devMode && denBaseUrlIsLoopback(configuredDenUrls.web)
+  ? `http://127.0.0.1:${port}`
+  : configuredDenUrls?.api ?? deriveApiPublicUrlFromWebOrigin({ devMode, port, webOrigin: betterAuthPublicWebOrigin })
+const apiPublicUrl = normalizeConfiguredPublicApiBaseUrl(
+  optionalString(parsed.DEN_API_PUBLIC_URL) ?? derivedDenApiPublicUrl,
+  {
+    allowInsecureHttp: devMode,
+  },
+)
+function deriveBetterAuthCookieDomain(input: { webOrigin: string; apiPublicUrl: string | undefined }) {
+  if (!input.apiPublicUrl) return undefined
+  const web = new URL(input.webOrigin)
+  const api = new URL(input.apiPublicUrl)
+  if (web.protocol !== "https:" || api.protocol !== "https:") return undefined
+  const webHost = web.hostname.toLowerCase()
+  const apiHost = api.hostname.toLowerCase()
+  return apiHost.endsWith(`.${webHost}`) ? webHost : undefined
+}
+function normalizeBetterAuthCookieDomain(value: string | undefined) {
+  const configured = optionalString(value)
+  if (!configured) return undefined
+
+  const domain = configured.replace(/^\.+/, "").trim().toLowerCase()
+  if (!domain) {
+    throw new Error("DEN_BETTER_AUTH_COOKIE_DOMAIN must be a domain name, not an empty value.")
+  }
+
+  let parsedDomain: URL
+  try {
+    parsedDomain = new URL(`https://${domain}`)
+  } catch {
+    throw new Error("DEN_BETTER_AUTH_COOKIE_DOMAIN must be a valid domain name without protocol, path, query, or fragment.")
+  }
+
+  if (parsedDomain.hostname !== domain || parsedDomain.port || parsedDomain.username || parsedDomain.password || parsedDomain.pathname !== "/" || parsedDomain.search || parsedDomain.hash) {
+    throw new Error("DEN_BETTER_AUTH_COOKIE_DOMAIN must be a valid domain name without protocol, path, query, or fragment.")
+  }
+
+  return domain
+}
+const betterAuthCookieDomain = normalizeBetterAuthCookieDomain(parsed.DEN_BETTER_AUTH_COOKIE_DOMAIN) ?? deriveBetterAuthCookieDomain({
+  webOrigin: betterAuthPublicWebOrigin,
+  apiPublicUrl,
+})
+const mcpResourceUrl = configuredMcpResourceUrl ?? (configuredDenUrls ? `${apiPublicUrl}/mcp` : undefined)
 const publicUrlTrustedOrigins = Array.from(new Set([
   ...corsOrigins,
   ...betterAuthTrustedOrigins,
 ])).filter((origin) => origin !== "*")
+const publicProxyTrustedOrigins = Array.from(new Set([
+  betterAuthUrl,
+  ...publicUrlTrustedOrigins,
+]))
 const orgMode = parseDenOrgMode(parsed.DEN_ORG_MODE)
-// SSRF guard for External MCP Connection URLs: on hosted (multi-tenant)
-// deployments, Den must not fetch private/reserved addresses on behalf of
-// users. Self-hosted deployments whose MCP servers legitimately live on a
-// private network can opt out with DEN_ALLOW_PRIVATE_MCP_URLS=1; local dev
-// (OPENWORK_DEV_MODE=1) is exempt automatically so evals against a local
-// stand-in server keep working.
 const allowPrivateMcpUrls = devMode || (parsed.DEN_ALLOW_PRIVATE_MCP_URLS ?? "0").trim() === "1"
+const allowInsecureInternalRedis = parseBooleanFlag(parsed.DATABASE_REDIS_ALLOW_INSECURE_INTERNAL)
 const requireEmailVerification = parsed.DEN_REQUIRE_EMAIL_VERIFICATION === undefined
   ? orgMode === "multi_org" && !devMode
   : parsed.DEN_REQUIRE_EMAIL_VERIFICATION.trim().toLowerCase() !== "false"
 const passwordBreachScreeningEnabled = parsed.DEN_PASSWORD_BREACH_SCREENING_ENABLED === undefined
   ? true
   : parsed.DEN_PASSWORD_BREACH_SCREENING_ENABLED.trim().toLowerCase() !== "false"
-const port = Number(parsed.PORT ?? "8790")
+const apiKeyRateLimitMax = parseApiKeyRateLimitMax(parsed.DEN_API_KEY_RATE_LIMIT_MAX)
+const scimRateLimitMax = parseScimRateLimitMax(parsed.DEN_SCIM_RATE_LIMIT_MAX)
 
 const daytonaSandboxPublic =
   (parsed.DAYTONA_SANDBOX_PUBLIC ?? "false").toLowerCase() === "true"
@@ -415,13 +421,38 @@ const planetscaleCredentials =
       }
     : null
 
+const readReplicaCredentials = readReplicaCredentialsFromEnv(parsed)
+
+const sandboxWorkplaceUrl = optionalString(parsed.DEN_SANDBOX_WORKPLACE_URL)
+  ?? (featureEnvironment.deployment === "cloud" ? "https://open-workplace-workshop.onrender.com" : null)
+const sandboxBookingUrl = optionalString(parsed.DEN_SANDBOX_BOOKING_URL)
+  ?? (featureEnvironment.deployment === "cloud" ? "https://openworklabs.com/enterprise#book" : null)
+const sandboxGatewayApiKey = optionalString(parsed.DEN_SANDBOX_GATEWAY_API_KEY)
+const sandboxGatewayProvider = optionalString(parsed.DEN_SANDBOX_GATEWAY_PROVIDER) ?? (sandboxGatewayApiKey ? "openai" : "openrouter")
+const sandboxMintsOpenRouterKeys = !sandboxGatewayApiKey && sandboxGatewayProvider === "openrouter" && Boolean(optionalString(parsed.OPENROUTER_MANAGEMENT_API_KEY))
+const sandboxDefaultModels = sandboxGatewayProvider === "openrouter"
+  ? "openai/gpt-6.1-sol,anthropic/claude-sonnet-5.5,deepseek/deepseek-v4.1-flash"
+  : "gpt-6-luna"
+const sandboxCreditUsd = Number.parseInt(optionalString(parsed.DEN_SANDBOX_CREDIT_USD) ?? "50", 10)
+
 export const env = {
+  shutdownDrainMs: parseShutdownDrainMs(parsed.DEN_SHUTDOWN_DRAIN_MS),
   databaseUrl: parsed.DATABASE_URL,
   dbEncryptionKey: optionalString(parsed.DEN_DB_ENCRYPTION_KEY),
+  secretsBrokerPublicKey: optionalString(parsed.DEN_SECRETS_BROKER_PUBLIC_KEY),
+  secretsBrokerPrivateKey: optionalString(parsed.DEN_SECRETS_BROKER_PRIVATE_KEY),
   dbMode: parsed.DB_MODE ?? (parsed.DATABASE_URL ? "mysql" : "planetscale"),
   planetscale: planetscaleCredentials,
+  readReplica: readReplicaCredentials,
   betterAuthSecret: parsed.BETTER_AUTH_SECRET,
-  betterAuthUrl: normalizeOrigin(parsed.BETTER_AUTH_URL),
+  betterAuthUrl,
+  betterAuthCookieDomain,
+  authCookiePrefix: parsed.DEN_AUTH_COOKIE_PREFIX ?? "openwork-den",
+  trustedProxies: splitCsv(parsed.DEN_TRUSTED_PROXIES),
+  webClientIpSecret,
+  webUrl: normalizePublicWebOrigin(betterAuthUrl),
+  databaseRedisUrl: normalizeRedisUrl(parsed.DATABASE_REDIS_URL, allowInsecureInternalRedis),
+  databaseRedisAllowInsecureInternal: allowInsecureInternalRedis,
   mcpResourceUrl: mcpResourceUrl
     ? normalizeOrigin(mcpResourceUrl)
     : devMode
@@ -429,26 +460,45 @@ export const env = {
       : undefined,
   mcpAdditionalResources,
   betterAuthTrustedOrigins: betterAuthTrustedOrigins.length > 0 ? betterAuthTrustedOrigins : corsOrigins,
-  // Extra hostnames that serve the den-web frontend (and therefore expose
-  // the Den API behind the /api/den proxy path). Entries starting with "."
-  // are treated as suffix matches, e.g. ".example.com".
-  webAppHosts: splitCsv(parsed.DEN_WEB_APP_HOSTS).map((host) => host.toLowerCase()),
+  webAppHosts: uniqueStrings([
+    ...derivedWebOrigins.map((origin) => new URL(origin).hostname.toLowerCase()),
+    ...splitCsv(parsed.DEN_WEB_APP_HOSTS).map((host) => host.toLowerCase()),
+  ]),
   devMode,
   botIdProtectionEnabled,
   allowPrivateMcpUrls,
-  diagnostics: {
-    origin: diagnosticsOrigin,
-    bearerToken: diagnosticsBearerToken,
+  sandboxLink: parseDeploymentSandboxLink(parsed, devMode),
+  configBlobs: {
+    secretEnvAllowlist: configSecretEnvAllowlist.allowed,
   },
+  maintenanceToken,
+  headlessRunnerCallbackToken,
+  agentEvaluationApiKey: optionalString(parsed.DEN_AGENT_EVALUATION_API_KEY),
   gatewayKey: optionalString(parsed.DEN_GATEWAY_KEY),
   gatewayOrigin: normalizeOptionalHttpsOrigin("DEN_GATEWAY_ORIGIN", parsed.DEN_GATEWAY_ORIGIN),
   planGatingEnabled,
-  installLinksGatingEnabled,
-  connectLink,
-  mcpConnectionsGatingEnabled,
+  generatedArtifactViewsEnabled,
+  appMcpServersEnabled,
+  artifactStorage,
   scimMaintenanceIntervalMs: Number(parsed.SCIM_MAINTENANCE_INTERVAL_MS ?? "300000"),
+  lifecycleEmails: {
+    enabled: parsed.LIFECYCLE_EMAILS_ENABLED?.trim() === "1",
+    intervalMs: Number(parsed.LIFECYCLE_EMAILS_INTERVAL_MS ?? "900000"),
+  },
+  adminMetrics: {
+    enabled: parsed.ADMIN_METRICS_REFRESH_ENABLED?.trim() !== "0",
+    fastIntervalMs: Math.max(60_000, Number(parsed.ADMIN_METRICS_FAST_INTERVAL_MS ?? "300000") || 300_000),
+    heavyIntervalMs: Math.max(300_000, Number(parsed.ADMIN_METRICS_HEAVY_INTERVAL_MS ?? "1800000") || 1_800_000),
+  },
+  mcpRegistrationProbe: {
+    enabled: parsed.MCP_REGISTRATION_PROBE_ENABLED?.trim() === "1",
+    tryRegistration: parsed.MCP_REGISTRATION_PROBE_TRY_REGISTRATION?.trim() === "1",
+    intervalMs: Math.max(3_600_000, Number(parsed.MCP_REGISTRATION_PROBE_INTERVAL_MS ?? "86400000") || 86_400_000),
+  },
   requireEmailVerification,
   passwordBreachScreeningEnabled,
+  apiKeyRateLimitMax,
+  scimRateLimitMax,
   github: {
     clientId: optionalString(parsed.GITHUB_CLIENT_ID),
     clientSecret: optionalString(parsed.GITHUB_CLIENT_SECRET),
@@ -460,26 +510,52 @@ export const env = {
     privateKey: optionalString(parsed.GITHUB_CONNECTOR_APP_PRIVATE_KEY),
     webhookSecret: optionalString(parsed.GITHUB_CONNECTOR_APP_WEBHOOK_SECRET),
   },
+  githubCloudCodingApp: {
+    appId: optionalString(parsed.GITHUB_CLOUD_CODING_APP_ID),
+    slug: optionalString(parsed.GITHUB_CLOUD_CODING_APP_SLUG),
+    clientId: optionalString(parsed.GITHUB_CLOUD_CODING_APP_CLIENT_ID),
+    clientSecret: optionalString(parsed.GITHUB_CLOUD_CODING_APP_CLIENT_SECRET),
+    privateKey: optionalString(parsed.GITHUB_CLOUD_CODING_APP_PRIVATE_KEY),
+    webhookSecret: optionalString(parsed.GITHUB_CLOUD_CODING_APP_WEBHOOK_SECRET),
+    apiBaseUrl: (optionalString(parsed.GITHUB_CLOUD_CODING_API_BASE) ?? "https://api.github.com").replace(/\/+$/, ""),
+    webBaseUrl: (optionalString(parsed.GITHUB_CLOUD_CODING_WEB_BASE) ?? "https://github.com").replace(/\/+$/, ""),
+  },
+  githubSync: {
+    workerIntervalMs: Number(parsed.GITHUB_SYNC_WORKER_INTERVAL_MS ?? "5000"),
+    retryBaseMs: Number(parsed.GITHUB_SYNC_RETRY_BASE_MS ?? "30000"),
+    maxAttempts: Number(parsed.GITHUB_SYNC_MAX_ATTEMPTS ?? "5"),
+    reconcileBatchSize: Number(parsed.GITHUB_RECONCILE_BATCH_SIZE ?? "25"),
+    reconcileMinAgeMs: Number(parsed.GITHUB_RECONCILE_MIN_AGE_MS ?? "21600000"),
+    reconcileMaxBatches: Number(parsed.GITHUB_RECONCILE_MAX_BATCHES ?? "20"),
+    reconcileRunBudgetMs: Number(parsed.GITHUB_RECONCILE_RUN_BUDGET_MS ?? "45000"),
+    reconcileProbeConcurrency: Number(parsed.GITHUB_RECONCILE_PROBE_CONCURRENCY ?? "4"),
+  },
   google: {
     clientId: optionalString(parsed.GOOGLE_CLIENT_ID),
     clientSecret: optionalString(parsed.GOOGLE_CLIENT_SECRET),
   },
   email: {
     from: optionalString(parsed.EMAIL_FROM),
+    url: optionalString(parsed.EMAIL_URL),
+    supportAddress: optionalString(parsed.EMAIL_SUPPORT_ADDRESS),
   },
   resend: {
     apiKey: optionalString(parsed.RESEND_API_KEY),
   },
   smtp: {
     host: optionalString(parsed.SMTP_HOST),
-    port: Number(parsed.SMTP_PORT ?? "587"),
+    port: Number(optionalString(parsed.SMTP_PORT) ?? "587"),
     user: optionalString(parsed.SMTP_USER),
     pass: optionalString(parsed.SMTP_PASS),
-    secure: (parsed.SMTP_SECURE ?? "false").toLowerCase() === "true",
+    secure: optionalString(parsed.SMTP_SECURE)?.toLowerCase() === "true",
   },
   loops: {
     apiKey: optionalString(parsed.LOOPS_API_KEY),
     marketingEnabled: parsed.LOOPS_MARKETING_ENABLED?.trim() === "1",
+  },
+  posthog: {
+    apiKey: optionalString(parsed.POSTHOG_KEY),
+    host: optionalString(parsed.POSTHOG_HOST) ?? "https://us.i.posthog.com",
   },
   linear: {
     apiKey: optionalString(parsed.LINEAR_API_KEY),
@@ -496,7 +572,6 @@ export const env = {
       .map((email) => email.toLowerCase()),
   },
   port,
-  workerProxyPort: Number(parsed.WORKER_PROXY_PORT ?? "8789"),
   corsOrigins,
   apiPublicUrl,
   serviceVersion: resolveDenServiceVersion({
@@ -504,15 +579,14 @@ export const env = {
     renderGitCommit: parsed.RENDER_GIT_COMMIT,
   }),
   publicUrlTrustedOrigins,
+  publicProxyTrustedOrigins,
   installerArtifactsDir: optionalString(parsed.OPENWORK_INSTALLER_ARTIFACTS_DIR),
-  // Standard desktop release assets: the release tag to download from,
-  // defaulting to the pinned app release this den-api build shipped with.
   installerReleaseTag: optionalString(parsed.OPENWORK_INSTALLER_RELEASE_TAG) ?? `v${denApiAppVersion.latestAppVersion}`,
   installerReleaseTagExplicit: optionalString(parsed.OPENWORK_INSTALLER_RELEASE_TAG) !== undefined,
   installerReleaseRepo: optionalString(parsed.OPENWORK_INSTALLER_RELEASE_REPO) ?? "different-ai/openwork",
   installerCacheDir: optionalString(parsed.OPENWORK_INSTALLER_CACHE_DIR) ?? path.join(os.tmpdir(), "openwork-desktop-artifacts"),
-  // Native-provider endpoint overrides for evals/self-host testing. Unset in
-  // production so Google, Microsoft Entra, and Graph use their public APIs.
+  desktopReleasesBaseUrl: optionalString(parsed.DEN_DESKTOP_RELEASES_BASE_URL),
+  desktopReleasesMode: parsed.DEN_DESKTOP_RELEASES_MODE ?? "github",
   googleOAuthAuthorizeUrl: optionalString(parsed.DEN_GOOGLE_OAUTH_AUTHORIZE_URL),
   googleOAuthTokenUrl: optionalString(parsed.DEN_GOOGLE_OAUTH_TOKEN_URL),
   googleOAuthUserinfoUrl: optionalString(parsed.DEN_GOOGLE_OAUTH_USERINFO_URL),
@@ -521,21 +595,80 @@ export const env = {
   microsoftOAuthTokenUrl: optionalString(parsed.DEN_MICROSOFT_OAUTH_TOKEN_URL),
   microsoftGraphBaseUrl: optionalString(parsed.DEN_MICROSOFT_GRAPH_BASE_URL),
   desktopDenBaseUrl: optionalString(parsed.DEN_DESKTOP_DEN_BASE_URL),
-  marketingUrl: optionalString(parsed.DEN_MARKETING_URL),
-  mcpClaimNamespace: normalizeOrigin(optionalString(parsed.DEN_MCP_CLAIM_NAMESPACE) ?? parsed.BETTER_AUTH_URL),
+  marketingUrl: optionalString(parsed.DEN_MARKETING_URL) ?? configuredDenUrls?.web,
+  poppy: {
+    domain: parsed.DEN_POPPY_ORGANIZATION_DOMAIN,
+    name: parsed.DEN_POPPY_ORGANIZATION_NAME,
+    logoUri: parsed.DEN_POPPY_ORGANIZATION_LOGO_URI,
+    clientIds: parsed.DEN_POPPY_CLIENT_IDS,
+  },
+  mcpClaimNamespace: normalizeOrigin(optionalString(parsed.DEN_MCP_CLAIM_NAMESPACE) ?? betterAuthUrl),
   bootstrapAdminEmails: splitCsv(parsed.DEN_BOOTSTRAP_ADMIN_EMAILS).map((email) => email.toLowerCase()),
-  provisionerMode: parsed.PROVISIONER_MODE ?? "stub",
+  initialAdminBootstrapCode,
+  provisionerMode: parsed.CLOUD_RUNTIME_PROVIDER ?? parsed.PROVISIONER_MODE ?? "stub",
   workerProvisioningReconcileIntervalMs: Number(parsed.WORKER_PROVISIONING_RECONCILE_INTERVAL_MS ?? "60000"),
-  workerProvisioningReconcileStaleMs: Number(parsed.WORKER_PROVISIONING_RECONCILE_STALE_MS ?? "1200000"),
+  workerProvisioningReconcileStaleMs: Number(parsed.WORKER_PROVISIONING_RECONCILE_STALE_MS ?? "180000"),
   workerProvisioningReconcileBatchSize: Number(parsed.WORKER_PROVISIONING_RECONCILE_BATCH_SIZE ?? "10"),
+  cloudProvisionDeadlineMs: Number(parsed.CLOUD_PROVISION_DEADLINE_MS ?? "900000"),
+  cloudMaterializationFailureCooldownMs: Number(parsed.CLOUD_MATERIALIZATION_FAILURE_COOLDOWN_MS ?? "120000"),
   cloudIdleStopMs: Number(parsed.CLOUD_IDLE_STOP_MINUTES ?? "30") * 60_000,
   cloudIdleLoopIntervalMs: Number(parsed.CLOUD_IDLE_LOOP_SECONDS ?? "60") * 1000,
   cloudIdleStopBatchSize: Number(parsed.CLOUD_IDLE_STOP_BATCH_SIZE ?? "10"),
+  cloudActivityProbeTimeoutMs: Number(parsed.CLOUD_ACTIVITY_PROBE_TIMEOUT_MS ?? "10000"),
+  cloudUnreachableGraceMs: Number(parsed.CLOUD_UNREACHABLE_GRACE_MS ?? "60000"),
+  cloudStopFlushTimeoutMs: Number(parsed.CLOUD_STOP_FLUSH_TIMEOUT_MS ?? "20000"),
   workerUrlTemplate: parsed.WORKER_URL_TEMPLATE,
   workerActivityBaseUrl:
     optionalString(parsed.WORKER_ACTIVITY_BASE_URL) ??
-    parsed.BETTER_AUTH_URL.trim().replace(/\/+$/, ""),
-  inferenceProxyBaseUrl: optionalString(parsed.INFERENCE_PROXY_BASE_URL) ?? "http://127.0.0.1:8791",
+    betterAuthUrl,
+  automations: {
+    enabled: automationsEnabled,
+    runtimeEnabled: automationsRuntimeEnabled,
+    pollIntervalMs: automationTuning(parsed.DEN_AUTOMATIONS_POLL_INTERVAL_MS, 15_000),
+    batchSize: automationTuning(parsed.DEN_AUTOMATIONS_BATCH_SIZE, 25),
+    maxConcurrency: automationTuning(parsed.DEN_AUTOMATIONS_MAX_CONCURRENCY, 4),
+    headlessMaxConcurrency: automationTuning(parsed.DEN_HEADLESS_AUTOMATIONS_MAX_CONCURRENCY, 16),
+    leaseMs: automationTuning(parsed.DEN_AUTOMATIONS_LEASE_MS, 60_000),
+    runTimeoutMs: automationTuning(parsed.DEN_AUTOMATIONS_RUN_TIMEOUT_MS, 900_000),
+    runnerClaimDeadlineMs: automationTuning(parsed.DEN_AUTOMATIONS_RUNNER_CLAIM_DEADLINE_MS, 900_000),
+  },
+  dashboardsEnabled,
+  sandbox: {
+    workplaceUrl: sandboxWorkplaceUrl,
+    bookingUrl: sandboxBookingUrl,
+    gateway: sandboxGatewayApiKey || sandboxMintsOpenRouterKeys
+      ? {
+          providerId: sandboxGatewayProvider,
+          modelIds: (optionalString(parsed.DEN_SANDBOX_GATEWAY_MODELS) ?? sandboxDefaultModels).split(",").map(value => value.trim()).filter(Boolean),
+          apiKey: sandboxGatewayApiKey ?? null,
+          creditUsd: sandboxMintsOpenRouterKeys ? (Number.isFinite(sandboxCreditUsd) && sandboxCreditUsd > 0 ? sandboxCreditUsd : 50) : null,
+        }
+      : null,
+  },
+  features: { deployment: featureEnvironment.deployment, locks: featureEnvironment.locks },
+  auditCaptureEnabled: parsed.DEN_AUDIT_CAPTURE_ENABLED === "true",
+  auditVisibilityEnabled: parsed.DEN_AUDIT_VISIBILITY_ENABLED === "true",
+  auditSelfHostedEnabled: parsed.DEN_AUDIT_SELF_HOSTED_ENABLED === "true",
+  auditRetention: {
+    platformDays: parsed.DEN_PLATFORM_AUDIT_RETENTION_DAYS,
+    organizationDays: parsed.DEN_AUDIT_RETENTION_DAYS,
+    oauthTokenGraceDays: parsed.DEN_OAUTH_TOKEN_RETENTION_GRACE_DAYS,
+    usageRefreshBatchLimit: parsed.DEN_AUDIT_PRUNE_BATCH_LIMIT,
+  },
+  corsHandledByEdge,
+  openworkWebEnabled,
+  workspaceCreateLimit: {
+    limit: parsed.DEN_WORKSPACE_CREATE_LIMIT,
+    contact: optionalString(parsed.DEN_WORKSPACE_CREATE_LIMIT_CONTACT) ?? "mailto:team@openworklabs.com",
+  },
+  openaiSafety: { webhookSecret: optionalString(parsed.OPENAI_SAFETY_WEBHOOK_SECRET), readKey: optionalString(parsed.OPENAI_SAFETY_READ_KEY) },
+  inferenceFree: readFreeInferenceConfig(process.env),
+  workbotFreeGrantSecret: readWorkbotFreeGrantSecret(process.env),
+  inferenceProxyBaseUrl: optionalString(parsed.GATEWAY_PROXY_BASE_URL) ?? "http://127.0.0.1:8791",
+  modelsPublicBaseUrl: gatewayDeployment.modelsPublicBaseUrl ?? optionalString(parsed.GATEWAY_PROXY_BASE_URL) ?? "http://127.0.0.1:8791",
+  gatewayEnabled: gatewayDeployment.enabled,
+  gatewayProxyBaseUrl: gatewayDeployment.proxyBaseUrl,
+  gatewayPublicBaseUrl: gatewayDeployment.publicBaseUrl ?? optionalString(parsed.GATEWAY_PROXY_BASE_URL) ?? "http://127.0.0.1:8791",
   openRouterManagementApiKey: optionalString(parsed.OPENROUTER_MANAGEMENT_API_KEY),
   openRouterWorkspaceId: optionalString(parsed.OPENROUTER_WORKSPACE_ID),
   stripe: {
@@ -543,6 +676,8 @@ export const env = {
     webhookSecret: optionalString(parsed.STRIPE_WEBHOOK_SECRET),
     inferencePriceId: optionalString(parsed.STRIPE_INFERENCE_PRICE_ID),
     seatPriceId: optionalString(parsed.STRIPE_SEAT_PRICE_ID),
+    enterprisePriceId: optionalString(parsed.STRIPE_ENTERPRISE_CARD_PRICE_ID),
+    openworkWebPriceId: optionalString(parsed.STRIPE_OPENWORK_WEB_PRICE_ID),
     billingSuccessUrl: optionalString(parsed.STRIPE_BILLING_SUCCESS_URL),
     billingCancelUrl: optionalString(parsed.STRIPE_BILLING_CANCEL_URL),
   },
@@ -551,7 +686,6 @@ export const env = {
     apiKey: parsed.RENDER_API_KEY,
     ownerId: parsed.RENDER_OWNER_ID,
     workerRepo:
-      // TODO(ent): require RENDER_WORKER_REPO for hosted/customer Render deployments instead of using OpenWork's public repo default.
       parsed.RENDER_WORKER_REPO ?? "https://github.com/different-ai/openwork",
     workerBranch: parsed.RENDER_WORKER_BRANCH ?? "dev",
     workerRootDir:
@@ -577,29 +711,43 @@ export const env = {
     teamSlug: parsed.VERCEL_TEAM_SLUG,
     dnsDomain: parsed.VERCEL_DNS_DOMAIN,
   },
-  polar: {
-    featureGateEnabled: polarFeatureGateEnabled,
-    apiBase: parsed.POLAR_API_BASE ?? "https://api.polar.sh",
-    accessToken: parsed.POLAR_ACCESS_TOKEN,
-    productId: parsed.POLAR_PRODUCT_ID,
-    benefitId: parsed.POLAR_BENEFIT_ID,
-    successUrl: parsed.POLAR_SUCCESS_URL,
-    returnUrl: parsed.POLAR_RETURN_URL,
-  },
+  ...(parsed.CLOUD_CHAT_FREESTYLE_API_KEY?.trim() ? { cloudChatFreestyleApiKey: parsed.CLOUD_CHAT_FREESTYLE_API_KEY.trim() } : {}),
   daytona: {
     envPath: optionalString(parsed.OPENWORK_DAYTONA_ENV_PATH),
     apiUrl: optionalString(parsed.DAYTONA_API_URL) ?? "https://app.daytona.io/api",
     apiKey: optionalString(parsed.DAYTONA_API_KEY),
     target: optionalString(parsed.DAYTONA_TARGET),
     snapshot: optionalString(parsed.DAYTONA_SNAPSHOT),
-    image: optionalString(parsed.DAYTONA_SANDBOX_IMAGE) ?? "node:20-bookworm",
+    sandboxClass: parsed.DAYTONA_SANDBOX_CLASS,
+    image: optionalString(parsed.DAYTONA_SANDBOX_IMAGE) ?? "node:24.24.0-bookworm",
     resources: {
       cpu: Number(parsed.DAYTONA_SANDBOX_CPU ?? "2"),
       memory: Number(parsed.DAYTONA_SANDBOX_MEMORY ?? "4"),
       disk: Number(parsed.DAYTONA_SANDBOX_DISK ?? "8"),
     },
+    sizes: {
+      small: {
+        snapshot: optionalString(parsed.DAYTONA_SNAPSHOT_SMALL),
+        cpu: parsed.DAYTONA_SANDBOX_CPU_SMALL,
+        memory: parsed.DAYTONA_SANDBOX_MEMORY_SMALL,
+        disk: parsed.DAYTONA_SANDBOX_DISK_SMALL,
+      },
+      medium: {
+        snapshot: optionalString(parsed.DAYTONA_SNAPSHOT_MEDIUM),
+        cpu: parsed.DAYTONA_SANDBOX_CPU_MEDIUM,
+        memory: parsed.DAYTONA_SANDBOX_MEMORY_MEDIUM,
+        disk: parsed.DAYTONA_SANDBOX_DISK_MEDIUM,
+      },
+      large: {
+        snapshot: optionalString(parsed.DAYTONA_SNAPSHOT_LARGE),
+        cpu: parsed.DAYTONA_SANDBOX_CPU_LARGE,
+        memory: parsed.DAYTONA_SANDBOX_MEMORY_LARGE,
+        disk: parsed.DAYTONA_SANDBOX_DISK_LARGE,
+      },
+    },
     public: daytonaSandboxPublic,
     autoStopInterval: Number(parsed.DAYTONA_SANDBOX_AUTO_STOP_INTERVAL ?? "0"),
+    autoPauseInterval: parsed.DAYTONA_SANDBOX_AUTO_PAUSE_INTERVAL,
     autoArchiveInterval: Number(
       parsed.DAYTONA_SANDBOX_AUTO_ARCHIVE_INTERVAL ?? "10080",
     ),
@@ -609,8 +757,6 @@ export const env = {
     signedPreviewExpiresSeconds: Number(
       parsed.DAYTONA_SIGNED_PREVIEW_EXPIRES_SECONDS ?? "86400",
     ),
-    workerProxyBaseUrl:
-      optionalString(parsed.DAYTONA_WORKER_PROXY_BASE_URL) ?? "http://workers.local",
     sandboxNamePrefix:
       optionalString(parsed.DAYTONA_SANDBOX_NAME_PREFIX) ?? "den-daytona-worker",
     sharedVolumeName:

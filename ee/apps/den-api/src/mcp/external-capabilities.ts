@@ -1,3 +1,7 @@
+import { personalAgentConnectorAccess } from "../personal-agents/connector-access.js"
+import type { CapabilityUsageSource } from "@openwork-ee/den-db/schema"
+import { observeConnectorCall } from "../capability-usage.js"
+import { connectorResultFailure, connectorToolResultFailure, markConnectorFailure } from "../observability/connector-outcome.js"
 import { and, eq, isNull } from "@openwork-ee/den-db/drizzle"
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -6,7 +10,6 @@ import {
   OPENWORK_CLOUD_MCP_CONNECTION_ACTION_SOURCE,
   OPENWORK_CLOUD_MCP_CONNECTION_ACTION_VERSION,
 } from "@openwork/types/den/mcp-connection-action"
-import { MemberTable } from "@openwork-ee/den-db/schema"
 import { normalizeDenTypeId, type DenTypeId } from "@openwork-ee/utils/typeid"
 import {
   getExternalMcpConnection,
@@ -14,7 +17,7 @@ import {
   memberCanUseExternalMcpConnection,
   type ExternalMcpConnectionRow,
 } from "../capability-sources/external-mcp-connections.js"
-import { callExternalMcpTool, listExternalMcpTools } from "../capability-sources/external-mcp-client-runtime.js"
+import { callExternalMcpTool, callListedExternalMcpTool, listExternalMcpTools } from "../capability-sources/external-mcp-client-runtime.js"
 import {
   EXTERNAL_MCP_TOOL_LIFECYCLE_TIMEOUT_MS,
   createExternalMcpLifecycleDeadline,
@@ -23,43 +26,63 @@ import {
 import {
   ExternalMcpDiagnosticError,
   externalMcpDiagnosticForLog,
+  isToolScopeRefusal,
   safeExternalMcpEndpointForLog,
   type ExternalMcpDiagnostic,
 } from "../capability-sources/external-mcp-diagnostics.js"
-import { getConnectedAccount } from "../capability-sources/oauth-credentials.js"
+import { getConnectedAccount, getConnectedAccountForListing } from "../capability-sources/oauth-credentials.js"
+import {
+  evaluateToolPolicy,
+  isToolDisabled,
+} from "../capability-sources/external-mcp-tool-policy.js"
+import { cache } from "../cache.js"
 import { db } from "../db.js"
 import { listTeamsForMember } from "../orgs.js"
+import { memberApiKeyRejected, memberApiKeyUsable, usesMemberApiKey } from "../capability-sources/member-api-key.js"
 import { openworkOrganizationConnectionsUrl, openworkYourConnectionsUrl } from "./connection-navigation.js"
 import {
   externalMcpToolSchemaDigest,
   validateExternalMcpToolArguments,
   type ExternalMcpArgumentIssue,
 } from "./external-mcp-tool-arguments.js"
-import { compareCapabilityMatches, tokenize } from "./search.js"
-import type { CapabilityMatch } from "./search.js"
-
-/**
- * Merges org-level External MCP Connections (capability-sources/) into the
- * same search_capabilities/execute_capability surface as the REST-derived
- * catalog (catalog.ts), without touching that catalog or the rich `/mcp`
- * endpoint at all. A connected external tool is namespaced
- * `mcp:<connectionId>:<toolName>` so execute_capability can tell it apart
- * from a REST operation name and dispatch to the real MCP client
- * (external-mcp-client.ts) instead of invokeMcpOperation.
- *
- * Everything here is scoped to the CALLING MEMBER, not just the org:
- * - Only connections the member has been granted (org-wide, direct, or via
- *   a team) are searchable/executable. Access is never implicit.
- * - For credentialMode "per_member" connections, calls run with the
- *   member's own connected account; if they haven't connected one yet,
- *   search surfaces the connection as needs_connection (so the agent can
- *   tell the human what to do) instead of silently hiding it.
- */
+import { compareCapabilityMatches, scoreText, tokenize } from "./search.js"
+import {
+  EXTERNAL_MCP_INPUT_MATCH_SCORE,
+  EXTERNAL_MCP_SEARCH_CONNECTION_LIMIT,
+  externalInputMatches,
+  externalInputSearchTerms,
+  scoreExternalTool,
+  selectExternalMcpSearchConnections,
+} from "./external-search-selection.js"
+import { cachedOrganizationFeatureContext } from "../features.js"
+import { markFeaturesUsed } from "../feature-usage.js"
+import type { CapabilityMatch, CapabilityToolAnnotations } from "./search.js"
+import { AGENT_SOURCE_BLOCKED_MESSAGE, agentMayUseExternalTool, agentReadAllowlist, type AgentReadAllowlist } from "./agent-read-sources.js"
+import { AGENT_TOOL_WITHHELD_MESSAGE, connectionsWithheld, toolsWithheld, WORKBOT_CONNECTION_WITHHELD_MESSAGE } from "./workbot-turn-limits.js"
+import { DEN_MCP_WRITE_SCOPE } from "./scopes.js"
+import { personalAgentExecution } from "./workbot-turn-limits.js"
+import { toolPermissionRefusal } from "../tool-permissions/dispatch.js"
+import { personalAgentCredentialMember } from "../personal-agents/shared-logins.js"
+import {
+  codemodeScriptPath,
+  resolveCodemodeConnectionNamespaceContext,
+  type CodemodeConnectionNamespaceContext,
+} from "./codemode-namespaces.js"
+import {
+  getExternalToolsSearchCache,
+  setExternalToolsSearchCache,
+  type ExternalToolsSearchCacheKey,
+} from "./external-tools-search-cache.js"
+import { cachedExternalToolCatalog, forgetExternalToolCatalog, type ExternalToolCatalogKey } from "./external-tool-catalog-cache.js"
+import { fingerprintReadinessIdentity } from "../capability-sources/external-mcp-readiness-identity.js"
+import { externalMcpWriteIdentity } from "../capability-sources/external-mcp-write-identity.js"
+import { withRequestReads } from "../request-reads.js"
 
 const EXTERNAL_CAPABILITY_PREFIX = "mcp:"
-export const EXTERNAL_MCP_SEARCH_CONNECTION_LIMIT = 16
-export const EXTERNAL_MCP_SEARCH_CONCURRENCY = 4
+export const EXTERNAL_MCP_SEARCH_CONCURRENCY = 8
 export const EXTERNAL_MCP_SEARCH_MATCH_LIMIT = 20
+const EXTERNAL_MCP_SEARCH_REQUEST_TIMEOUT_MS = 5_000
+const EXTERNAL_MCP_SEARCH_LIFECYCLE_TIMEOUT_MS = 8_000
 
 export function buildExternalCapabilityName(connectionId: string, toolName: string): string {
   return `${EXTERNAL_CAPABILITY_PREFIX}${connectionId}:${toolName}`
@@ -77,34 +100,68 @@ export function parseExternalCapabilityName(name: string): { connectionId: strin
 }
 
 export type McpMemberIdentity = {
+  userId?: string
   orgMembershipId: DenTypeId<"member">
   teamIds: DenTypeId<"team">[]
+  includeOrgWide?: boolean
+  withheldConnectionIds?: ReadonlySet<string>
+  withheldTools?: ReadonlyMap<string, ReadonlySet<string>>
+  personalAgentScopes?: ReadonlySet<string>
 }
 
-/**
- * Resolves the MCP principal (userId + organizationId from the bearer
- * token) to the member identity the grant checks need. Returns null when
- * the user has no active membership — callers should treat that as
- * zero external-capability access, not an error.
- */
 export async function resolveMcpMemberIdentity(input: {
   userId: string
   organizationId: string
 }): Promise<McpMemberIdentity | null> {
+  return (await resolveMcpMember(input))?.identity ?? null
+}
+
+export function mcpMemberForToken<T extends McpMemberIdentity>(member: T, scopes: ReadonlySet<string>): T {
+  const withheldConnectionIds = connectionsWithheld(scopes)
+  const withheldTools = toolsWithheld(scopes)
+  const personalAgentScopes = personalAgentExecution(scopes) === undefined ? undefined : scopes
+  if (!withheldConnectionIds && !withheldTools && !personalAgentScopes) return member
+  return {
+    ...member,
+    ...(withheldConnectionIds ? { withheldConnectionIds } : {}),
+    ...(withheldTools ? { withheldTools } : {}),
+    ...(personalAgentScopes ? { personalAgentScopes } : {}),
+  }
+}
+
+export function externalMcpToolWithheld(
+  member: Pick<McpMemberIdentity, "withheldTools"> | null | undefined,
+  connectionId: string,
+  toolName: string,
+): boolean {
+  return member?.withheldTools?.get(connectionId)?.has(toolName) === true
+}
+
+export function externalMcpConnectionHold(
+  connection: Pick<ExternalMcpConnectionRow, "id" | "name" | "oauthIssuerReviewRequiredAt">,
+  member: Pick<McpMemberIdentity, "withheldConnectionIds">,
+): { reason: "withheld_from_workbot" | "issuer_review"; message: string } | null {
+  if (member.withheldConnectionIds?.has(connection.id)) {
+    return { reason: "withheld_from_workbot", message: `"${connection.name}" ${WORKBOT_CONNECTION_WITHHELD_MESSAGE}` }
+  }
+  if (connection.oauthIssuerReviewRequiredAt) {
+    return { reason: "issuer_review", message: `"${connection.name}" is blocked until an organization admin reviews its changed OAuth issuer.` }
+  }
+  return null
+}
+
+export async function resolveMcpMember(input: {
+  userId: string
+  organizationId: string
+}): Promise<{ identity: McpMemberIdentity; teams: Awaited<ReturnType<typeof listTeamsForMember>> } | null> {
   const organizationId = normalizeDenTypeId("organization", input.organizationId)
-  const rows = await db
-    .select({ id: MemberTable.id })
-    .from(MemberTable)
-    .where(and(
-      eq(MemberTable.userId, normalizeDenTypeId("user", input.userId)),
-      eq(MemberTable.organizationId, organizationId),
-      isNull(MemberTable.removedAt),
-    ))
-    .limit(1)
-  const member = rows[0]
+  const member = await cache.org.membership({
+    organizationId,
+    userId: normalizeDenTypeId("user", input.userId),
+  })
   if (!member) return null
   const teams = await listTeamsForMember({ organizationId, memberId: member.id })
-  return { orgMembershipId: member.id, teamIds: teams.map((team) => team.id) }
+  return { identity: { userId: input.userId, orgMembershipId: member.id, teamIds: teams.map((team) => team.id) }, teams }
 }
 
 function hasSharedCredential(connection: ExternalMcpConnectionRow): boolean {
@@ -118,56 +175,23 @@ function redirectUriFor(redirectUriBase: string, connectionId: string): string {
   return `${redirectUriBase}/v1/mcp-connections/${encodeURIComponent(connectionId)}/connect/callback`
 }
 
-function scoreText(nameTokens: string[], summaryTokens: string[], queryTokens: string[]): number {
-  let score = 0
-  for (const queryToken of queryTokens) {
-    if (nameTokens.includes(queryToken)) {
-      score += 5
-    } else if (nameTokens.some((token) => token.startsWith(queryToken) || queryToken.startsWith(token))) {
-      score += 3
-    }
-    if (summaryTokens.includes(queryToken)) {
-      score += 2
-    }
-  }
-  return score
-}
-
-/**
- * A capability search must never turn an unbounded org connection list into
- * unbounded remote handshakes. Prefer connections whose names match the
- * query, keep source order as the deterministic tiebreaker, and enforce one
- * hard fanout ceiling before any provider network request is started.
- */
-export function selectExternalMcpSearchConnections<T extends { name: string }>(
-  connections: readonly T[],
-  queryTokens: string[],
-  limit = EXTERNAL_MCP_SEARCH_CONNECTION_LIMIT,
-): T[] {
-  return connections
-    .map((connection, index) => ({
-      connection,
-      index,
-      score: scoreText(tokenize(connection.name), tokenize(connection.name), queryTokens),
-    }))
-    .sort((left, right) => right.score - left.score || left.index - right.index)
-    .slice(0, Math.max(0, Math.min(limit, EXTERNAL_MCP_SEARCH_CONNECTION_LIMIT)))
-    .map(({ connection }) => connection)
-}
+type ExternalMcpTool = Awaited<ReturnType<typeof listExternalMcpTools>>[number]
 
 export type ExternalCapabilityMatch = CapabilityMatch & {
-  /** Exact MCP arguments schema returned by the provider's live tools/list. */
   argumentsSchema?: unknown
-  /** Stable digest used to detect a schema change between search and execute. */
   schemaDigest?: string
-  /** Tells the generic execute facade where MCP arguments must be supplied. */
   invocation?: { argumentsField: "body" }
-  /** Distinguishes a connection-health result from a callable capability. */
-  kind?: "connection_status"
-  /** Set for connection-level status rows: the tool exists but needs a human/admin fix before real tools can be listed. */
+  kind?: "connection_status" | "mcp_app"
   status?: "needs_connection" | "error"
   hint?: string
   connectionStatus?: ExternalConnectionStatus
+}
+
+export type ExternalMcpAppLaunch = {
+  connectionId: string
+  toolName: string
+  resourceUri: string
+  arguments: Record<string, unknown>
 }
 
 export type ExternalConnectionStatus = {
@@ -189,6 +213,24 @@ export type ExternalConnectionStatus = {
     surface: "openwork_your_connections" | "openwork_organization_connections" | "provider_admin_console" | "network_infrastructure" | "openwork_support"
     retry: "search_capabilities"
     url?: string
+    askForKey?: ConnectionKeyRequest
+  }
+}
+
+type ConnectionKeyRequest = {
+  capability: typeof CONNECTION_KEY_REQUEST_CAPABILITY
+  path: { connectionId: string }
+  body: { scope: "shared" | "personal" }
+}
+
+export const CONNECTION_KEY_REQUEST_CAPABILITY = "postMcpConnectionsCredentialPrompt"
+const ASK_FOR_KEY_HINT = "Ask the person for the key privately: execute connectionStatus.action.askForKey (its capability, path and body), then end your turn; OpenWork continues once the key is saved. Never request a key in chat or tool arguments."
+
+function connectionKeyRequest(connection: ConnectionStatusIdentity): ConnectionKeyRequest {
+  return {
+    capability: CONNECTION_KEY_REQUEST_CAPABILITY,
+    path: { connectionId: connection.id },
+    body: { scope: usesMemberApiKey(connection) ? "personal" : "shared" },
   }
 }
 
@@ -208,6 +250,17 @@ const PROVIDER_ADMIN_ACTION_PATTERN = /\b(?:app (?:is )?not installed|admin(?:is
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+export function externalMcpAppResourceUri(tool: { _meta?: unknown }): string | null {
+  const meta = isRecord(tool._meta) ? tool._meta : {}
+  const ui = isRecord(meta.ui) ? meta.ui : {}
+  const resourceUri = typeof ui.resourceUri === "string"
+    ? ui.resourceUri
+    : typeof meta["ui/resourceUri"] === "string"
+      ? meta["ui/resourceUri"]
+      : null
+  return resourceUri?.startsWith("ui://") ? resourceUri : null
 }
 
 function cappedErrorMessage(message: string): string {
@@ -251,7 +304,6 @@ export function upstreamErrorMessage(error: unknown): string {
         const parsedMessage = parsedErrorMessage(parsed)
         if (parsedMessage) return parsedMessage
       } catch {
-        // Try the next cause when the SDK wrapper contains partial or invalid JSON.
       }
     }
     if (message.trim()) return cappedErrorMessage(message)
@@ -267,6 +319,7 @@ export function externalMcpAuthErrorCode(
     .find((current) => current instanceof ExternalMcpDiagnosticError)
   if (diagnosticError instanceof ExternalMcpDiagnosticError) {
     if (diagnosticError.diagnostic.code === "MCP_OAUTH_INVALID_GRANT") return "invalid_grant"
+    if (isToolScopeRefusal(diagnosticError.diagnostic)) return null
     if (
       diagnosticError.diagnostic.phase === "AUTH_TOKEN_ACQUISITION"
       || diagnosticError.diagnostic.phase === "AUTH_RESOURCE_VALIDATION"
@@ -352,7 +405,7 @@ function actionNavigationUrl(input: {
   surface: ExternalConnectionStatus["action"]["surface"]
 }) {
   if (input.surface === "openwork_your_connections") return openworkYourConnectionsUrl(input.connectionId)
-  if (input.surface === "openwork_organization_connections") return openworkOrganizationConnectionsUrl()
+  if (input.surface === "openwork_organization_connections") return openworkOrganizationConnectionsUrl(input.connectionId)
   return undefined
 }
 
@@ -419,6 +472,31 @@ function providerAuthorizationConnectionStatus(input: {
   }
 }
 
+export function memberCredentialGap(
+  connection: ExternalMcpConnectionRow,
+  account: Awaited<ReturnType<typeof getConnectedAccount>>,
+): { message: string; status: ExternalConnectionStatus } | null {
+  if (usesMemberApiKey(connection)) {
+    if (memberApiKeyUsable(account)) return null
+    const rejected = memberApiKeyRejected(account)
+    const message = rejected
+      ? `Your ${connection.name} key was rejected. Replace your own key in Connect or Your Connections. Never paste a key into chat or tool arguments.`
+      : `Add your own ${connection.name} key in Connect or Your Connections. Never paste a key into chat or tool arguments.`
+    return {
+      message,
+      status: buildExternalConnectionStatus({
+        connection,
+        state: rejected ? "reauth_required" : "needs_connection",
+        errorCode: rejected ? "unauthorized" : "not_connected",
+        message,
+      }),
+    }
+  }
+  if (account?.accessToken) return null
+  const message = `You haven't connected your ${connection.name} account yet.`
+  return { message, status: buildExternalConnectionStatus({ connection, state: "needs_connection", errorCode: "not_connected", message }) }
+}
+
 export function buildExternalConnectionStatus(input: {
   connection: ConnectionStatusIdentity
   state: ExternalConnectionStatus["state"]
@@ -434,11 +512,6 @@ export function buildExternalConnectionStatus(input: {
     kind: OPENWORK_CLOUD_MCP_CONNECTION_ACTION_KIND,
     source: OPENWORK_CLOUD_MCP_CONNECTION_ACTION_SOURCE,
   } as const
-  // Once the failure is classified as reauthentication, credential ownership
-  // is the source of truth for who can repair it. A generic HTTP 400 during a
-  // refresh may classify the raw diagnostic as provider_admin, but routing a
-  // per-member expired token to a provider console contradicts the
-  // reauth_required state and prevents the client from offering reconnect.
   const diagnosticAction = input.diagnostic && input.state !== "reauth_required"
     ? diagnosticConnectionAction({ connection: input.connection, state: input.state, diagnostic: input.diagnostic })
     : null
@@ -476,7 +549,9 @@ export function buildExternalConnectionStatus(input: {
   const surface = actor === "member"
     ? "openwork_your_connections"
     : "openwork_organization_connections"
-  const actionType = input.state === "needs_connection"
+  const actionType = usesMemberApiKey(input.connection)
+    ? "update_credentials"
+    : input.state === "needs_connection"
     ? "connect"
     : input.connection.authType === "oauth"
       ? "reconnect"
@@ -510,9 +585,22 @@ export function buildExternalConnectionStatus(input: {
           label: `${actionVerb} ${connectionName}`,
           surface,
           retry: "search_capabilities",
+          ...(input.connection.authType === "apikey" ? { askForKey: connectionKeyRequest(input.connection) } : {}),
         },
       }),
   }
+}
+
+function toolDiscoveryFailureStatus(connection: ConnectionStatusIdentity, error: unknown): ExternalConnectionStatus {
+  const message = upstreamErrorMessage(error)
+  const authErrorCode = externalMcpAuthErrorCode(error, message)
+  return buildExternalConnectionStatus({
+    connection,
+    state: authErrorCode ? "reauth_required" : "provider_error",
+    errorCode: authErrorCode ?? "provider_error",
+    message,
+    diagnostic: error instanceof ExternalMcpDiagnosticError ? error.diagnostic : undefined,
+  })
 }
 
 function statusMatch(input: {
@@ -599,9 +687,6 @@ export async function collectBoundedExternalMcpSearchMatches<T>(input: {
   } finally {
     acceptingResults = false
     if (deadlineTimer) clearTimeout(deadlineTimer)
-    // Active MCP requests receive the same absolute deadline and abort their
-    // fetch at this point. Keep a rejection observer on the worker pool for
-    // the smaller class of non-fetch operations that cannot be cancelled.
     void workers.catch(() => undefined)
   }
   return retained
@@ -618,6 +703,82 @@ export function externalMcpSearchCoverageHint(coverage: ExternalMcpSearchCoverag
   return `External MCP search inspected ${coverage.probedConnections} of ${coverage.eligibleConnections} eligible connections. Results may be incomplete; narrow the query using a connection name and search again.`
 }
 
+export function externalToolsSearchCacheKey(connection: ExternalMcpConnectionRow, member: McpMemberIdentity): ExternalToolsSearchCacheKey | undefined {
+  if (usesMemberApiKey(connection)) return undefined
+  return {
+    organizationId: connection.organizationId,
+    connectionId: connection.id,
+    updatedAt: connection.updatedAt,
+    credentialMode: connection.credentialMode,
+    ...(connection.credentialMode === "per_member" ? { orgMembershipId: member.orgMembershipId } : {}),
+  }
+}
+
+export function cachedSearchTools(connection: ExternalMcpConnectionRow, member: McpMemberIdentity): ExternalMcpTool[] | undefined {
+  if (connection.toolPolicy?.allDisabled) return undefined
+  const key = externalToolsSearchCacheKey(connection, member)
+  const cached = key ? getExternalToolsSearchCache(key) : undefined
+  return cached?.outcome === "success" ? cached.tools.filter((tool) => !isToolDisabled(connection.toolPolicy, tool.name)) : undefined
+}
+
+export async function listExternalMcpToolsThroughSearchCache(input: {
+  connection: ExternalMcpConnectionRow
+  member: McpMemberIdentity
+  redirectUriBase: string
+  deadline: ExternalMcpLifecycleDeadline
+  requestTimeoutMs?: number
+}): Promise<ExternalMcpTool[]> {
+  const { connection } = input
+  const cacheKey = externalToolsSearchCacheKey(connection, input.member)
+  const cached = cacheKey ? getExternalToolsSearchCache(cacheKey) : undefined
+  if (cached?.outcome === "failure") throw cached.error
+  if (cached?.outcome === "success") return cached.tools
+  try {
+    const tools = await listExternalMcpTools(
+      connection,
+      redirectUriFor(input.redirectUriBase, connection.id),
+      connection.credentialMode === "per_member" ? { orgMembershipId: input.member.orgMembershipId } : undefined,
+      undefined,
+      input.deadline,
+      input.requestTimeoutMs,
+    )
+    if (cacheKey) setExternalToolsSearchCache(cacheKey, { outcome: "success", tools })
+    return tools
+  } catch (error) {
+    if (cacheKey) setExternalToolsSearchCache(cacheKey, { outcome: "failure", error })
+    throw error
+  }
+}
+
+const CONNECTION_CARD_HINT = "Execute this exact capability name once: it returns the live status, renders an actionable connection card for the member in compatible hosts, and includes the action to relay in text."
+
+function externalToolMatch(
+  connection: ExternalMcpConnectionRow,
+  tool: ExternalMcpTool,
+  score: number,
+  scriptNamespace?: string,
+): ExternalCapabilityMatch {
+  const summary = tool.description ?? tool.title ?? tool.name
+  const resourceUri = externalMcpAppResourceUri(tool)
+  return {
+    name: buildExternalCapabilityName(connection.id, tool.name),
+    method: "MCP",
+    path: connection.url,
+    score,
+    summary: `[${connection.name}] ${summary}`,
+    pathParams: [],
+    queryParams: [],
+    hasBody: true,
+    argumentsSchema: tool.inputSchema,
+    schemaDigest: externalMcpToolSchemaDigest(tool.inputSchema),
+    invocation: { argumentsField: "body" },
+    readOnly: providerMarksReadOnly(tool.annotations),
+    ...(tool.annotations ? { annotations: providerToolAnnotations(tool.annotations) } : {}),
+    ...(resourceUri ? { kind: "mcp_app" as const, mcpApp: { resourceUri } } : {}),
+    ...(scriptNamespace ? { scriptPath: codemodeScriptPath(scriptNamespace, tool.name) } : {}),
+  }
+}
+
 async function probeExternalMcpConnection(input: {
   connection: ExternalMcpConnectionRow
   member: McpMemberIdentity
@@ -625,12 +786,18 @@ async function probeExternalMcpConnection(input: {
   redirectUriBase: string
   limit: number
   deadline: ExternalMcpLifecycleDeadline
+  scriptNamespace?: string
+  toolVisible?: (toolName: string) => boolean
+  agent?: AgentReadAllowlist | null
+  scopes?: ReadonlySet<string>
+  rememberUnmatched?: (tools: readonly ExternalMcpTool[]) => void
 }): Promise<ExternalCapabilityMatch[]> {
   const matches: ExternalCapabilityMatch[] = []
   const add = (match: ExternalCapabilityMatch) => {
     mergeBoundedExternalCapabilityMatches(matches, [match], input.limit)
   }
   const connection = input.connection
+  if (connection.toolPolicy?.allDisabled) return matches
   if (connection.oauthIssuerReviewRequiredAt) {
     const nameTokens = tokenize(connection.name)
     const score = scoreText(nameTokens, nameTokens, input.queryTokens)
@@ -641,7 +808,7 @@ async function probeExternalMcpConnection(input: {
         score,
         summary: `[${connection.name}] OAuth provider settings changed and require administrator review.`,
         status: "error",
-        hint: `Ask an org admin to open OpenWork Cloud -> Connectors, review the live OAuth issuer for "${connection.name}", and reconnect if requested.`,
+        hint: `Ask an org admin to open OpenWork Cloud -> Connectors, review the live OAuth issuer for "${connection.name}", and reconnect if requested. ${CONNECTION_CARD_HINT}`,
         connectionStatus: buildExternalConnectionStatus({
           connection,
           state: "reauth_required",
@@ -653,27 +820,29 @@ async function probeExternalMcpConnection(input: {
     }
     return matches
   }
+  const credentialMemberId = await personalAgentCredentialMember({
+    scopes: input.scopes ?? input.member.personalAgentScopes, connection, actingMemberId: input.member.orgMembershipId,
+  })
   if (connection.credentialMode === "per_member") {
-    const account = await getConnectedAccount({
+    const account = await getConnectedAccountForListing({
       organizationId: connection.organizationId,
-      orgMembershipId: input.member.orgMembershipId,
+      orgMembershipId: credentialMemberId,
       providerId: connection.id,
     })
-    if (!account?.accessToken) {
-      // Granted but not yet connected: surface the connection itself (not
-      // its tools — we can't list them without the member's credential) so
-      // the agent can tell the human exactly what to do.
+    const gap = memberCredentialGap(connection, account)
+    if (gap) {
       const nameTokens = tokenize(connection.name)
       const score = scoreText(nameTokens, nameTokens, input.queryTokens)
       if (score > 0) {
-        const message = `You haven't connected your ${connection.name} account yet.`
         add(statusMatch({
           connection,
           score,
-          summary: `[${connection.name}] Available to you, but you haven't connected your ${connection.name} account yet.`,
+          summary: `[${connection.name}] ${gap.message}`,
           status: "needs_connection",
-          hint: `Ask the user to open OpenWork Cloud -> Your Connections and click Connect on "${connection.name}", then search again.`,
-          connectionStatus: buildExternalConnectionStatus({ connection, state: "needs_connection", errorCode: "not_connected", message }),
+          hint: usesMemberApiKey(connection)
+            ? `${ASK_FOR_KEY_HINT} Clients that cannot show the field: give the person connectionStatus.action.url. This is not an OAuth sign-in flow.`
+            : `Ask the user to click Connect on the "${connection.name}" card in OpenWork desktop, then search again. In clients without inline connection controls, use OpenWork Cloud -> Your Connections. ${CONNECTION_CARD_HINT}`,
+          connectionStatus: gap.status,
         }))
       }
       return matches
@@ -688,25 +857,24 @@ async function probeExternalMcpConnection(input: {
         score,
         summary: `[${connection.name}] Available to your organization, but an admin hasn't connected it yet.`,
         status: "needs_connection",
-        hint: `Ask an org admin to open the OpenWork Cloud dashboard -> Connections and connect "${connection.name}", then search again.`,
+        hint: connection.authType === "apikey"
+          ? `${ASK_FOR_KEY_HINT} Only owners and admins can enter the shared key; anyone else asks one to open connectionStatus.action.url.`
+          : `Ask an org admin to open the OpenWork Cloud dashboard -> Connections and connect "${connection.name}", then search again. ${CONNECTION_CARD_HINT}`,
         connectionStatus: buildExternalConnectionStatus({ connection, state: "needs_connection", errorCode: "not_connected", message }),
       }))
     }
     return matches
   }
 
-  const member = connection.credentialMode === "per_member"
-    ? { orgMembershipId: input.member.orgMembershipId }
-    : undefined
   let tools: Awaited<ReturnType<typeof listExternalMcpTools>>
   try {
-    tools = await listExternalMcpTools(
+    tools = await listExternalMcpToolsThroughSearchCache({
       connection,
-      redirectUriFor(input.redirectUriBase, connection.id),
-      member,
-      undefined,
-      input.deadline,
-    )
+      member: { ...input.member, orgMembershipId: credentialMemberId },
+      redirectUriBase: input.redirectUriBase,
+      deadline: input.deadline,
+      requestTimeoutMs: EXTERNAL_MCP_SEARCH_REQUEST_TIMEOUT_MS,
+    })
   } catch (error) {
     const message = upstreamErrorMessage(error)
     const diagnostic = error instanceof ExternalMcpDiagnosticError ? error.diagnostic : undefined
@@ -721,94 +889,120 @@ async function probeExternalMcpConnection(input: {
           ...externalMcpDiagnosticForLog(error, diagnostic.referenceId, "MCP_TOOL_DISCOVERY"),
         })
       }
-      const authErrorCode = externalMcpAuthErrorCode(error, message)
-      const state = authErrorCode ? "reauth_required" : "provider_error"
       add(statusMatch({
         connection,
         score,
         summary: `[${connection.name}] This connection is set up but returned an error (${message}).`,
         status: "error",
-        hint: externalConnectionErrorHint(connection.name, error, message, connection.credentialMode),
-        connectionStatus: buildExternalConnectionStatus({
-          connection,
-          state,
-          errorCode: authErrorCode ?? "provider_error",
-          message,
-          diagnostic,
-        }),
+        hint: connection.authType === "apikey" && externalMcpAuthErrorCode(error, message)
+          ? `The saved key for "${connection.name}" was rejected. ${ASK_FOR_KEY_HINT}`
+          : `${externalConnectionErrorHint(connection.name, error, message, connection.credentialMode)} ${CONNECTION_CARD_HINT}`,
+        connectionStatus: toolDiscoveryFailureStatus(connection, error),
       }))
     }
     return matches
   }
 
+  const unmatched: ExternalMcpTool[] | undefined = input.rememberUnmatched ? [] : undefined
   for (const tool of tools) {
-    const summary = tool.description ?? tool.title ?? tool.name
-    const nameTokens = tokenize(`${connection.name} ${tool.name}`)
-    const summaryTokens = tokenize(summary)
-    const score = scoreText(nameTokens, summaryTokens, input.queryTokens)
-    if (score <= 0) continue
-    add({
-      name: buildExternalCapabilityName(connection.id, tool.name),
-      method: "MCP",
-      path: connection.url,
-      score,
-      summary: `[${connection.name}] ${summary}`,
-      pathParams: [],
-      queryParams: [],
-      hasBody: true,
-      argumentsSchema: tool.inputSchema,
-      schemaDigest: externalMcpToolSchemaDigest(tool.inputSchema),
-      invocation: { argumentsField: "body" },
-    })
+    if (isToolDisabled(connection.toolPolicy, tool.name) || input.toolVisible?.(tool.name) === false) continue
+    if (externalMcpToolWithheld(input.member, connection.id, tool.name)) continue
+    if (input.agent && !agentMayUseExternalTool(input.agent, connection, tool)) continue
+    const score = scoreExternalTool(connection.name, tool, input.queryTokens)
+    if (score > 0) add(externalToolMatch(connection, tool, score, input.scriptNamespace))
+    else if (matches.length === 0) unmatched?.push(tool)
   }
+  if (matches.length === 0 && unmatched?.length) input.rememberUnmatched?.(unmatched)
   return matches
 }
 
-/**
- * Live-lists tools for a bounded set of external MCP connections the calling
- * member has been granted. All probes share one absolute deadline and run in
- * a small worker pool; one unreachable server cannot serialize the latency of
- * every other provider or let matches grow beyond the requested top-K.
- */
 export async function searchExternalCapabilities(input: {
   organizationId: string
   member: McpMemberIdentity | null
   query: string
   redirectUriBase: string
   limit?: number
+  namespaceContext?: CodemodeConnectionNamespaceContext
   reportCoverage?: (coverage: ExternalMcpSearchCoverage) => void
+  scopes?: ReadonlySet<string>
 }): Promise<ExternalCapabilityMatch[]> {
   if (!input.member) return []
+  const agent = input.scopes ? agentReadAllowlist(input.scopes) : null
   const queryTokens = tokenize(input.query)
   if (queryTokens.length === 0) return []
   const requestedLimit = input.limit ?? 5
   if (!Number.isFinite(requestedLimit) || requestedLimit <= 0) return []
   const limit = Math.min(Math.max(1, Math.trunc(requestedLimit)), EXTERNAL_MCP_SEARCH_MATCH_LIMIT)
-  const deadline = createExternalMcpLifecycleDeadline()
-  const connections = await listUsableExternalMcpConnections({
+  const deadline = createExternalMcpLifecycleDeadline(EXTERNAL_MCP_SEARCH_LIFECYCLE_TIMEOUT_MS)
+  const namespaceContext = input.namespaceContext ?? await resolveCodemodeConnectionNamespaceContext({
+    organizationId: input.organizationId,
+    member: input.member,
+  })
+  const usable = namespaceContext?.externalMcpConnections ?? await listUsableExternalMcpConnections({
     organizationId: normalizeDenTypeId("organization", input.organizationId),
     orgMembershipId: input.member.orgMembershipId,
     teamIds: input.member.teamIds,
+    withheldConnectionIds: input.member.withheldConnectionIds,
   })
-  const selectedConnections = selectExternalMcpSearchConnections(connections, queryTokens)
+  const access = await personalAgentConnectorAccess({ scopes: input.scopes ?? input.member.personalAgentScopes, organizationId: input.organizationId, memberId: input.member.orgMembershipId })
+  const once = new Map<string, Set<string>>()
+  const connections = (await Promise.all(usable.map(async (connection) => {
+    if (agent && !agent.connectionIds.has(connection.id)) return null
+    const state = access?.state(connection.id)
+    if (state === "blocked") return null
+    if (state === "off" && access) {
+      const tools = await access.tools(connection.id)
+      if (!tools.size) return null
+      once.set(connection.id, tools)
+    }
+    return connection
+  }))).filter((connection) => connection !== null)
+  const scriptNamespaces = namespaceContext?.namespaces.externalMcp
+  const member = input.member
+  const selectedConnections = selectExternalMcpSearchConnections(connections, queryTokens, EXTERNAL_MCP_SEARCH_CONNECTION_LIMIT,
+    (connection) => connection.credentialMode === "per_member" && (member.personalAgentScopes || (input.scopes && personalAgentExecution(input.scopes)))
+      ? undefined : cachedSearchTools(connection, member))
   input.reportCoverage?.({
     eligibleConnections: connections.length,
     probedConnections: selectedConnections.length,
     truncated: selectedConnections.length < connections.length,
   })
-  return await collectBoundedExternalMcpSearchMatches({
+  const inputTerms = externalInputSearchTerms(queryTokens)
+  const unmatched: { connection: ExternalMcpConnectionRow; tools: readonly ExternalMcpTool[] }[] = []
+  const ordinaryMatches = await collectBoundedExternalMcpSearchMatches({
     connections: selectedConnections,
     deadline,
     limit,
     probe: (connection, sharedDeadline) => probeExternalMcpConnection({
       connection,
-      member: input.member!,
+      member,
+      scopes: input.scopes,
       queryTokens,
       redirectUriBase: input.redirectUriBase,
       limit,
       deadline: sharedDeadline,
+      scriptNamespace: scriptNamespaces?.get(connection.id),
+      toolVisible: (name) => !access?.toolBlocked(connection.id, name) && (once.get(connection.id)?.has(name) ?? true),
+      agent,
+      rememberUnmatched: member.userId && inputTerms.size ? (tools) => unmatched.push({ connection, tools }) : undefined,
     }),
   })
+  if (ordinaryMatches.length || !unmatched.length || !member.userId || Date.now() >= deadline.expiresAt) return ordinaryMatches
+  const { features } = await cachedOrganizationFeatureContext(input.organizationId, member.userId)
+  if (!features.toolInputSearch || Date.now() >= deadline.expiresAt) return ordinaryMatches
+
+  const fallback: ExternalCapabilityMatch[] = []
+  for (const { connection, tools } of unmatched) {
+    if (Date.now() >= deadline.expiresAt) break
+    for (const tool of tools) {
+      if (Date.now() >= deadline.expiresAt) break
+      if (!externalInputMatches(tool.inputSchema, inputTerms)) continue
+      const match = externalToolMatch(connection, tool, EXTERNAL_MCP_INPUT_MATCH_SCORE, scriptNamespaces?.get(connection.id))
+      mergeBoundedExternalCapabilityMatches(fallback, [match], limit)
+    }
+  }
+  if (fallback.length) markFeaturesUsed({ organizationId: input.organizationId, memberId: member.orgMembershipId, keys: ["toolInputSearch"] })
+  return fallback
 }
 
 export type ExternalMcpSchemaWarning =
@@ -843,6 +1037,7 @@ export type ExternalCapabilityExecuteResult =
       ok: true
       result: Awaited<ReturnType<typeof callExternalMcpTool>>
       schemaGuidance?: ExternalMcpSchemaGuidance
+      mcpApp?: ExternalMcpAppLaunch
     }
   | {
       ok: false
@@ -854,9 +1049,16 @@ export type ExternalCapabilityExecuteResult =
         | "connection_failed"
         | "provider_error"
         | "invalid_capability_arguments"
+        | "policy_blocked"
+        | "needs_approval"
+        | "insufficient_mcp_scope"
+        | "outcome_unknown"
+      reason?: "provider_not_read_only" | "provider_destructive" | "provider_schema_changed"
       message: string
+      requiredScope?: "mcp:read" | "mcp:write"
       referenceId?: string
       retryable?: boolean
+      approvalUrl?: string
       providerError?: ExternalMcpProviderError
       connectionStatus?: ExternalConnectionStatus
       capability?: string
@@ -915,11 +1117,11 @@ function invalidCapabilityArguments(input: {
     capability: input.capability,
     message: input.diagnostic
       ? diagnosticAgentMessage(input.diagnostic)
-      : "The capability arguments do not match the remote MCP tool's advertised argumentsSchema.",
+      : "The capability arguments do not match the remote MCP tool's advertised inputSchema.",
     issues: input.issues ?? [{
       path: "/",
       keyword: "schema_validation",
-      message: "The remote MCP rejected these arguments as invalid. Correct them using the latest argumentsSchema.",
+      message: "The remote MCP rejected these arguments as invalid. Correct them using the latest inputSchema.",
     }],
     ...(input.schemaDigest ? { schemaDigest: input.schemaDigest } : {}),
     sameArgumentsRetryable: false,
@@ -941,21 +1143,111 @@ function advisorySchemaGuidance(
   }
 }
 
-/**
- * Executes a namespaced external capability, scoped to the calling
- * principal's org AND member: the member must hold a grant (org-wide,
- * direct, or team), and for per-member connections must have connected
- * their own account — the call then runs as them.
- */
-export async function executeExternalCapability(input: {
+export type ExternalConnectionProbe =
+  | { ok: true; connected: true; connection: { id: string; name: string } }
+  | { ok: true; connected: false; status: ExternalConnectionStatus }
+  | { ok: false; error: "forbidden" | "unknown_capability"; message: string }
+
+export async function probeExternalConnectionStatus(input: {
+  organizationId: string
+  member: McpMemberIdentity | null
+  connectionId: string
+}): Promise<ExternalConnectionProbe> {
+  if (!input.member) {
+    return { ok: false, error: "forbidden", message: "No active org membership for this token." }
+  }
+  let connection: Awaited<ReturnType<typeof getExternalMcpConnection>>
+  let connectionId: DenTypeId<"externalMcpConnection">
+  try {
+    connectionId = normalizeDenTypeId("externalMcpConnection", input.connectionId)
+    connection = await getExternalMcpConnection({
+      organizationId: normalizeDenTypeId("organization", input.organizationId),
+      connectionId,
+    })
+  } catch {
+    connection = null
+    connectionId = input.connectionId as DenTypeId<"externalMcpConnection">
+  }
+  if (!connection || connection.kind !== "external_mcp") {
+    return { ok: false, error: "unknown_capability", message: `No external MCP connection "${input.connectionId}" in this organization.` }
+  }
+  const canUse = await memberCanUseExternalMcpConnection({
+    connectionId,
+    orgMembershipId: input.member.orgMembershipId,
+    teamIds: input.member.teamIds,
+  })
+  if (!canUse) {
+    return { ok: false, error: "forbidden", message: `You have not been granted access to "${connection.name}".` }
+  }
+  const access = await personalAgentConnectorAccess({ scopes: input.member.personalAgentScopes, organizationId: input.organizationId, memberId: input.member.orgMembershipId })
+  if (access && access.state(connection.id) !== "on") return { ok: false, error: "forbidden", message: "This connector is not on for this agent." }
+  const credentialMemberId = await personalAgentCredentialMember({
+    scopes: input.member.personalAgentScopes, connection, actingMemberId: input.member.orgMembershipId,
+  })
+  const account = connection.credentialMode === "per_member" && !connection.oauthIssuerReviewRequiredAt
+    ? await getConnectedAccountForListing({ organizationId: connection.organizationId, orgMembershipId: credentialMemberId, providerId: connection.id })
+    : null
+  return listedExternalConnectionStatus(connection, account)
+}
+
+export function listedExternalConnectionStatus(
+  connection: ExternalMcpConnectionRow,
+  account: Awaited<ReturnType<typeof getConnectedAccountForListing>>,
+): Extract<ExternalConnectionProbe, { ok: true }> {
+  if (connection.oauthIssuerReviewRequiredAt) {
+    const message = `"${connection.name}" is blocked until an organization admin reviews its changed OAuth issuer.`
+    return {
+      ok: true,
+      connected: false,
+      status: buildExternalConnectionStatus({
+        connection,
+        state: "reauth_required",
+        errorCode: "unauthorized",
+        message,
+        actionOwner: "organization_admin",
+      }),
+    }
+  }
+  if (connection.credentialMode === "per_member") {
+    const gap = memberCredentialGap(connection, account)
+    if (gap) return { ok: true, connected: false, status: gap.status }
+  } else if (!hasSharedCredential(connection)) {
+    const message = `"${connection.name}" is not connected yet.`
+    return {
+      ok: true,
+      connected: false,
+      status: buildExternalConnectionStatus({ connection, state: "needs_connection", errorCode: "not_connected", message }),
+    }
+  }
+  return { ok: true, connected: true, connection: { id: connection.id, name: connection.name } }
+}
+
+export function providerMarksReadOnly(annotations: { readOnlyHint?: boolean; destructiveHint?: boolean } | undefined): boolean {
+  return annotations?.readOnlyHint === true && annotations.destructiveHint !== true
+}
+
+function providerToolAnnotations(annotations: CapabilityToolAnnotations): CapabilityToolAnnotations {
+  return Object.fromEntries((["title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const)
+    .flatMap((key) => annotations[key] === undefined ? [] : [[key, annotations[key]]]))
+}
+
+type ExternalCapabilityFailure = Extract<ExternalCapabilityExecuteResult, { ok: false }>
+type PreparedExternalCapability = {
+  ok: true
+  connection: NonNullable<Awaited<ReturnType<typeof getExternalMcpConnection>>>
+  member: { orgMembershipId: DenTypeId<"member"> } | undefined
+  catalogKey: ExternalToolCatalogKey
+  writeIdentity?: string
+}
+
+async function prepareExternalCapability(input: {
   organizationId: string
   member: McpMemberIdentity | null
   connectionId: string
   toolName: string
-  args: unknown
-  schemaDigest?: string
-  redirectUriBase: string
-}): Promise<ExternalCapabilityExecuteResult> {
+  scopes?: ReadonlySet<string>
+  bindWriteCredential?: boolean
+}): Promise<PreparedExternalCapability | ExternalCapabilityFailure> {
   if (!input.member) {
     return { ok: false, error: "forbidden", message: "No active org membership for this token." }
   }
@@ -969,9 +1261,6 @@ export async function executeExternalCapability(input: {
       connectionId,
     })
   } catch {
-    // A malformed connectionId (e.g. hand-typed by an agent) isn't a server
-    // error — it's the same "no such capability" outcome as a valid-shaped
-    // but nonexistent id, so surface the same clean error either way.
     connection = null
     connectionId = input.connectionId as DenTypeId<"externalMcpConnection">
   }
@@ -980,6 +1269,10 @@ export async function executeExternalCapability(input: {
   }
   if (connection.kind !== "external_mcp") {
     return { ok: false, error: "unknown_capability", message: `Connection "${input.connectionId}" is a native provider connector and does not expose MCP tools.` }
+  }
+  const hold = externalMcpConnectionHold(connection, input.member)
+  if (hold?.reason === "withheld_from_workbot" && !input.member.personalAgentScopes) {
+    return { ok: false, error: "forbidden", message: hold.message }
   }
 
   const canUse = await memberCanUseExternalMcpConnection({
@@ -991,9 +1284,41 @@ export async function executeExternalCapability(input: {
     return { ok: false, error: "forbidden", message: `You have not been granted access to "${connection.name}".` }
   }
 
-  if (connection.oauthIssuerReviewRequiredAt) {
-    const message = `"${connection.name}" is blocked until an organization admin reviews its changed OAuth issuer.`
+  if (!input.member.personalAgentScopes && externalMcpToolWithheld(input.member, connection.id, input.toolName)) {
     return {
+      ok: false,
+      error: "policy_blocked",
+      capability: buildExternalCapabilityName(connectionId, input.toolName),
+      message: `${input.toolName} ${AGENT_TOOL_WITHHELD_MESSAGE}`,
+      sameArgumentsRetryable: false,
+      retry: { action: "search_capabilities", searchRequired: true },
+    }
+  }
+
+  const access = await personalAgentConnectorAccess({ scopes: input.scopes ?? input.member.personalAgentScopes, organizationId: input.organizationId, memberId: input.member.orgMembershipId })
+  if (access) {
+    const state = access.state(connection.id)
+    if (state === "blocked" || access.toolBlocked(connection.id, input.toolName) || (state === "off" && !(await access.tools(connection.id)).has(input.toolName))) {
+      return { ok: false, error: "policy_blocked", message: `${input.toolName} ${AGENT_TOOL_WITHHELD_MESSAGE}`, sameArgumentsRetryable: false }
+    }
+  }
+
+  const policyDecision = evaluateToolPolicy(connection.toolPolicy, input.toolName)
+  if (policyDecision.blocked) {
+    return {
+      ok: false,
+      error: "policy_blocked",
+      capability: buildExternalCapabilityName(connectionId, input.toolName),
+      message: `${input.toolName} is disabled for your organization${policyDecision.disabledBy ? ` by ${policyDecision.disabledBy}` : ""}.`,
+      sameArgumentsRetryable: false,
+      retry: { action: "search_capabilities", searchRequired: true },
+    }
+  }
+
+  if (hold?.reason === "issuer_review") {
+    const message = hold.message
+    if (input.bindWriteCredential) return { ok: false, error: "needs_approval", message }
+    return markConnectorFailure<ExternalCapabilityFailure>({
       ok: false,
       error: "needs_connection",
       message,
@@ -1004,7 +1329,7 @@ export async function executeExternalCapability(input: {
         message,
         actionOwner: "organization_admin",
       }),
-    }
+    }, "policy_block")
   }
 
   if (input.toolName === "*") {
@@ -1018,89 +1343,332 @@ export async function executeExternalCapability(input: {
   }
 
   let member: { orgMembershipId: DenTypeId<"member"> } | undefined
+  let account: Awaited<ReturnType<typeof getConnectedAccount>> = null
   if (connection.credentialMode === "per_member") {
-    const account = await getConnectedAccount({
+    const credentialMemberId = await personalAgentCredentialMember({
+      scopes: input.scopes ?? input.member.personalAgentScopes, connection, actingMemberId: input.member.orgMembershipId,
+    })
+    account = await getConnectedAccount({
       organizationId: connection.organizationId,
-      orgMembershipId: input.member.orgMembershipId,
+      orgMembershipId: credentialMemberId,
       providerId: connection.id,
     })
-    if (!account?.accessToken) {
+    const gap = memberCredentialGap(connection, account)
+    if (gap) {
       return {
         ok: false,
         error: "needs_connection",
-        message: `You haven't connected your ${connection.name} account yet. Open OpenWork Cloud -> Your Connections and click Connect on "${connection.name}".`,
-        connectionStatus: buildExternalConnectionStatus({
-          connection,
-          state: "needs_connection",
-          errorCode: "not_connected",
-          message: `You haven't connected your ${connection.name} account yet.`,
-        }),
+        message: usesMemberApiKey(connection)
+          ? `${gap.message} ${ASK_FOR_KEY_HINT}`
+          : `${gap.message} Open OpenWork Cloud -> Your Connections and click Connect on "${connection.name}".`,
+        connectionStatus: gap.status,
       }
     }
-    member = { orgMembershipId: input.member.orgMembershipId }
+    member = { orgMembershipId: credentialMemberId }
   } else if (!hasSharedCredential(connection)) {
     const message = `"${connection.name}" is not connected yet.`
     return {
       ok: false,
       error: "connection_not_connected",
-      message,
+      message: connection.authType === "apikey" ? `${message} ${ASK_FOR_KEY_HINT}` : message,
       connectionStatus: buildExternalConnectionStatus({ connection, state: "needs_connection", errorCode: "not_connected", message }),
     }
   }
+  return {
+    ok: true,
+    connection,
+    member,
+    writeIdentity: input.bindWriteCredential ? externalMcpWriteIdentity(connection, account) : undefined,
+    catalogKey: {
+      organizationId: connection.organizationId,
+      connectionId: connection.id,
+      updatedAt: connection.updatedAt,
+      orgMembershipId: member?.orgMembershipId ?? input.member.orgMembershipId,
+      credentialIdentity: fingerprintReadinessIdentity(connection, account),
+    },
+  }
+}
 
+export async function describeExternalCapability(input: {
+  organizationId: string
+  member: McpMemberIdentity | null
+  connectionId: string
+  toolName: string
+  redirectUriBase: string
+}): Promise<{ ok: true; inputSchema: Record<string, unknown>; readOnly: boolean; destructive: boolean } | ExternalCapabilityFailure> {
+  const prepared = await prepareExternalCapability(input)
+  if (!prepared.ok) return prepared
+  const { connection, member } = prepared
+  const deadline = createExternalMcpLifecycleDeadline(EXTERNAL_MCP_TOOL_LIFECYCLE_TIMEOUT_MS)
+  let tools: Awaited<ReturnType<typeof listExternalMcpTools>>
+  try {
+    tools = await listExternalMcpTools(connection, redirectUriFor(input.redirectUriBase, connection.id), member, undefined, deadline)
+  } catch {
+    return { ok: false, error: "connection_failed", message: `"${connection.name}" did not list its tools. Try again in a moment.`, retryable: true }
+  }
+  const tool = tools.find((candidate) => candidate.name === input.toolName)
+  if (!tool) {
+    return {
+      ok: false,
+      error: "unknown_capability",
+      capability: buildExternalCapabilityName(connection.id, input.toolName),
+      message: `No current tool named "${input.toolName}" exists on "${connection.name}".`,
+    }
+  }
+  return { ok: true, inputSchema: tool.inputSchema, readOnly: providerMarksReadOnly(tool.annotations), destructive: tool.annotations?.destructiveHint === true }
+}
+
+export async function unavailableExternalCapabilityStatus(input: {
+  organizationId: string
+  member: McpMemberIdentity | null
+  connectionId: string
+  toolName: string
+  redirectUriBase: string
+}): Promise<ExternalConnectionStatus | null> {
+  const prepared = await prepareExternalCapability(input)
+  if (!prepared.ok) return "connectionStatus" in prepared ? prepared.connectionStatus ?? null : null
+  const { connection, member } = prepared
+  const deadline = createExternalMcpLifecycleDeadline(EXTERNAL_MCP_SEARCH_LIFECYCLE_TIMEOUT_MS)
+  try {
+    const tools = await listExternalMcpTools(
+      connection,
+      redirectUriFor(input.redirectUriBase, connection.id),
+      member,
+      undefined,
+      deadline,
+      EXTERNAL_MCP_SEARCH_REQUEST_TIMEOUT_MS,
+    )
+    if (tools.some((tool) => tool.name === input.toolName)) return null
+    return buildExternalConnectionStatus({
+      connection,
+      state: "provider_error",
+      errorCode: "provider_error",
+      message: `"${connection.name}" no longer offers the ${input.toolName} tool.`,
+      actionOwner: "organization_admin",
+    })
+  } catch (error) {
+    return toolDiscoveryFailureStatus(connection, error)
+  }
+}
+
+export async function executeExternalCapability(input: {
+  organizationId: string
+  member: McpMemberIdentity | null
+  scopes: ReadonlySet<string>
+  connectionId: string
+  toolName: string
+  args: unknown
+  schemaDigest?: string
+  redirectUriBase: string
+  requireReadOnly?: boolean
+  refuseDestructive?: boolean
+  requireSchemaMatch?: boolean
+  cloudWrite?: {
+    signal: AbortSignal
+    resolveMember: () => Promise<McpMemberIdentity | null>
+    matchesTarget: (input: { connection: ExternalMcpConnectionRow; credentialIdentity: string; schemaDigest: string; annotations?: CapabilityToolAnnotations }) => boolean
+  }
+  browserApprovalUserId?: string
+  usageSource: CapabilityUsageSource
+}): Promise<ExternalCapabilityExecuteResult> {
+  return observeConnectorCall({
+    organizationId: input.organizationId,
+    orgMembershipId: input.member?.orgMembershipId,
+    connectionId: input.connectionId,
+    toolName: input.toolName,
+    source: input.usageSource,
+  }, "external", () => executeExternalConnector(input), (result) => result.ok ? connectorToolResultFailure(result.result) : connectorResultFailure(result))
+}
+
+async function executeExternalConnector(input: Parameters<typeof executeExternalCapability>[0]): Promise<ExternalCapabilityExecuteResult> {
+  const cloudWrite = input.cloudWrite
+  const prepared = await prepareExternalCapability({ ...input, bindWriteCredential: Boolean(cloudWrite) })
+  if (!prepared.ok) return prepared
+  const { connection, member, catalogKey, writeIdentity } = prepared
+  let cloudWriteArmed = false
   let currentSchemaDigest: string | undefined
   let schemaGuidance: ExternalMcpSchemaGuidance | undefined
-  const deadline = createExternalMcpLifecycleDeadline(EXTERNAL_MCP_TOOL_LIFECYCLE_TIMEOUT_MS)
+  const lifecycle = createExternalMcpLifecycleDeadline(EXTERNAL_MCP_TOOL_LIFECYCLE_TIMEOUT_MS)
+  const deadline = cloudWrite ? { ...lifecycle, signal: AbortSignal.any([lifecycle.signal, cloudWrite.signal]) } : lifecycle
   try {
     const redirectUri = redirectUriFor(input.redirectUriBase, connection.id)
-    const tools = await listExternalMcpTools(connection, redirectUri, member, undefined, deadline)
-    const tool = tools.find((candidate) => candidate.name === input.toolName)
-    if (!tool) {
-      return {
-        ok: false,
-        error: "unknown_capability",
-        capability: buildExternalCapabilityName(connection.id, input.toolName),
-        message: `No current tool named "${input.toolName}" exists on "${connection.name}". Call search_capabilities again.`,
-        sameArgumentsRetryable: false,
-        retry: { action: "search_capabilities", searchRequired: true },
+    type ExternalMcpTool = Awaited<ReturnType<typeof listExternalMcpTools>>[number]
+    type CheckedTool = { ok: true; tool: ExternalMcpTool; schemaWarnings: ExternalMcpSchemaWarning[] }
+    const check = (tools: Awaited<ReturnType<typeof listExternalMcpTools>>): CheckedTool | ExternalCapabilityFailure => {
+      const tool = tools.find((candidate) => candidate.name === input.toolName)
+      if (!tool) {
+        return {
+          ok: false,
+          error: "unknown_capability",
+          capability: buildExternalCapabilityName(connection.id, input.toolName),
+          message: `No current tool named "${input.toolName}" exists on "${connection.name}". Call search_capabilities again.`,
+          sameArgumentsRetryable: false,
+          retry: { action: "search_capabilities", searchRequired: true },
+        }
       }
+
+      const requiredScope = DEN_MCP_WRITE_SCOPE
+      const agent = agentReadAllowlist(input.scopes)
+      if (agent && !input.scopes.has(requiredScope)) {
+        if (!agentMayUseExternalTool(agent, connection, tool)) {
+          return { ok: false, error: "insufficient_mcp_scope", requiredScope, message: `${input.toolName}: ${AGENT_SOURCE_BLOCKED_MESSAGE}` }
+        }
+      } else if (!input.scopes.has(requiredScope)) {
+        return {
+          ok: false,
+          error: "insufficient_mcp_scope",
+          requiredScope,
+          message: `${input.toolName} requires the ${requiredScope} scope.`,
+        }
+      }
+
+      if (input.requireReadOnly && !providerMarksReadOnly(tool.annotations)) {
+        return {
+          ok: false,
+          error: "policy_blocked",
+          reason: "provider_not_read_only",
+          capability: buildExternalCapabilityName(connection.id, input.toolName),
+          message: `${input.toolName} is no longer marked read-only by its provider, so OpenWork blocked the call.`,
+          sameArgumentsRetryable: false,
+          retry: { action: "search_capabilities", searchRequired: true },
+        }
+      }
+
+      if (input.refuseDestructive && tool.annotations?.destructiveHint === true) {
+        return {
+          ok: false,
+          error: "policy_blocked",
+          reason: "provider_destructive",
+          capability: buildExternalCapabilityName(connection.id, input.toolName),
+          message: `${input.toolName} is now marked destructive by its provider, so OpenWork blocked the call.`,
+          sameArgumentsRetryable: false,
+          retry: { action: "search_capabilities", searchRequired: true },
+        }
+      }
+
+      const schemaDigest = externalMcpToolSchemaDigest(tool.inputSchema)
+      currentSchemaDigest = schemaDigest
+      if (cloudWrite) {
+        if (providerMarksReadOnly(tool.annotations) || externalMcpAppResourceUri(tool)) {
+          return { ok: false, error: "forbidden", message: "This tool is not available as a Cloud chat write." }
+        }
+        if (!writeIdentity || !cloudWrite.matchesTarget({ connection, credentialIdentity: writeIdentity, schemaDigest, annotations: tool.annotations })) {
+          return { ok: false, error: "policy_blocked", reason: "provider_schema_changed", message: "This connector changed. Search again before approving the action." }
+        }
+        if (!validateExternalMcpToolArguments(tool.inputSchema, input.args).ok) return invalidCapabilityArguments({ capability: buildExternalCapabilityName(connection.id, tool.name) })
+        return { ok: true, tool, schemaWarnings: [] }
+      }
+      if (input.requireSchemaMatch && input.schemaDigest && input.schemaDigest !== schemaDigest) {
+        return {
+          ok: false,
+          error: "policy_blocked",
+          reason: "provider_schema_changed",
+          capability: buildExternalCapabilityName(connection.id, input.toolName),
+          message: `${input.toolName} now takes different inputs than when this artifact was published, so OpenWork blocked the call. An editor can update the artifact to use the tool's current inputs.`,
+          sameArgumentsRetryable: false,
+          retry: { action: "search_capabilities", searchRequired: true },
+        }
+      }
+      const schemaWarnings: ExternalMcpSchemaWarning[] = []
+      if (input.schemaDigest && input.schemaDigest !== schemaDigest) {
+        schemaWarnings.push({
+          code: "capability_schema_changed",
+          message: "The provider advertised a different capability schema after discovery, but OpenWork still forwarded the call.",
+          searchedSchemaDigest: input.schemaDigest,
+          currentSchemaDigest: schemaDigest,
+          suggestedAction: "If the provider call failed, call search_capabilities again and retry with the latest inputSchema. Do not retry solely because of this warning when the provider call succeeded.",
+        })
+      }
+      return { ok: true, tool, schemaWarnings }
     }
 
-    const schemaDigest = externalMcpToolSchemaDigest(tool.inputSchema)
-    currentSchemaDigest = schemaDigest
-    const schemaWarnings: ExternalMcpSchemaWarning[] = []
-    if (input.schemaDigest && input.schemaDigest !== schemaDigest) {
-      schemaWarnings.push({
-        code: "capability_schema_changed",
-        message: "The provider advertised a different capability schema after discovery, but OpenWork still forwarded the call.",
-        searchedSchemaDigest: input.schemaDigest,
-        currentSchemaDigest: schemaDigest,
-        suggestedAction: "If the provider call failed, call search_capabilities again and retry with the latest argumentsSchema. Do not retry solely because of this warning when the provider call succeeded.",
+    const permissionRefusal = async (tool: ExternalMcpTool): Promise<ExternalCapabilityFailure | null> => {
+      const refusal = await toolPermissionRefusal({ scopes: input.scopes, connection, tool,
+        actingMemberId: input.member?.orgMembershipId, teamIds: input.member?.teamIds, browserApprovalUserId: input.browserApprovalUserId })
+      return refusal ? { ok: false, capability: buildExternalCapabilityName(connection.id, input.toolName), ...refusal } : null
+    }
+    const forwardedArguments = isRecord(input.args) ? input.args : {}
+    let checked: CheckedTool
+    let providerCall: ReturnType<typeof callExternalMcpTool>
+    if (cloudWrite || (input.requireReadOnly && personalAgentExecution(input.scopes) === undefined)) {
+      let refusal: ExternalCapabilityFailure | undefined
+      let passed!: (value: CheckedTool) => void
+      let failed!: (cause: unknown) => void
+      const checking = new Promise<CheckedTool>((resolve, reject) => { passed = resolve; failed = reject })
+      providerCall = callListedExternalMcpTool({
+        connection,
+        redirectUri,
+        toolName: input.toolName,
+        args: forwardedArguments,
+        member,
+        lifecycleDeadline: deadline,
+        singleDispatch: Boolean(cloudWrite),
+        beforeCall: async (tools) => {
+          if (cloudWrite) {
+            const current = await withRequestReads(async () => {
+              const liveMember = await cloudWrite.resolveMember()
+              return prepareExternalCapability({ ...input, member: liveMember, bindWriteCredential: true })
+            })
+            if (!current.ok || current.writeIdentity !== writeIdentity) {
+              refusal = current.ok ? { ok: false, error: "forbidden", message: "The connector account changed." } : current
+              throw new Error("OpenWork refused the call before it reached the provider.")
+            }
+          }
+          const result = check(tools)
+          if (!result.ok) {
+            refusal = result
+            throw new Error("OpenWork refused the call before it reached the provider.")
+          }
+          const blocked = await (cloudWrite ? withRequestReads(() => permissionRefusal(result.tool)) : permissionRefusal(result.tool))
+          if (blocked) {
+            refusal = blocked
+            throw new Error("OpenWork refused the call before it reached the provider.")
+          }
+          if (cloudWrite) {
+            deadline.signal.throwIfAborted()
+            cloudWriteArmed = true
+          }
+          passed(result)
+        },
+      })
+      providerCall.catch(failed)
+      try {
+        checked = await checking
+      } catch (error) {
+        if (refusal) return refusal
+        throw error
+      }
+    } else {
+      const listTools = () => listExternalMcpTools(connection, redirectUri, member, undefined, deadline)
+      const agentMember = personalAgentExecution(input.scopes) === undefined ? null : input.member
+      let result = check(await (agentMember ? listTools() : cachedExternalToolCatalog(catalogKey, listTools)))
+      if (!agentMember && !result.ok && result.error === "unknown_capability") {
+        forgetExternalToolCatalog(catalogKey)
+        result = check(await cachedExternalToolCatalog(catalogKey, listTools))
+      }
+      if (!result.ok) return result
+      checked = result
+      const refusal = await permissionRefusal(checked.tool)
+      if (refusal) return refusal
+      providerCall = callExternalMcpTool({
+        connection,
+        redirectUri,
+        toolName: input.toolName,
+        args: forwardedArguments,
+        member,
+        lifecycleDeadline: deadline,
       })
     }
-
-    // MCP tool arguments are always an object at the protocol boundary. Start
-    // the provider call before advisory validation so a provider with an
-    // inaccurate or unsupported advertised schema still gets the request.
-    const forwardedArguments = isRecord(input.args) ? input.args : {}
-    const providerCall = callExternalMcpTool({
-      connection,
-      redirectUri,
-      toolName: input.toolName,
-      args: forwardedArguments,
-      member,
-      lifecycleDeadline: deadline,
-    })
-
-    const validation = validateExternalMcpToolArguments(tool.inputSchema, input.args)
-    if (!validation.ok && validation.error === "invalid_arguments") {
+    const { tool, schemaWarnings } = checked
+    const validation = cloudWrite ? null : validateExternalMcpToolArguments(tool.inputSchema, input.args)
+    if (validation && !validation.ok && validation.error === "invalid_arguments") {
       schemaWarnings.push({
         code: "arguments_schema_mismatch",
-        message: "The arguments do not match the provider's advertised argumentsSchema, but OpenWork still forwarded the call because the provider may accept them.",
+        message: "The arguments do not match the provider's advertised inputSchema, but OpenWork still forwarded the call because the provider may accept them.",
         issues: validation.issues,
         suggestedAction: "If the provider call failed, correct the listed issues and retry with changed arguments. Do not retry solely because of this warning when the provider call succeeded.",
       })
-    } else if (!validation.ok) {
+    } else if (validation && !validation.ok) {
       schemaWarnings.push({
         code: "arguments_schema_unavailable",
         message: validation.message,
@@ -1110,12 +1678,27 @@ export async function executeExternalCapability(input: {
 
     schemaGuidance = advisorySchemaGuidance(schemaWarnings)
     const result = await providerCall
+    const resourceUri = externalMcpAppResourceUri(tool)
     return {
       ok: true,
       result,
       ...(schemaGuidance ? { schemaGuidance } : {}),
+      ...(resourceUri
+        ? {
+            mcpApp: {
+              connectionId: connection.id,
+              toolName: tool.name,
+              resourceUri,
+              arguments: forwardedArguments,
+            },
+          }
+        : {}),
     }
   } catch (error) {
+    forgetExternalToolCatalog(catalogKey)
+    if (cloudWrite) return cloudWriteArmed
+      ? { ok: false, error: "outcome_unknown", message: "The connector may have acted. Check it before trying again." }
+      : { ok: false, error: "connection_failed", message: "The connector could not verify this action." }
     const message = upstreamErrorMessage(error)
     const authErrorCode = externalMcpAuthErrorCode(error, message)
     if (error instanceof ExternalMcpDiagnosticError) {
@@ -1153,12 +1736,14 @@ export async function executeExternalCapability(input: {
           ...(schemaGuidance ? { schemaGuidance } : {}),
         }
       }
-      return {
+      const result: ExternalCapabilityFailure = {
         ok: false,
         error: diagnostic.phase === "PROVIDER_EXECUTION" || diagnostic.phase === "PROVIDER_AUTHORIZATION"
           ? "provider_error"
           : "connection_failed",
-        message: diagnosticAgentMessage(diagnostic),
+        message: authErrorCode && connection.authType === "apikey"
+          ? `${diagnosticAgentMessage(diagnostic)} ${ASK_FOR_KEY_HINT}`
+          : diagnosticAgentMessage(diagnostic),
         ...diagnosticAgentFields(diagnostic),
         ...(schemaGuidance ? { schemaGuidance } : {}),
         ...(authErrorCode
@@ -1173,12 +1758,14 @@ export async function executeExternalCapability(input: {
             }
           : {}),
       }
+      return diagnostic.code === "MCP_REQUEST_TIMEOUT" || diagnostic.code === "MCP_LIFECYCLE_DEADLINE"
+        ? markConnectorFailure(result, "timeout") : result
     }
     if (authErrorCode) {
       return {
         ok: false,
         error: "connection_failed",
-        message,
+        message: connection.authType === "apikey" ? `${message} ${ASK_FOR_KEY_HINT}` : message,
         ...(schemaGuidance ? { schemaGuidance } : {}),
         connectionStatus: buildExternalConnectionStatus({
           connection,

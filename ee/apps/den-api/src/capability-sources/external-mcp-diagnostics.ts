@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { isEnterpriseMcpLifecycleDeadline } from "@openwork/enterprise-mcp-client"
+import { isEnterpriseMcpLifecycleDeadline } from "@openwork/mcp-enterprise-client"
 import { PrivateUrlError } from "./url-guard.js"
 
 export const EXTERNAL_MCP_DIAGNOSTIC_PHASES = [
@@ -56,8 +56,15 @@ export type ExternalMcpDiagnostic = {
   payloadBytes?: number
   jsonRpcCode?: number
   connectUrl?: string
+  providerSettingsUrl?: string
   providerErrorMessage?: string
   providerErrorData?: string
+  providerResponseExcerpt?: string
+  requiredScope?: string
+}
+
+export function isToolScopeRefusal(diagnostic: Pick<ExternalMcpDiagnostic, "code" | "operationPhase">): boolean {
+  return diagnostic.code === "MCP_OAUTH_INSUFFICIENT_SCOPE" && diagnostic.operationPhase === "MCP_TOOL_EXECUTION"
 }
 
 export type ExternalMcpSafeOutbound = {
@@ -74,13 +81,26 @@ export type ExternalMcpSafeCause = {
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>
 
-// JSON MCP responses are expected to be compact. Event streams need more
-// headroom because a single request can carry multiple protocol messages, but
-// still need an absolute byte ceiling so a provider cannot grow Den memory
-// without bound.
 export const EXTERNAL_MCP_JSON_RESPONSE_LIMIT_BYTES = 4 * 1024 * 1024
 export const EXTERNAL_MCP_SSE_RESPONSE_LIMIT_BYTES = 16 * 1024 * 1024
 const EXTERNAL_MCP_PROVIDER_DECLARED_ERROR_SNIFF_LIMIT_BYTES = 64 * 1024
+const EXTERNAL_MCP_PROVIDER_RESPONSE_EXCERPT_CHARS = 600
+const EXTERNAL_MCP_OAUTH_PROVIDER_DETAIL_CHARS = 300
+const SENSITIVE_TEXT_PAIR = /((?:token|secret|password|assertion|code|key|authorization)[\w-]*\s*[=:]\s*)[^\s&"',;)]+/gi
+const SENSITIVE_QUOTED_TEXT_PAIR = /(["'][\w-]*(?:token|secret|password|assertion|code|key|authorization)[\w-]*["']\s*:\s*["'])[^"']*(["'])/gi
+const JWT_CREDENTIAL = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g
+const SLACK_CREDENTIAL = /\bxox[a-z]-[A-Za-z0-9-]+|\bxoxe(?:-\d)?-[A-Za-z0-9-]+/gi
+const AUTHORIZATION_CREDENTIAL = /(\b(?:Bearer|Token)\s+)[\x21-\x7e]+/gi
+const GITHUB_CREDENTIAL = /\bgh[pousr]_[A-Za-z0-9]{20,}/gi
+const LONG_OPAQUE_CREDENTIAL = /[A-Za-z0-9_~+/=-]{40,}/g
+const PROVIDER_RESPONSE_STRING_FIELDS = ["error_description", "error_uri", "message"]
+const PROVIDER_RESPONSE_CONTENT_TYPE_CHARS = 120
+
+type ProviderResponseLog = {
+  contentType: string
+  bodyChars: number
+  excerpt?: string
+}
 
 export class ExternalMcpLifecycleDeadlineError extends Error {
   constructor() {
@@ -145,6 +165,9 @@ const SAFE_ERROR_NAMES = new Set([
   "FetchError",
   "McpError",
   "UnauthorizedError",
+  "StreamableHTTPError",
+  "OAuthError",
+  "CustomOAuthError",
   "InvalidClientError",
   "UnauthorizedClientError",
   "InvalidClientMetadataError",
@@ -171,28 +194,100 @@ const PROVIDER_CODE_FIELDS = ["code", "error"]
 const PROVIDER_REQUEST_ID_FIELDS = ["requestId", "request_id", "transactionId", "transaction_id"]
 const URL_ELICITATION_REQUIRED_JSON_RPC_CODE = -32042
 
-const TYPED_OAUTH_ERROR_NAMES = new Set([
-  "InvalidClientError",
-  "UnauthorizedClientError",
-  "InvalidClientMetadataError",
-  "InvalidGrantError",
-  "InvalidRequestError",
-  "InvalidScopeError",
-  "InvalidTargetError",
-  "InvalidTokenError",
-  "InsufficientScopeError",
-  "MethodNotAllowedError",
-  "TooManyRequestsError",
-  "UnsupportedTokenTypeError",
-  "AccessDeniedError",
-  "UnsupportedGrantTypeError",
-  "UnsupportedResponseTypeError",
-  "TemporarilyUnavailableError",
-  "ServerError",
+const TYPED_OAUTH_ERROR_NAMES_BY_CODE = new Map([
+  ["invalid_client", "InvalidClientError"],
+  ["unauthorized_client", "UnauthorizedClientError"],
+  ["invalid_client_metadata", "InvalidClientMetadataError"],
+  ["invalid_grant", "InvalidGrantError"],
+  ["invalid_request", "InvalidRequestError"],
+  ["invalid_scope", "InvalidScopeError"],
+  ["invalid_target", "InvalidTargetError"],
+  ["invalid_token", "InvalidTokenError"],
+  ["insufficient_scope", "InsufficientScopeError"],
+  ["method_not_allowed", "MethodNotAllowedError"],
+  ["too_many_requests", "TooManyRequestsError"],
+  ["unsupported_token_type", "UnsupportedTokenTypeError"],
+  ["access_denied", "AccessDeniedError"],
+  ["unsupported_grant_type", "UnsupportedGrantTypeError"],
+  ["unsupported_response_type", "UnsupportedResponseTypeError"],
+  ["temporarily_unavailable", "TemporarilyUnavailableError"],
+  ["server_error", "ServerError"],
 ])
+const TYPED_OAUTH_ERROR_NAMES = new Set(TYPED_OAUTH_ERROR_NAMES_BY_CODE.values())
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
+}
+
+function redactSensitiveString(value: string): string {
+  return value
+    .replace(AUTHORIZATION_CREDENTIAL, "$1[redacted]")
+    .replace(SENSITIVE_QUOTED_TEXT_PAIR, "$1[redacted]$2")
+    .replace(SENSITIVE_TEXT_PAIR, "$1[redacted]")
+    .replace(JWT_CREDENTIAL, "[redacted]")
+    .replace(SLACK_CREDENTIAL, "[redacted]")
+    .replace(GITHUB_CREDENTIAL, "[redacted]")
+    .replace(LONG_OPAQUE_CREDENTIAL, "[redacted]")
+}
+
+function isOAuthTokenPhase(phase: ExternalMcpDiagnosticPhase): boolean {
+  return phase === "AUTH_TOKEN_ACQUISITION" || phase === "CONTINUITY_REFRESH"
+}
+
+function isProviderTokenErrorExcerpt(excerpt: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(excerpt)
+    return isRecord(parsed) && parsed.ok === false && typeof parsed.error === "string"
+  } catch {
+    return false
+  }
+}
+
+function structuredProviderResponseExcerpt(text: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isRecord(parsed)) return undefined
+    const allowed: Record<string, unknown> = {}
+    if (typeof parsed.ok === "boolean") allowed.ok = parsed.ok
+    if (typeof parsed.error === "string") {
+      allowed.error = redactSensitiveString(parsed.error)
+    } else if (isRecord(parsed.error)) {
+      if (
+        typeof parsed.error.code === "number"
+        && Number.isSafeInteger(parsed.error.code)
+        && String(parsed.error.code).length <= 16
+      ) {
+        allowed.error_code = parsed.error.code
+      }
+      if (typeof parsed.error.message === "string") {
+        allowed.error_message = redactSensitiveString(parsed.error.message)
+      }
+    }
+    if (
+      allowed.error_code === undefined
+      && typeof parsed.error_code === "number"
+      && Number.isSafeInteger(parsed.error_code)
+      && String(parsed.error_code).length <= 16
+    ) {
+      allowed.error_code = parsed.error_code
+    }
+    if (allowed.error_message === undefined && typeof parsed.error_message === "string") {
+      allowed.error_message = redactSensitiveString(parsed.error_message)
+    }
+    for (const field of PROVIDER_RESPONSE_STRING_FIELDS) {
+      const value = parsed[field]
+      if (typeof value === "string") allowed[field] = redactSensitiveString(value)
+    }
+    if (Object.keys(allowed).length === 0) return undefined
+    return JSON.stringify(allowed).slice(0, EXTERNAL_MCP_PROVIDER_RESPONSE_EXCERPT_CHARS)
+  } catch {
+    return undefined
+  }
+}
+
+function providerResponseContentType(contentType: string): string {
+  const bounded = contentType.slice(0, PROVIDER_RESPONSE_CONTENT_TYPE_CHARS)
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(bounded) ? bounded : "unknown"
 }
 
 function stringProperty(value: unknown, key: string): string | undefined {
@@ -225,9 +320,6 @@ function numericErrorCode(value: unknown): number | undefined {
   let current: unknown = value
   for (let depth = 0; depth < 5 && current; depth += 1) {
     const code = isRecord(current) ? current.code : undefined
-    // MCP/JSON-RPC protocol errors use negative integer codes. Positive
-    // values on SDK errors are commonly HTTP statuses and are already
-    // represented by httpStatus, so do not mislabel them as JSON-RPC.
     if (typeof code === "number" && Number.isSafeInteger(code) && code < 0) return code
     current = errorCause(current)
   }
@@ -397,6 +489,76 @@ function providerDeclaredErrorFromJson(
   return providerDeclaredErrorFromEnvelope(value, phase)
 }
 
+function providerDeclaredErrorFromRefusalBody(
+  text: string,
+  phase: ExternalMcpDiagnosticPhase,
+): ProviderDeclaredErrorEvidence | null {
+  const parsed = parsedTextRecord(text)
+  if (!parsed) return null
+  const envelope = isRecord(parsed.error) ? parsed.error : null
+  const code = envelope ? envelope.code : parsed.error_code
+  if (typeof code !== "number" || !Number.isSafeInteger(code) || code >= 0) return null
+  const message = sanitizedProviderTextExcerpt(
+    (envelope ? stringProperty(envelope, "message") : stringProperty(parsed, "error_message")) ?? "",
+  )
+  return { phase, jsonRpcCode: code, ...(message ? { message } : {}) }
+}
+
+const SLACK_MCP_HOSTNAME = "mcp.slack.com"
+const SLACK_APP_SETTINGS_HOSTNAME = "api.slack.com"
+const SLACK_MCP_ACCESS_DISABLED_TEXT = /\bApp is not enabled for Slack MCP server access\b/i
+const SLACK_APP_SETTINGS_LINK = /https:\/\/api\.slack\.com\/apps\/[^\s"'<>]+/i
+const SLACK_APP_SETTINGS_PATH = /^\/apps\/([A-Za-z0-9]{1,32})(?:\/([a-z0-9-]{1,64}))?\/?$/
+export const EXTERNAL_MCP_SLACK_MCP_ACCESS_DISABLED_CODE = "MCP_SLACK_APP_MCP_DISABLED"
+
+export function slackAppSettingsUrl(message: string | undefined): string | undefined {
+  const match = message ? SLACK_APP_SETTINGS_LINK.exec(message) : null
+  if (!match) return undefined
+  let url: URL
+  try {
+    url = new URL(match[0].replace(/[.,;:!?)\]]+$/, ""))
+  } catch {
+    return undefined
+  }
+  if (
+    url.protocol !== "https:"
+    || url.hostname !== SLACK_APP_SETTINGS_HOSTNAME
+    || url.port !== ""
+    || url.username !== ""
+    || url.password !== ""
+  ) return undefined
+  const path = SLACK_APP_SETTINGS_PATH.exec(url.pathname)
+  const appId = path?.[1]
+  if (!appId) return undefined
+  const page = path?.[2]
+  return `https://${SLACK_APP_SETTINGS_HOSTNAME}/apps/${appId}${page ? `/${page}` : ""}`
+}
+
+export function externalMcpProviderSettingsLink(diagnostic: ExternalMcpDiagnostic): { label: string; href: string } | undefined {
+  if (diagnostic.code !== EXTERNAL_MCP_SLACK_MCP_ACCESS_DISABLED_CODE) return undefined
+  const href = slackAppSettingsUrl(diagnostic.providerSettingsUrl)
+  return href ? { label: "Open Slack app settings", href } : undefined
+}
+
+function slackMcpAccessDisabledClassification(
+  endpoint: URL,
+  phase: ExternalMcpDiagnosticPhase,
+  evidence: ProviderDeclaredErrorEvidence | null,
+): Classification | null {
+  if (endpoint.hostname !== SLACK_MCP_HOSTNAME || !evidence?.message) return null
+  if (!SLACK_MCP_ACCESS_DISABLED_TEXT.test(evidence.message)) return null
+  const providerSettingsUrl = slackAppSettingsUrl(evidence.message)
+  return {
+    phase,
+    category: "provider_app_setup",
+    code: EXTERNAL_MCP_SLACK_MCP_ACCESS_DISABLED_CODE,
+    retryable: false,
+    actionOwner: "organization_admin",
+    operatorAction: "In the Slack app's settings, open Agents and turn on MCP, then connect again.",
+    ...(providerSettingsUrl ? { providerSettingsUrl } : {}),
+  }
+}
+
 function providerAuthorizationClassification(connectUrl: string): Classification {
   return {
     phase: "PROVIDER_AUTHORIZATION",
@@ -479,6 +641,20 @@ function parsedTextRecord(value: string): Record<string, unknown> | null {
   }
 }
 
+function oauthRedirectUriRejectionCode(value: string | undefined): string | undefined {
+  if (!value) return undefined
+  const parsed = parsedTextRecord(value)
+  if (!parsed) return undefined
+  const providerCode = providerCodeFromRecord(parsed)
+  if (providerCode === "invalid_redirect_uri") return providerCode
+  const description = stringProperty(parsed, "error_description")
+  return (providerCode === "invalid_request" || providerCode === "invalid_client_metadata")
+    && description
+    && /redirect[_ ]?uri/i.test(description)
+    ? providerCode
+    : undefined
+}
+
 function providerToolContentArray(result: unknown): unknown[] | null {
   if (!isRecord(result) || !Array.isArray(result.content)) return null
   return result.content
@@ -499,7 +675,7 @@ function serializedContentPayloadBytes(content: unknown[] | null): number {
 }
 
 function sanitizedProviderTextExcerpt(text: string): string | undefined {
-  const sanitized = text
+  const sanitized = redactSensitiveString(text)
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
@@ -558,8 +734,88 @@ function isProviderInputValidationExcerpt(value: string | undefined): boolean {
 }
 
 function errorName(value: unknown): string {
-  const name = value instanceof Error ? value.name : stringProperty(value, "name")
+  const name = value instanceof Error && value.name === "Error" && SAFE_ERROR_NAMES.has(value.constructor.name)
+    ? value.constructor.name
+    : value instanceof Error
+      ? value.name
+      : stringProperty(value, "name")
   return name && SAFE_ERROR_NAMES.has(name) ? name : "Error"
+}
+
+function typedOAuthErrorName(error: unknown): string | undefined {
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current; depth += 1) {
+    const name = errorName(current)
+    if (TYPED_OAUTH_ERROR_NAMES.has(name)) return name
+    if (name === "OAuthError") {
+      const mappedName = TYPED_OAUTH_ERROR_NAMES_BY_CODE.get(stringProperty(current, "code") ?? "")
+      if (mappedName) return mappedName
+    }
+    current = errorCause(current)
+  }
+  return undefined
+}
+
+const REQUIRED_SCOPE_MAX_CHARS = 300
+const OAUTH_SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/
+
+function scopeChallengeFromError(error: unknown): { requiredScope?: string } | undefined {
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current; depth += 1) {
+    if (errorName(current) === "InsufficientScopeError" && isRecord(current) && "requiredScope" in current) {
+      const tokens = (stringProperty(current, "requiredScope") ?? "").split(/\s+/).filter(Boolean)
+      const scope = tokens.join(" ")
+      return tokens.length > 0 && scope.length <= REQUIRED_SCOPE_MAX_CHARS && tokens.every((token) => OAUTH_SCOPE_TOKEN.test(token))
+        ? { requiredScope: scope }
+        : {}
+    }
+    current = errorCause(current)
+  }
+  return undefined
+}
+
+function oauthProviderDetail(error: unknown): string | undefined {
+  let current: unknown = error
+  const seen = new Set<unknown>()
+  for (let depth = 0; depth < 5 && current && !seen.has(current); depth += 1) {
+    seen.add(current)
+    const name = errorName(current)
+    if (TYPED_OAUTH_ERROR_NAMES.has(name) || name === "OAuthError" || name === "CustomOAuthError") {
+      const description = stringProperty(current, "error_description")
+        ?? (TYPED_OAUTH_ERROR_NAMES.has(name) ? stringProperty(current, "message") : undefined)
+      if (!description) return undefined
+      const prefix = `${name}: `
+      const redacted = redactSensitiveString(description).slice(
+        0,
+        Math.max(0, EXTERNAL_MCP_OAUTH_PROVIDER_DETAIL_CHARS - prefix.length),
+      )
+      return `${prefix}${redacted}`.slice(0, EXTERNAL_MCP_OAUTH_PROVIDER_DETAIL_CHARS)
+    }
+    current = errorCause(current)
+  }
+  return undefined
+}
+
+function namedOAuthRedirectUriRejectionCode(
+  error: unknown,
+  fallbackPhase: ExternalMcpDiagnosticPhase,
+): string | undefined {
+  if (fallbackPhase !== "AUTH_CLIENT_REGISTRATION") return undefined
+  let current: unknown = error
+  const seen = new Set<unknown>()
+  for (let depth = 0; depth < 5 && current && !seen.has(current); depth += 1) {
+    seen.add(current)
+    const name = errorName(current)
+    if (name === "InvalidClientMetadataError" || name === "InvalidRequestError") {
+      const description = stringProperty(current, "error_description")
+        ?? (current instanceof Error ? current.message : stringProperty(current, "message"))
+      if (description && /redirect[_ ]?uri/i.test(description)) {
+        return name === "InvalidClientMetadataError" ? "invalid_client_metadata" : "invalid_request"
+      }
+    }
+    current = errorCause(current)
+  }
+  return undefined
 }
 
 function hasUnsupportedVersionMessage(value: unknown): boolean {
@@ -602,8 +858,15 @@ export function safeExternalMcpCauseChain(error: unknown): ExternalMcpSafeCause[
   const seen = new Set<unknown>()
   for (let depth = 0; depth < 5 && current && !seen.has(current); depth += 1) {
     seen.add(current)
-    const rawCode = stringProperty(current, "code")
-    const code = rawCode && SAFE_NATIVE_ERROR_CODES.has(rawCode) ? rawCode : undefined
+    const rawCode = stringOrNumberProperty(current, "code")
+    const code = typeof rawCode === "number" && Number.isSafeInteger(rawCode)
+      ? String(rawCode).slice(0, 16)
+      : typeof rawCode === "string" && (
+          SAFE_NATIVE_ERROR_CODES.has(rawCode)
+          || (errorName(current) === "OAuthError" && TYPED_OAUTH_ERROR_NAMES_BY_CODE.has(rawCode))
+        )
+        ? rawCode
+        : undefined
     const errno = stringOrNumberProperty(current, "errno")
     const safeErrno = typeof errno === "number" && Number.isSafeInteger(errno)
       ? errno
@@ -627,12 +890,26 @@ function safeMessageFor(input: {
   category: string
   code: string
   highestPassed?: ExternalMcpHealthLevel
+  httpStatus?: number
   providerStatus?: number
   providerCode?: string
   jsonRpcCode?: number
   providerErrorMessage?: string
+  providerDetail?: string
+  requiredScope?: string
 }): string {
-  const message = safeBaseMessageFor(input)
+  if (input.code === "MCP_OAUTH_SIGN_IN_METADATA_MISSING") {
+    return "This server returns a redirect or login page and publishes no valid sign-in information for this MCP URL. Configure the connection manually or ask the server administrator."
+  }
+  if (input.code === "MCP_OAUTH_REDIRECT_URI_NOT_ALLOWED") {
+    return "The provider's sign-in server has not approved OpenWork's redirect address, so it refused to register OpenWork as an OAuth client. Retrying will not help until the provider allowlists it."
+  }
+  const baseMessage = safeBaseMessageFor(input)
+  const message = input.providerDetail
+    ? `${baseMessage} Provider detail (untrusted): "${input.providerDetail}".`
+    : input.category === "http_failure" && input.phase.startsWith("MCP_") && input.providerErrorMessage
+      ? `${baseMessage} Provider-declared message (untrusted): "${input.providerErrorMessage}".`
+      : baseMessage
   const details = [
     ...(input.providerStatus === undefined ? [] : [`provider status ${input.providerStatus}`]),
     ...(input.providerCode ? [`code ${input.providerCode}`] : []),
@@ -645,9 +922,16 @@ function safeBaseMessageFor(input: {
   category: string
   code: string
   highestPassed?: ExternalMcpHealthLevel
+  httpStatus?: number
   jsonRpcCode?: number
   providerErrorMessage?: string
+  requiredScope?: string
 }): string {
+  if (input.code === "MCP_OAUTH_INSUFFICIENT_SCOPE") {
+    return input.requiredScope
+      ? `The provider refused this request because the sign-in does not include a permission it requires (OAuth scope named by the provider, untrusted: ${input.requiredScope}).`
+      : "The provider refused this request because the sign-in does not include a permission (OAuth scope) it requires."
+  }
   if (input.code === "MCP_LIFECYCLE_DEADLINE") {
     return input.phase === "MCP_TOOL_EXECUTION"
       ? "The capability did not finish within the time OpenWork allows a single tool call."
@@ -656,8 +940,17 @@ function safeBaseMessageFor(input: {
   if (input.code === "MCP_REQUEST_TIMEOUT") {
     return "The MCP server did not answer the current protocol request within its bounded timeout."
   }
+  if (input.code === EXTERNAL_MCP_SLACK_MCP_ACCESS_DISABLED_CODE) {
+    return "The Slack app for this connection doesn't have MCP access turned on. In the Slack app's settings, open Agents and turn on MCP, then connect again."
+  }
   if (input.code === "MCP_PROVIDER_AUTH_REQUIRED") {
     const message = "The provider answered but requires this user to authorize the downstream account before the tool can run."
+    return input.providerErrorMessage
+      ? `${message} Provider-declared message (untrusted): "${input.providerErrorMessage}".`
+      : message
+  }
+  if (input.code === "MCP_INVALID_PARAMS" || input.code === "MCP_PROVIDER_INVALID_PARAMS") {
+    const message = "The provider rejected the tool arguments."
     return input.providerErrorMessage
       ? `${message} Provider-declared message (untrusted): "${input.providerErrorMessage}".`
       : message
@@ -683,7 +976,7 @@ function safeBaseMessageFor(input: {
     return "The MCP URL uses a port that server-side HTTP clients are not permitted to access."
   }
   if (input.phase === "NETWORK_DNS") {
-    return "Den could not resolve the MCP host from its server network."
+    return "OpenWork's server network could not resolve the MCP server's hostname. Check that the hostname is correct and publicly reachable. If public access was just turned on, DNS can take a while to update, so try again later."
   }
   if (input.phase === "NETWORK_TCP") {
     return "Den resolved the MCP host but could not establish a network connection."
@@ -700,8 +993,16 @@ function safeBaseMessageFor(input: {
   if (input.phase === "AUTH_CLIENT_REGISTRATION") {
     return "OpenWork could not register or identify its OAuth client with the authorization server."
   }
+  if (input.code === "MCP_OAUTH_CLIENT_REJECTED") {
+    return "The authorization server rejected the OAuth client configured for this connection; the saved client was kept for an administrator to review."
+  }
   if (input.phase === "AUTH_TOKEN_ACQUISITION" || input.phase === "CONTINUITY_REFRESH") {
-    return "The authorization server rejected the code or token refresh exchange."
+    if (input.code === "MCP_OAUTH_INVALID_GRANT" || input.category === "oauth_request_rejected") {
+      return "The authorization server rejected the code or token refresh exchange."
+    }
+    return input.phase === "CONTINUITY_REFRESH"
+      ? "OpenWork could not complete the OAuth token refresh."
+      : "OpenWork could not complete the OAuth token exchange."
   }
   if (input.phase === "AUTH_USER_OR_WORKLOAD") {
     return input.code === "MCP_OAUTH_ACCESS_DENIED"
@@ -709,12 +1010,21 @@ function safeBaseMessageFor(input: {
       : "The provider rejected the authorization request before issuing a code."
   }
   if (input.phase === "AUTH_RESOURCE_VALIDATION") {
-    return "The MCP resource rejected the supplied authorization."
+    return input.httpStatus === undefined
+      ? "The MCP resource rejected the supplied authorization."
+      : `The MCP resource rejected the supplied authorization (HTTP ${input.httpStatus}).`
   }
   if (input.phase === "MCP_VERSION") {
     return "The MCP client and server could not agree on a supported protocol version."
   }
+  if (input.code === "MCP_SESSION_LIMIT") {
+    return "The MCP server refused to start a new session because it has reached its limit of open sessions."
+  }
   if (input.phase === "MCP_INITIALIZE" || input.phase === "MCP_INITIALIZED") {
+    const status = input.httpStatus === undefined ? "" : ` (HTTP ${input.httpStatus})`
+    if (input.category === "provider_throttled") return `The MCP server is rate limiting OpenWork and did not start a session${status}.`
+    if (input.category === "provider_unavailable") return `The MCP server failed or was unavailable while starting a session${status}.`
+    if (input.category === "http_failure") return `The MCP server refused to start a session${status}.`
     return "The MCP lifecycle failed during initialization."
   }
   if (input.phase === "MCP_TOOL_DISCOVERY") {
@@ -734,10 +1044,37 @@ function safeBaseMessageFor(input: {
   if (input.phase === "HTTP_ROUTING") {
     return "Den reached the host, but the configured path did not behave like the intended MCP endpoint."
   }
+  if (input.category === "mcp_tool_input_invalid") {
+    if (input.code === "MCP_TOOL_ARGUMENT_INVALID_JSON") {
+      return "OpenWork rejected the tool arguments before contacting the provider because they are not valid JSON data (for example an undefined field, a non-finite number, or a non-plain object)."
+    }
+    if (input.code === "MCP_TOOL_ARGUMENT_SIZE_LIMIT") {
+      return "OpenWork rejected the tool arguments before contacting the provider because they exceed the 1 MiB argument limit."
+    }
+    if (input.code === "MCP_TOOL_ARGUMENT_DEPTH_LIMIT") {
+      return "OpenWork rejected the tool arguments before contacting the provider because they are nested too deeply."
+    }
+    if (input.code === "MCP_TOOL_ARGUMENT_CYCLE") {
+      return "OpenWork rejected the tool arguments before contacting the provider because they contain a circular reference."
+    }
+    return "OpenWork rejected the tool arguments before contacting the provider because they are invalid."
+  }
   return "The MCP connection failed before OpenWork could complete the protocol lifecycle."
 }
 
 type Classification = Omit<ExternalMcpDiagnostic, "referenceId" | "highestPassed" | "message">
+
+function oauthRedirectUriNotAllowedClassification(providerCode: string): Classification {
+  return {
+    phase: "AUTH_CLIENT_REGISTRATION",
+    category: "oauth_client_registration",
+    code: "MCP_OAUTH_REDIRECT_URI_NOT_ALLOWED",
+    retryable: false,
+    actionOwner: "provider_admin",
+    operatorAction: "Ask the provider to allowlist OpenWork's OAuth redirect URI (or approve its client metadata URL) on their MCP authorization server, or configure a pre-registered OAuth client if the provider offers one.",
+    providerCode,
+  }
+}
 
 function isUninformativeClassification(input: Pick<Classification, "phase" | "category" | "code">): boolean {
   return input.code === `MCP_${input.phase}` && (
@@ -767,6 +1104,12 @@ function logProviderToolEvidence(input: {
   })
 }
 
+function insufficientScopeAction(phase: ExternalMcpDiagnosticPhase, otherwise: string): string {
+  return phase === "MCP_TOOL_EXECUTION"
+    ? "Ask an organization admin to add the scope under Requested OAuth scopes in this connection's settings, then sign in to the connection again. Signing in again without that change requests the same scopes."
+    : otherwise
+}
+
 function httpClassification(input: {
   phase: ExternalMcpDiagnosticPhase
   status: number
@@ -775,8 +1118,14 @@ function httpClassification(input: {
   insufficientScope: boolean
   hasSession: boolean
   contentType: string
+  providerResponseExcerpt?: string
+  sessionLimit?: boolean
 }): Classification | null {
   const { phase, status } = input
+  const redirectUriRejectionCode = status === 400 && phase === "AUTH_CLIENT_REGISTRATION"
+    ? oauthRedirectUriRejectionCode(input.providerResponseExcerpt)
+    : undefined
+  if (redirectUriRejectionCode) return oauthRedirectUriNotAllowedClassification(redirectUriRejectionCode)
   if (status === 404 && input.hasSession) {
     return {
       phase: "CONTINUITY_SESSION",
@@ -807,6 +1156,16 @@ function httpClassification(input: {
       operatorAction: "Verify Streamable HTTP content negotiation and the provider's supported MCP transport.",
     }
   }
+  if (input.sessionLimit && phase === "MCP_INITIALIZE" && status >= 400 && status !== 401 && status !== 404) {
+    return {
+      phase,
+      category: "mcp_session_limit",
+      code: "MCP_SESSION_LIMIT",
+      retryable: true,
+      actionOwner: "provider_admin",
+      operatorAction: "Wait for idle sessions on the MCP server to end, then try again. If it keeps happening, ask the server's administrator to raise its session limit.",
+    }
+  }
   if (status === 429) {
     return {
       phase,
@@ -828,10 +1187,7 @@ function httpClassification(input: {
     }
   }
   if ((status === 401 || status === 403) && phase.startsWith("MCP_") && input.hasAuthorization) {
-    // A 401 is itself an authentication challenge. A 403 is ambiguous for
-    // enterprise providers: only a Bearer/insufficient_scope challenge means
-    // token validation; an ordinary tools/* 403 is usually an ACL/role denial.
-    if (status === 401 || input.bearerChallenge || input.insufficientScope) {
+    if (status === 401 || phase === "MCP_INITIALIZE" || input.bearerChallenge || input.insufficientScope) {
       return {
         phase: "AUTH_RESOURCE_VALIDATION",
         category: input.insufficientScope ? "oauth_insufficient_scope" : "oauth_resource_rejected",
@@ -839,8 +1195,10 @@ function httpClassification(input: {
         retryable: status === 401,
         actionOwner: input.insufficientScope ? "organization_admin" : "member",
         operatorAction: input.insufficientScope
-          ? "Grant the provider scopes required by this MCP resource and reconnect."
-          : "Reconnect the provider account and verify token audience, tenant, and resource binding.",
+          ? insufficientScopeAction(phase, "Grant the provider scopes required by this MCP resource and reconnect.")
+          : status === 403 && !input.bearerChallenge
+            ? "Verify provider access policy and token audience, tenant, and resource binding before reconnecting."
+            : "Reconnect the provider account and verify token audience, tenant, and resource binding.",
       }
     }
     if (status === 403 && (phase === "MCP_TOOL_DISCOVERY" || phase === "MCP_TOOL_EXECUTION")) {
@@ -889,6 +1247,16 @@ function httpClassification(input: {
 }
 
 function classifyByCode(code: string): Classification | null {
+  if (code === "MCP_OAUTH_SIGN_IN_METADATA_MISSING") {
+    return {
+      phase: "AUTH_RESOURCE_DISCOVERY",
+      category: "oauth_failure",
+      code,
+      retryable: false,
+      actionOwner: "organization_admin",
+      operatorAction: "Configure the connection manually or ask the server administrator to publish valid protected-resource metadata for the configured MCP URL.",
+    }
+  }
   if (code === "MCP_OAUTH_AUTHORIZATION_ID_REQUIRED") {
     return {
       phase: "CONFIGURATION",
@@ -929,6 +1297,16 @@ function classifyByCode(code: string): Classification | null {
       operatorAction: "Renew the provider client secret or client registration, then start Connect again.",
     }
   }
+  if (code === "MCP_OAUTH_CLIENT_REJECTED") {
+    return {
+      phase: "AUTH_TOKEN_ACQUISITION",
+      category: "oauth_client_rejected",
+      code,
+      retryable: false,
+      actionOwner: "organization_admin",
+      operatorAction: "Compare the saved OAuth client ID, secret, and token endpoint authentication method with the provider application, then start Connect again.",
+    }
+  }
   if (code === "MCP_OAUTH_CREDENTIAL_EXPIRED") {
     return {
       phase: "CONTINUITY_REFRESH",
@@ -949,6 +1327,16 @@ function classifyByCode(code: string): Classification | null {
       operatorAction: "Retry with the newer OAuth credential after the concurrent refresh completes.",
     }
   }
+  if (code === "MCP_OAUTH_CONFIGURATION_CHANGED") {
+    return {
+      phase: "AUTH_CLIENT_REGISTRATION",
+      category: "oauth_configuration_changed",
+      code,
+      retryable: true,
+      actionOwner: "openwork",
+      operatorAction: "Reload the MCP connection and retry client registration against its current OAuth issuer.",
+    }
+  }
   if (code === "MCP_OAUTH_CONFIGURATION_REQUIRED") {
     return {
       phase: "AUTH_CLIENT_REGISTRATION",
@@ -966,7 +1354,7 @@ function classifyByCode(code: string): Classification | null {
       code,
       retryable: false,
       actionOwner: "organization_admin",
-      operatorAction: "Repeat requirements discovery and select an authorization server advertised by the protected resource.",
+      operatorAction: "Ask the server owner to fix its inconsistent sign-in information, or enter the authorization and token URLs under Sign-in addresses in the connection settings.",
     }
   }
   if (code === "MCP_OAUTH_PERSISTENCE_INVALID") {
@@ -1018,7 +1406,7 @@ function classifyByCode(code: string): Classification | null {
       code: `MCP_${normalizedCode}`,
       retryable: normalizedCode === "EAI_AGAIN",
       actionOwner: "network_admin",
-      operatorAction: "Verify DNS resolution and Den egress for the MCP host.",
+      operatorAction: "Check the hostname and that it resolves on the public internet; if public access was just turned on, wait and try again.",
     }
   }
   if (TLS_ERROR_CODES.has(normalizedCode)) {
@@ -1045,8 +1433,6 @@ function classifyByCode(code: string): Classification | null {
 }
 
 function classifyError(error: unknown, fallbackPhase: ExternalMcpDiagnosticPhase): Classification {
-  // The enterprise client aborts with a RequestTimeout MCP error of its own, so
-  // check for our marker before any JSON-RPC code is read as the provider's.
   if (error instanceof ExternalMcpLifecycleDeadlineError || isEnterpriseMcpLifecycleDeadline(error)) {
     return {
       phase: fallbackPhase,
@@ -1125,7 +1511,9 @@ function classifyError(error: unknown, fallbackPhase: ExternalMcpDiagnosticPhase
   }
   if (numericCode !== undefined) return providerDeclaredErrorClassification()
 
-  const name = errorName(error)
+  const name = typedOAuthErrorName(error)
+  const redirectUriRejectionCode = namedOAuthRedirectUriRejectionCode(error, fallbackPhase)
+  if (redirectUriRejectionCode) return oauthRedirectUriNotAllowedClassification(redirectUriRejectionCode)
   if (name === "InvalidClientError" || name === "UnauthorizedClientError" || name === "InvalidClientMetadataError") {
     return {
       phase: "AUTH_CLIENT_REGISTRATION",
@@ -1173,7 +1561,7 @@ function classifyError(error: unknown, fallbackPhase: ExternalMcpDiagnosticPhase
       code: "MCP_OAUTH_INSUFFICIENT_SCOPE",
       retryable: false,
       actionOwner: "organization_admin",
-      operatorAction: "Grant the MCP resource scopes required by the provider and restart authorization.",
+      operatorAction: insufficientScopeAction(fallbackPhase, "Grant the MCP resource scopes required by the provider and restart authorization."),
     }
   }
   if (name === "InvalidTokenError") {
@@ -1272,22 +1660,30 @@ function classifyError(error: unknown, fallbackPhase: ExternalMcpDiagnosticPhase
     category,
     code: `MCP_${phase}`,
     retryable: phase === "NETWORK_TCP" || phase === "MCP_TRANSPORT",
-    actionOwner: phase.startsWith("AUTH_") ? "organization_admin" : "provider_admin",
-    operatorAction: phase.startsWith("AUTH_")
-      ? "Verify the endpoint's OAuth metadata and provider application configuration."
-      : "Inspect the provider's MCP logs using the diagnostic reference and retry after correcting the named layer.",
+    actionOwner: isOAuthTokenPhase(phase) ? "openwork" : phase.startsWith("AUTH_") ? "organization_admin" : "provider_admin",
+    operatorAction: isOAuthTokenPhase(phase)
+      ? "Inspect OpenWork's OAuth diagnostics using the reference to identify where the exchange failed before retrying."
+      : phase.startsWith("AUTH_")
+        ? "Verify the endpoint's OAuth metadata and provider application configuration."
+        : "Inspect the provider's MCP logs using the diagnostic reference and retry after correcting the named layer.",
   }
 }
 
 export class ExternalMcpDiagnosticError extends Error {
   readonly diagnostic: ExternalMcpDiagnostic
   readonly safeCauseChain: ExternalMcpSafeCause[]
+  #providerResponseLog: ProviderResponseLog | undefined
 
-  constructor(diagnostic: ExternalMcpDiagnostic, cause?: unknown) {
+  constructor(diagnostic: ExternalMcpDiagnostic, cause?: unknown, providerResponseLog?: ProviderResponseLog) {
     super(diagnostic.message, cause === undefined ? undefined : { cause })
     this.name = "ExternalMcpDiagnosticError"
     this.diagnostic = diagnostic
     this.safeCauseChain = cause === undefined ? [] : safeExternalMcpCauseChain(cause)
+    this.#providerResponseLog = providerResponseLog
+  }
+
+  providerResponseForLog(): ProviderResponseLog | undefined {
+    return this.#providerResponseLog
   }
 }
 
@@ -1306,6 +1702,9 @@ export class ExternalMcpDiagnosticTracker {
   private outbound: ExternalMcpSafeOutbound | null = null
   private providerRequestId: string | null = null
   private providerDeclaredError: ProviderDeclaredErrorEvidence | null = null
+  private providerResponseExcerpt: string | null = null
+  private providerResponseLog: ProviderResponseLog | null = null
+  private providerResponseExcerptPhase: ExternalMcpDiagnosticPhase | null = null
   private backgroundFailure: { phase: ExternalMcpDiagnosticPhase; error: unknown } | null = null
 
   constructor(referenceId: string, credentialContext?: {
@@ -1328,6 +1727,9 @@ export class ExternalMcpDiagnosticTracker {
     this.forcedClassification = null
     this.providerRequestId = null
     this.providerDeclaredError = null
+    this.providerResponseExcerpt = null
+    this.providerResponseLog = null
+    this.providerResponseExcerptPhase = null
     this.backgroundFailure = null
   }
 
@@ -1394,6 +1796,16 @@ export class ExternalMcpDiagnosticTracker {
 
   recordProviderDeclaredError(evidence: ProviderDeclaredErrorEvidence): void {
     this.providerDeclaredError = evidence
+  }
+
+  recordProviderResponseExcerpt(input: {
+    memberExcerpt?: string
+    log: ProviderResponseLog
+    phase: ExternalMcpDiagnosticPhase
+  }): void {
+    this.providerResponseExcerpt = input.memberExcerpt ?? null
+    this.providerResponseLog = input.log
+    this.providerResponseExcerptPhase = input.phase
   }
 
   providerToolError(result?: unknown): ExternalMcpDiagnosticError {
@@ -1492,9 +1904,15 @@ export class ExternalMcpDiagnosticTracker {
         inferredClassification = classifyError(this.backgroundFailure.error, this.backgroundFailure.phase)
       }
     }
+    const sourceCode = errorCode(source.error)
+    const sourceIsApplicationOwnedOAuthFailure = sourceCode?.startsWith("MCP_OAUTH_") === true
+      || sourceCode === "MCP_LIFECYCLE_DEADLINE"
     const classified = this.forcedClassification
-      && !TYPED_OAUTH_ERROR_NAMES.has(errorName(source.error))
-      && inferredClassification.phase !== "MCP_VERSION"
+      && (this.forcedClassification.code === "MCP_OAUTH_REDIRECT_URI_NOT_ALLOWED" || (
+        !typedOAuthErrorName(source.error)
+        && !sourceIsApplicationOwnedOAuthFailure
+        && inferredClassification.phase !== "MCP_VERSION"
+      ))
       ? this.forcedClassification
       : inferredClassification
     const classification: Classification = classified.actionOwner === "member"
@@ -1515,8 +1933,20 @@ export class ExternalMcpDiagnosticTracker {
     const providerEvidence = this.providerDeclaredError
       ?? thrownProviderEvidence
       ?? providerDeclaredErrorFromError(source.error, source.phase)
-    const providerErrorMessage = providerEvidence?.message
+    const capturedOAuthProviderDetail = this.providerResponseExcerpt
+      && this.providerResponseExcerptPhase
+      && isOAuthTokenPhase(this.providerResponseExcerptPhase)
+      ? this.providerResponseExcerpt.slice(0, EXTERNAL_MCP_OAUTH_PROVIDER_DETAIL_CHARS)
+      : undefined
+    const scopeChallenge = classification.code === "MCP_OAUTH_INSUFFICIENT_SCOPE"
+      ? scopeChallengeFromError(error) ?? scopeChallengeFromError(source.error)
+      : undefined
+    const safeOAuthProviderDetail = scopeChallenge
+      ? undefined
+      : oauthProviderDetail(error) ?? oauthProviderDetail(source.error) ?? capturedOAuthProviderDetail
+    const providerErrorMessage = providerEvidence?.message ?? safeOAuthProviderDetail
     const providerErrorData = providerEvidence?.dataExcerpt
+    const requiredScope = scopeChallenge?.requiredScope
     const diagnosticWithoutMessage = {
       referenceId: this.referenceId,
       highestPassed: this.highestPassed,
@@ -1524,16 +1954,26 @@ export class ExternalMcpDiagnosticTracker {
       ...(jsonRpcCode === undefined ? {} : { jsonRpcCode }),
       ...(providerErrorMessage ? { providerErrorMessage } : {}),
       ...(providerErrorData ? { providerErrorData } : {}),
+      ...(requiredScope ? { requiredScope } : {}),
     }
     const diagnostic: ExternalMcpDiagnostic = {
       ...diagnosticWithoutMessage,
-      message: safeMessageFor(diagnosticWithoutMessage),
+      message: safeMessageFor({
+        ...diagnosticWithoutMessage,
+        ...(this.lastHttpStatus === null ? {} : { httpStatus: this.lastHttpStatus }),
+        ...(safeOAuthProviderDetail ? { providerDetail: safeOAuthProviderDetail } : {}),
+      }),
       ...(this.lastHttpStatus === null ? {} : { httpStatus: this.lastHttpStatus }),
       ...(classification.phase === source.phase ? {} : { operationPhase: source.phase }),
       ...(this.outbound ? { outbound: this.outbound } : {}),
       ...(this.providerRequestId ? { providerRequestId: this.providerRequestId } : {}),
+      ...(this.providerResponseExcerpt ? { providerResponseExcerpt: this.providerResponseExcerpt } : {}),
     }
-    return new ExternalMcpDiagnosticError(diagnostic, error)
+    return new ExternalMcpDiagnosticError(
+      diagnostic,
+      error,
+      this.providerResponseLog ?? undefined,
+    )
   }
 }
 
@@ -1578,7 +2018,7 @@ function requestPhase(input: string | URL, init: RequestInit | undefined, endpoi
 
   if (url.origin === endpoint.origin && url.pathname === endpoint.pathname) {
     const method = jsonRpcMethod(body)
-    if (method === "initialize") return "MCP_INITIALIZE"
+    if (method === "server/discover" || method === "initialize") return "MCP_INITIALIZE"
     if (method === "notifications/initialized") return "MCP_INITIALIZED"
     if (method === "tools/list") return "MCP_TOOL_DISCOVERY"
     if (method === "tools/call") return "MCP_TOOL_EXECUTION"
@@ -1591,10 +2031,6 @@ function healthForPhase(phase: ExternalMcpDiagnosticPhase): ExternalMcpHealthLev
   if (phase === "HTTP_ROUTING" || phase === "AUTH_RESOURCE_DISCOVERY" || phase === "AUTH_ISSUER_DISCOVERY" || phase === "AUTH_CLIENT_REGISTRATION") {
     return "reachable"
   }
-  // An HTTP response proves reachability only. Higher health levels are
-  // advanced by parsed OAuth/MCP operations after schema, lifecycle, and
-  // pagination checks succeed; a 200 HTML page must never become
-  // protocol_ready or catalog_ready.
   if (phase.startsWith("MCP_") || phase === "AUTH_RESOURCE_VALIDATION") return "reachable"
   return undefined
 }
@@ -1610,8 +2046,6 @@ function preserveResponseMetadata(target: Response, source: Response): void {
     try {
       Object.defineProperty(target, key, { configurable: true, value: source[key] })
     } catch {
-      // These properties are diagnostic conveniences only. The status,
-      // headers, and bounded body are the protocol-relevant fields.
     }
   }
 }
@@ -1681,6 +2115,62 @@ async function responseTextWithinLimit(response: Response, limit: number): Promi
   return new TextDecoder().decode(bytes)
 }
 
+async function responseTextExcerptWithinLimit(response: Response, limit: number): Promise<string | null> {
+  if (!response.body) return null
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  try {
+    while (text.length < limit) {
+      const next = await reader.read()
+      if (next.done) {
+        text += decoder.decode()
+        return text.slice(0, limit)
+      }
+      text += decoder.decode(next.value, { stream: true })
+      if (text.length >= limit) {
+        void reader.cancel().catch(() => undefined)
+        return text.slice(0, limit)
+      }
+    }
+    return text.slice(0, limit)
+  } catch {
+    return null
+  }
+}
+
+const SESSION_LIMIT_TEXT = /\b(?:too many|max(?:imum)?|limit(?:ed)?|capacity|exhausted|exceeded)\b[^.]{0,40}\bsessions?\b|\bsessions?\b[^.]{0,40}\b(?:limit|capacity|exhausted|exceeded|maximum)\b/i
+
+async function providerResponseExcerpts(response: Response, phase: ExternalMcpDiagnosticPhase): Promise<{
+  memberExcerpt?: string
+  sessionLimit: boolean
+  declaredError: ProviderDeclaredErrorEvidence | null
+  log: ProviderResponseLog
+} | null> {
+  try {
+    const text = await responseTextExcerptWithinLimit(
+      response.clone(),
+      EXTERNAL_MCP_PROVIDER_RESPONSE_EXCERPT_CHARS,
+    )
+    if (text === null) return null
+    const memberExcerpt = structuredProviderResponseExcerpt(text)
+    return {
+      ...(memberExcerpt ? { memberExcerpt } : {}),
+      sessionLimit: SESSION_LIMIT_TEXT.test(text),
+      declaredError: providerDeclaredErrorFromRefusalBody(text, phase),
+      log: {
+        contentType: providerResponseContentType(
+          (response.headers.get("content-type") ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "",
+        ),
+        bodyChars: text.length,
+        ...(memberExcerpt ? { excerpt: memberExcerpt } : {}),
+      },
+    }
+  } catch {
+    return null
+  }
+}
+
 async function sniffProviderDeclaredError(input: {
   response: Response
   phase: ExternalMcpDiagnosticPhase
@@ -1701,7 +2191,6 @@ async function sniffProviderDeclaredError(input: {
     const evidence = providerDeclaredErrorFromJson(parsed, input.phase)
     if (evidence) input.tracker.recordProviderDeclaredError(evidence)
   } catch {
-    // Sniffing is best-effort diagnostic evidence; the SDK still receives the original body.
   }
 }
 
@@ -1713,9 +2202,17 @@ async function boundedExternalMcpResponse(input: {
   background: boolean
   sniffProviderDeclaredError: boolean
 }): Promise<Response> {
+  if (input.response.status === 202) {
+    void input.response.body?.cancel().catch(() => undefined)
+    const accepted = new Response(null, {
+      status: 202,
+      statusText: input.response.statusText,
+      headers: input.response.headers,
+    })
+    preserveResponseMetadata(accepted, input.response)
+    return accepted
+  }
   if (input.sniffProviderDeclaredError) {
-    // Clone before any original .body getter access. Bun breaks the tee if the
-    // original body getter is touched before clone(), which would empty the SDK body.
     await sniffProviderDeclaredError({
       response: input.response,
       phase: input.phase,
@@ -1809,6 +2306,31 @@ export function createExternalMcpDiagnosticFetch(input: {
       }
       input.tracker.recordHttpStatus(response.status)
       input.tracker.recordProviderRequestId(response.headers)
+      let providerResponseExcerpt: string | undefined
+      let sessionLimit = false
+      let providerRefusal: ProviderDeclaredErrorEvidence | null = null
+      if (!response.ok || (response.ok && isOAuthTokenPhase(phase) && contentType === "application/json")) {
+        const excerpts = await providerResponseExcerpts(response, phase)
+        sessionLimit = excerpts?.sessionLimit === true
+        if (
+          !response.ok
+          && phase.startsWith("MCP_")
+          && response.status !== 401
+          && response.status !== 403
+          && response.status !== 407
+          && excerpts?.declaredError
+        ) {
+          providerRefusal = excerpts.declaredError
+          input.tracker.recordProviderDeclaredError(providerRefusal)
+        }
+        if (excerpts && (!response.ok || (excerpts.memberExcerpt && isProviderTokenErrorExcerpt(excerpts.memberExcerpt)))) {
+          providerResponseExcerpt = excerpts.memberExcerpt
+          input.tracker.recordProviderResponseExcerpt({
+            ...excerpts,
+            phase,
+          })
+        }
+      }
       const challenge = response.headers.get("www-authenticate") ?? ""
       const hasAuthorization = Boolean(requestHeader(init, "authorization"))
       const unauthenticatedChallenge = phase === "MCP_INITIALIZE"
@@ -1817,7 +2339,7 @@ export function createExternalMcpDiagnosticFetch(input: {
         && /\bbearer\b/i.test(challenge)
       const classification = unauthenticatedChallenge
         ? null
-        : httpClassification({
+        : slackMcpAccessDisabledClassification(endpoint, phase, providerRefusal) ?? httpClassification({
             phase,
             status: response.status,
             hasAuthorization,
@@ -1825,6 +2347,8 @@ export function createExternalMcpDiagnosticFetch(input: {
             insufficientScope: /\binsufficient_scope\b/i.test(challenge),
             hasSession: Boolean(requestHeader(init, "mcp-session-id")),
             contentType,
+            providerResponseExcerpt,
+            sessionLimit,
           })
       input.tracker.passed(phase, "reachable")
       if (classification) {
@@ -1897,9 +2421,13 @@ export function externalMcpDiagnosticForLog(error: unknown, referenceId: string,
   const diagnosticError = error instanceof ExternalMcpDiagnosticError
     ? error
     : new ExternalMcpDiagnosticTracker(referenceId).error(error, fallbackPhase)
+  const providerResponseLog = diagnosticError.providerResponseForLog()
   return {
     diagnostic: diagnosticError.diagnostic,
     causeChain: diagnosticError.safeCauseChain,
+    ...(providerResponseLog
+      ? { providerResponseLog }
+      : {}),
   }
 }
 
@@ -1926,6 +2454,7 @@ export function catalogDiagnosticError(input: {
     | "MCP_CATALOG_PAGE_LIMIT"
     | "MCP_CATALOG_ITEM_LIMIT"
     | "MCP_CATALOG_DUPLICATE_TOOL"
+    | "MCP_CATALOG_DUPLICATE_RESOURCE"
     | "MCP_CATALOG_TOOL_NAME_LIMIT"
     | "MCP_CATALOG_TOOL_DESCRIPTION_LIMIT"
     | "MCP_CATALOG_TOOL_TITLE_LIMIT"
@@ -1934,6 +2463,9 @@ export function catalogDiagnosticError(input: {
     | "MCP_CATALOG_SCHEMA_CYCLE"
     | "MCP_CATALOG_CURSOR_SIZE_LIMIT"
     | "MCP_CATALOG_BYTE_LIMIT"
+    | "MCP_RESOURCE_URI_LIMIT"
+    | "MCP_RESOURCE_DESCRIPTOR_LIMIT"
+    | "MCP_RESOURCE_RESULT_LIMIT"
   operatorAction: string
 }): ExternalMcpDiagnosticError {
   input.tracker.failed("MCP_TOOL_DISCOVERY")

@@ -5,16 +5,22 @@ Related: `packaging/helm/openwork-ee`, `packaging/helm/openwork-ee/examples/valu
 
 This is the recommended Azure path for a first production-like OpenWork EE
 self-host install. Use Helm on Azure Kubernetes Service with Azure Database for
-MySQL Flexible Server. For web/API exposure, use the AKS application routing
-add-on's managed NGINX Ingress controller so OpenWork gets stable HTTPS host
-names through a standard Kubernetes `Ingress`.
+MySQL Flexible Server.
 
-Azure is moving long-term L7 traffic management toward Gateway API, and
-Microsoft notes that AKS application routing NGINX remains supported for
-production workloads through November 2026. The current OpenWork chart emits
-Ingress resources, so managed NGINX application routing is the simplest
-supported Azure path today. Treat Gateway API support as a future chart/platform
-hardening item.
+> **Warning:** Microsoft ended security patches for the AKS application-routing
+> managed NGINX Ingress add-on in November 2026. Review Microsoft's
+> [AKS application-routing documentation](https://learn.microsoft.com/en-us/azure/aks/app-routing)
+> and use a supported AKS ingress controller or external reverse proxy instead
+> of relying on the legacy managed NGINX add-on for production traffic. If you
+> also enable Workbot, configure your ingress controller or external reverse
+> proxy for unbuffered streaming and long-lived connections. The commands below
+> still show the legacy `webapprouting.kubernetes.azure.com` example until the
+> chart's ingress starter is updated.
+
+The chart also supports opt-in `gateway.networking.k8s.io/v1` `HTTPRoute`
+resources. For a controller-managed Gateway, see
+[How to expose OpenWork EE with Envoy Gateway](kubernetes-gateway-api-envoy.md)
+for setup and staging checks. Verify the behavior of the controller you select on AKS.
 
 Do not use raw Kubernetes `LoadBalancer` Services as the normal Azure path for
 OpenWork. Azure Load Balancer is a layer 4 load balancer. It is useful for TCP
@@ -25,10 +31,10 @@ and host routing experience customers expect for auth and SSO.
 
 - Den API on port `8788`
 - Den Web on port `3005`
-- optional inference service, disabled by default
+- optional OpenWork Gateway service, disabled by default (`inference.enabled`)
 - one Azure Database for MySQL Flexible Server database
 - one single-org OpenWork deployment
-- one managed NGINX Ingress entry point for web and API hosts
+- one HTTPS Ingress entry point for web and API hosts (via your supported AKS ingress controller or external reverse proxy)
 
 Azure owns the AKS cluster, node lifecycle, VNet networking, managed ingress
 controller, DNS, TLS certificate storage, MySQL Flexible Server, managed
@@ -428,7 +434,7 @@ helm template openwork-ee oci://ghcr.io/different-ai/charts/openwork-ee \
   --namespace openwork-ee \
   -f values.azure.yaml > /tmp/openwork-rendered.yaml
 
-grep -E 'DATABASE_URL|BETTER_AUTH_URL|DEN_API_PUBLIC_URL|DEN_WEB_PUBLIC_ORIGIN|EMAIL_FROM|SMTP_HOST|SMTP_PORT|SMTP_SECURE' /tmp/openwork-rendered.yaml
+grep -E 'DATABASE_URL|DEN_BASE_URL|DEN_WEB_PUBLIC_ORIGIN|EMAIL_FROM|SMTP_HOST|SMTP_PORT|SMTP_SECURE' /tmp/openwork-rendered.yaml
 ```
 
 Redact secrets before sharing rendered manifests or terminal output.
@@ -561,7 +567,7 @@ update the corresponding `config.public.*` origins in `values.azure.yaml`, then
 run `helm upgrade` again. Do not leave production deployments on raw ingress IPs
 or placeholder hostnames.
 
-The current chart rolls the Den API, Den Web, and inference pods automatically
+The current chart rolls the Den API, Den Web, and Gateway pods automatically
 when ConfigMap or Secret content changes. On older chart versions, manually
 restart the deployments after changing public origin values:
 
@@ -606,12 +612,24 @@ config:
     requireEmailVerification: "false"
   public:
     bootstrapAdminEmails: "admin@acme.com"
+secret:
+  values:
+    initialAdminBootstrapCode: "REPLACE_BOOTSTRAP_CODE"
 ```
 
-Open `https://openwork.example.com` and sign up with the owner email. OpenWork
-creates the singleton organization and makes that user the owner. Later users
-join the same organization. If `ownerEmails` is blank, the first user to reach
-the deployment can claim ownership, which is not recommended for production.
+For releases that include initial-administrator bootstrap, inject the
+release-documented one-time setup secret through the Kubernetes Secret referenced
+by `secret.existingSecret`. Do not store the code in the values file or a
+ConfigMap. Then open `https://openwork.example.com/setup`, enter the configured
+owner email and one-time operator code, and create the first account. OpenWork
+creates the singleton organization, grants owner and configured platform-admin
+access, and signs the administrator in. Public signup remains disabled. After
+the first user exists, the setup code cannot bootstrap another account.
+
+`ownerEmails` and `bootstrapAdminEmails` authorize roles; neither setting creates
+an account or password. There is no default administrator password. Chart
+versions without `/setup` do not support private initial-administrator bootstrap
+and must be upgraded before following this step.
 
 ## 10. Configure SSO with a test IdP
 
@@ -632,7 +650,8 @@ Configure the IdP application with this callback URL:
 https://openwork.example.com/api/auth/sso/callback/openwork-sso-<org-id>
 ```
 
-In OpenWork, sign in as the owner, open the organization SSO settings, and enter
+In OpenWork, sign in as the owner, open **Settings → Auth & Security → Single sign-on (SSO)**
+(older versions: **Settings → SSO**), and enter
 the IdP issuer/client details. After saving, the organization sign-in path is:
 
 ```text

@@ -1,12 +1,7 @@
-// Per-conversation model memory. Each session can pick its own model (and
-// reasoning variant) from the composer; the choice is remembered in
-// localStorage so returning to a conversation restores the model it last
-// used. Sessions without a remembered choice fall back to the global
-// default model preference.
 import { useMemo } from "react";
 import { create } from "zustand";
 
-import { formatGenericBehaviorLabel, getModelBehaviorSummary } from "@/app/lib/model-behavior";
+import { getModelBehaviorSummary } from "@/app/lib/model-behavior";
 import type { ModelRef } from "@/app/types";
 
 type BehaviorOption = { value: string | null; label: string };
@@ -53,11 +48,9 @@ function writeStoredSelections(bySessionId: Record<string, SessionModelSelection
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(bySessionId));
   } catch {
-    // Ignore storage failures.
   }
 }
 
-/** Keep the newest entries (object insertion order) under the cap. */
 function capSelections(bySessionId: Record<string, SessionModelSelection>) {
   const keys = Object.keys(bySessionId);
   if (keys.length <= MAX_REMEMBERED_SESSIONS) return bySessionId;
@@ -70,8 +63,8 @@ function capSelections(bySessionId: Record<string, SessionModelSelection>) {
 
 type SessionModelStore = {
   bySessionId: Record<string, SessionModelSelection>;
-  /** Remember a session's model. No-op when the model is unchanged. */
   setModel: (sessionId: string, model: ModelRef, variant?: string | null) => void;
+  restoreModel: (sessionId: string, model: ModelRef, variant?: string | null) => void;
   setVariant: (sessionId: string, variant: string | null) => void;
 };
 
@@ -85,6 +78,12 @@ export const useSessionModelStore = create<SessionModelStore>((set) => ({
     if (sameModel) return state;
     const { [sessionId]: _replaced, ...rest } = state.bySessionId;
     const bySessionId = capSelections({ ...rest, [sessionId]: { model, variant } });
+    writeStoredSelections(bySessionId);
+    return { bySessionId };
+  }),
+  restoreModel: (sessionId, model, variant = null) => set((state) => {
+    if (state.bySessionId[sessionId]) return state;
+    const bySessionId = capSelections({ ...state.bySessionId, [sessionId]: { model, variant } });
     writeStoredSelections(bySessionId);
     return { bySessionId };
   }),
@@ -103,7 +102,6 @@ export function getSessionModelSelection(sessionId: string): SessionModelSelecti
 
 export type UseSessionModelSelectionInput = {
   sessionId: string;
-  /** Global default model (route prefs) used when the session has no memory. */
   fallbackModel: ModelRef;
   fallbackModelLabel: string;
   fallbackVariant: string | null;
@@ -120,15 +118,10 @@ export type SessionModelControls = {
   modelVariantLabel: string;
   modelBehaviorOptions: BehaviorOption[] | undefined;
   hasSessionOverride: boolean;
-  setModel: (model: ModelRef) => void;
+  setModel: (model: ModelRef, variant?: string | null) => void;
   setVariant: (value: string | null) => void;
 };
 
-/**
- * Resolves the model controls for one session surface: the session's own
- * remembered model when present, otherwise the global default. Writing
- * always targets the session so split panes never control each other.
- */
 export function useSessionModelSelection(input: UseSessionModelSelectionInput): SessionModelControls {
   const {
     sessionId,
@@ -143,7 +136,8 @@ export function useSessionModelSelection(input: UseSessionModelSelectionInput): 
   const selection = useSessionModelStore((state) => state.bySessionId[sessionId] ?? null);
 
   return useMemo(() => {
-    const setModel = (model: ModelRef) => useSessionModelStore.getState().setModel(sessionId, model);
+    const setModel = (model: ModelRef, variant?: string | null) =>
+      useSessionModelStore.getState().setModel(sessionId, model, variant);
     if (!selection) {
       return {
         selectedModel: fallbackModel,
@@ -157,15 +151,13 @@ export function useSessionModelSelection(input: UseSessionModelSelectionInput): 
       };
     }
     const providerModel = providerCatalog?.[selection.model.providerID]?.[selection.model.modelID];
-    const summary = providerModel
-      ? getModelBehaviorSummary(selection.model.providerID, providerModel, selection.variant)
-      : null;
+    const summary = getModelBehaviorSummary(selection.model.providerID, providerModel, selection.variant);
     return {
       selectedModel: selection.model,
       modelLabel: providerModel?.name || resolveModelDisplayName(selection.model.modelID),
-      modelVariant: summary ? summary.value : selection.variant,
-      modelVariantLabel: summary?.label ?? formatGenericBehaviorLabel(selection.variant),
-      modelBehaviorOptions: summary?.options ?? [],
+      modelVariant: summary.value,
+      modelVariantLabel: summary.label,
+      modelBehaviorOptions: summary.options,
       hasSessionOverride: true,
       setModel,
       setVariant: (value: string | null) => useSessionModelStore.getState().setVariant(sessionId, value),

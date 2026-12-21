@@ -1,9 +1,11 @@
 import { normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import type { MiddlewareHandler } from "hono"
+import { beginAuditRequest } from "../audit/request-capture.js"
 import { getApiKeyScopedOrganizationId, isScopedApiKeyForOrganization } from "../api-keys.js"
 import { getOrganizationContextForUser, resolveUserOrganizations, type OrganizationContext } from "../orgs.js"
+import { findSsoAccessBlock, ssoRequiredErrorBody } from "../organization-sso-access.js"
 import type { AuthContextVariables } from "../session.js"
-import { getRequestScopedOrganizationId, hydrateSessionActiveOrganization, shouldHydrateSessionActiveOrganization, type UserOrganizationsContext } from "./user-organizations.js"
+import { readOrganizationScope, hydrateSessionActiveOrganization, shouldHydrateSessionActiveOrganization, type UserOrganizationsContext } from "./user-organizations.js"
 
 export type OrganizationContextVariables = {
   organizationContext: OrganizationContext
@@ -19,9 +21,23 @@ export const resolveOrganizationContextMiddleware: MiddlewareHandler<{
 
   const apiKey = c.get("apiKey")
   const apiKeyScopedOrganizationId = getApiKeyScopedOrganizationId(apiKey)
-  const headerOrganizationId = getRequestScopedOrganizationId(c.req.raw.headers)
-  const scopedOrganizationId = apiKeyScopedOrganizationId ?? headerOrganizationId
+  const { organizationId: headerOrganizationId, invalid } = readOrganizationScope(c.req.raw.headers)
+  if (!apiKeyScopedOrganizationId && invalid) {
+    return c.json({
+      error: "invalid_request",
+      message: "Provide one valid organization ID in the organization headers.",
+      details: [],
+    }, 400)
+  }
   const session = c.get("session")
+  const sessionScopedOrganizationId = session?.organizationScopeId ?? null
+  if (sessionScopedOrganizationId && headerOrganizationId && headerOrganizationId !== sessionScopedOrganizationId) {
+    return c.json({
+      error: "forbidden",
+      message: "This sign-in works in one organization only.",
+    }, 403)
+  }
+  const scopedOrganizationId = apiKeyScopedOrganizationId ?? sessionScopedOrganizationId ?? headerOrganizationId
   const userId = normalizeDenTypeId("user", user.id)
 
   let organizationId = scopedOrganizationId ?? c.get("activeOrganizationId") ?? null
@@ -45,7 +61,7 @@ export const resolveOrganizationContextMiddleware: MiddlewareHandler<{
     })) {
       await hydrateSessionActiveOrganization(session, organizationId)
       if (session) {
-        c.set("session", { ...session, activeOrganizationId: organizationId })
+        c.set("session", { ...session, activeOrganizationId: organizationId ? normalizeDenTypeId("organization", organizationId) : null })
       }
     }
 
@@ -85,7 +101,7 @@ export const resolveOrganizationContextMiddleware: MiddlewareHandler<{
       if (context) {
         await hydrateSessionActiveOrganization(session, resolved.activeOrgId)
         if (session) {
-          c.set("session", { ...session, activeOrganizationId: resolved.activeOrgId })
+          c.set("session", { ...session, activeOrganizationId: normalizedOrganizationId })
         }
       }
     }
@@ -93,6 +109,14 @@ export const resolveOrganizationContextMiddleware: MiddlewareHandler<{
 
   if (!context) {
     return c.json({ error: "organization_not_found" }, 404) as never
+  }
+
+  const signInSessionId = c.get("signInSessionId")
+  if (signInSessionId) {
+    const ssoBlock = await findSsoAccessBlock({ sessionId: signInSessionId, organizationId: normalizedOrganizationId })
+    if (ssoBlock) {
+      return c.json(ssoRequiredErrorBody(ssoBlock), 403) as never
+    }
   }
 
   if (apiKey && !isScopedApiKeyForOrganization({ apiKey, organizationId: normalizedOrganizationId })) {
@@ -112,5 +136,9 @@ export const resolveOrganizationContextMiddleware: MiddlewareHandler<{
   c.set("organizationContext", context)
   c.set("activeOrganizationId", context.organization.id)
   c.set("activeOrganizationSlug", context.organization.slug)
+  const auditBlocked = await beginAuditRequest(c)
+  if (auditBlocked) {
+    return auditBlocked as never
+  }
   await next()
 }

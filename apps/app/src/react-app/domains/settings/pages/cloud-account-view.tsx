@@ -1,8 +1,10 @@
 /** @jsxImportSource react */
 import * as React from "react";
+import { desktopPolicyDefinitions } from "@openwork/types/den/desktop-policies";
 import { ArrowUpRight } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 
+import { SecretField, type SecretFieldHandle } from "@/components/secret-field";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
@@ -12,9 +14,18 @@ import {
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useOrgRestrictions } from "../../cloud/desktop-config-provider";
+import {
+  SettingsList,
+  SettingsListItem,
+  SettingsListItemContent,
+  SettingsListItemTitle,
+} from "../settings-list";
 import { t } from "@/i18n";
 import { SignInFallbackNotice } from "@/react-app/domains/cloud/signin-fallback-notice";
-import { CloudAccountSection } from "../cloud/cloud-account-section";
+import { useControlPlaneDisplay } from "../cloud/control-plane-display";
+import { CloudAccountSection, CloudAccountServerRow } from "../cloud/cloud-account-section";
 import { useCloudSession } from "../cloud/cloud-session-provider";
 import { CloudDevMode } from "../cloud/dev-mode";
 import type { useDenSession } from "../cloud/use-den-session";
@@ -73,7 +84,8 @@ type DenSignedOutPanelProps = Pick<
   | "signinFallbackUrl"
 >;
 
-function DenSignedOutPanel({
+export function DenSignedOutPanel({
+  teamReturnPath,
   authBusy,
   authError,
   onClearAuthError,
@@ -81,9 +93,12 @@ function DenSignedOutPanel({
   onSubmitManualAuth,
   sessionBusy,
   signinFallbackUrl,
-}: DenSignedOutPanelProps) {
+}: DenSignedOutPanelProps & { teamReturnPath?: string }) {
+  const display = useControlPlaneDisplay(useOrgRestrictions().brandAppName);
   const [manualAuthOpen, setManualAuthOpen] = React.useState(false);
   const [manualAuthInput, setManualAuthInput] = React.useState("");
+  const teamCode = React.useRef<SecretFieldHandle>(null);
+  const [hasTeamCode, setHasTeamCode] = React.useState(false);
   const controlsDisabled = [authBusy, sessionBusy].some(Boolean);
 
   React.useEffect(() => {
@@ -91,7 +106,8 @@ function DenSignedOutPanel({
   }, [signinFallbackUrl]);
 
   const submitManualAuth = async () => {
-    const ok = await onSubmitManualAuth(manualAuthInput);
+    const code = teamReturnPath ? teamCode.current?.take() ?? "" : manualAuthInput;
+    const ok = await onSubmitManualAuth(code, teamReturnPath);
     if (!ok) return;
     setManualAuthInput("");
     setManualAuthOpen(false);
@@ -99,22 +115,24 @@ function DenSignedOutPanel({
 
   return (
     <SettingsSection>
-      <SettingsSectionHeader>
+      {teamReturnPath ? <p className="text-pretty text-muted-foreground">Sign in to add a provider for your organization. You’ll return here before entering an API key.</p> : <SettingsSectionHeader>
         <SettingsSectionHeaderContent>
-          <SettingsSectionHeaderTitle>{t("den.signin_title")}</SettingsSectionHeaderTitle>
-          <SettingsSectionHeaderDescription className="max-w-[54ch]">
-            {t("den.cloud_sleep_hint")}
-          </SettingsSectionHeaderDescription>
+          <SettingsSectionHeaderTitle>{display.isHosted ? t("den.signin_title") : t("den.service_signin", { service: display.serviceName })}</SettingsSectionHeaderTitle>
+          {display.isHosted ? (
+            <SettingsSectionHeaderDescription className="max-w-[54ch]">
+              {t("den.cloud_sleep_hint")}
+            </SettingsSectionHeaderDescription>
+          ) : null}
         </SettingsSectionHeaderContent>
-      </SettingsSectionHeader>
+      </SettingsSectionHeader>}
 
-      <div className="flex flex-col gap-6">
+      <div className={teamReturnPath ? "flex flex-col gap-2" : "flex flex-col gap-6"}>
         <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={() => onOpenBrowserAuth("sign-in")}>
+          <Button disabled={!!teamReturnPath && controlsDisabled} onClick={() => onOpenBrowserAuth("sign-in", teamReturnPath)}>
             {t("den.signin_button")}
             <ArrowUpRight size={13} />
           </Button>
-          <Button variant="outline" onClick={() => onOpenBrowserAuth("sign-up")}>
+          <Button variant="outline" disabled={!!teamReturnPath && controlsDisabled} onClick={() => onOpenBrowserAuth("sign-up", teamReturnPath)}>
             {t("den.create_account")}
             <ArrowUpRight size={13} />
           </Button>
@@ -126,6 +144,7 @@ function DenSignedOutPanel({
           open={manualAuthOpen}
           onOpenChange={(open) => {
             setManualAuthOpen(open);
+            if (!open) teamCode.current?.clear();
             onClearAuthError();
           }}
           disabled={controlsDisabled}
@@ -138,7 +157,14 @@ function DenSignedOutPanel({
           </CollapsibleTrigger>
           <CollapsibleContent>
             <SettingsInset className="flex flex-col gap-y-3">
-              <Field data-disabled={controlsDisabled}>
+              {teamReturnPath ? <SecretField
+                id="team-signin-link"
+                handleRef={teamCode}
+                label={t("den.signin_link_label")}
+                placeholder={t("den.signin_link_placeholder")}
+                disabled={controlsDisabled}
+                onValueChange={setHasTeamCode}
+              /> : <Field data-disabled={controlsDisabled}>
                 <FieldLabel htmlFor="den-signin-link">{t("den.signin_link_label")}</FieldLabel>
                 <Input
                   id="den-signin-link"
@@ -147,12 +173,12 @@ function DenSignedOutPanel({
                   placeholder={t("den.signin_link_placeholder")}
                   disabled={controlsDisabled}
                 />
-                <FieldDescription className="text-xs">{t("den.signin_link_hint")}</FieldDescription>
-              </Field>
+                <FieldDescription className="text-xs">{t(display.isHosted ? "den.signin_link_hint" : "den.organization_signin_link_hint")}</FieldDescription>
+              </Field>}
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   onClick={() => void submitManualAuth()}
-                  disabled={[controlsDisabled, !manualAuthInput.trim()].some(Boolean)}
+                  disabled={controlsDisabled || (teamReturnPath ? !hasTeamCode : !manualAuthInput.trim())}
                 >
                   {authBusy ? t("den.finishing") : t("den.finish_signin")}
                 </Button>
@@ -164,15 +190,85 @@ function DenSignedOutPanel({
 
       {authError ? <SettingsNotice tone="error">{authError}</SettingsNotice> : null}
 
-      <SettingsInset className="text-sm text-gray-10">
+      {!teamReturnPath ? <SettingsInset className="text-sm text-gray-10">
         {t("den.auto_reconnect_hint")}
-      </SettingsInset>
+      </SettingsInset> : null}
     </SettingsSection>
+  );
+}
+
+const permissionLabels = {
+  allowCustomProviders: "Add AI providers",
+  allowLocalModels: "Use local models",
+  allowZenModel: "Use the free starter model",
+  allowMultipleWorkspaces: "Create more workspaces",
+  allowControlSettings: "Change app settings",
+  allowManageExtensions: "Add tools, skills & MCP servers",
+  allowBuiltInExtensions: "Use built-in extensions",
+  allowAlphaUpdates: "Try experimental updates",
+  showWelcomePage: "Show welcome page",
+};
+
+function AppPermissionsView() {
+  const config = useOrgRestrictions();
+  return (
+    <SettingsStack>
+      <Separator />
+      <SettingsSection>
+        <SettingsSectionHeader>
+          <SettingsSectionHeaderContent>
+            <SettingsSectionHeaderTitle>Your app permissions</SettingsSectionHeaderTitle>
+            <SettingsSectionHeaderDescription>
+              These are your current permissions for this organization.
+            </SettingsSectionHeaderDescription>
+          </SettingsSectionHeaderContent>
+        </SettingsSectionHeader>
+        <SettingsList>
+          {desktopPolicyDefinitions.filter((entry) => entry.restrictedValue !== null).map((entry) => {
+            const allowed = config[entry.id] !== false;
+            return (
+              <div key={entry.id} data-testid={`app-permission-${entry.id}`}>
+                <SettingsListItem>
+                  <SettingsListItemContent>
+                    <SettingsListItemTitle>{permissionLabels[entry.id]}</SettingsListItemTitle>
+                  </SettingsListItemContent>
+                  <SettingsStatusBadge label={allowed ? "Allowed" : "Blocked"} tone={allowed ? "ready" : "neutral"} />
+                </SettingsListItem>
+              </div>
+            );
+          })}
+        </SettingsList>
+        {config.execution && (config.execution.commands === "deny" || config.execution.blockedCommands.length > 0 || config.execution.browserOrigins !== undefined || config.execution.blockBrowserUploads) ? (
+          <SettingsList>
+            <SettingsListItem>
+              <SettingsListItemContent>
+                <SettingsListItemTitle>OS commands</SettingsListItemTitle>
+              </SettingsListItemContent>
+              <SettingsStatusBadge label={config.execution.commands === "deny" ? "Blocked" : config.execution.blockedCommands.length ? "Some commands restricted" : "Allowed"} tone="neutral" />
+            </SettingsListItem>
+            {config.execution.browserOrigins !== undefined ? <SettingsListItem>
+              <SettingsListItemContent>
+                <SettingsListItemTitle>Approved websites</SettingsListItemTitle>
+                <SettingsSectionHeaderDescription>{config.execution.browserOrigins.length ? config.execution.browserOrigins.join(", ") : "Browsing is blocked."}</SettingsSectionHeaderDescription>
+              </SettingsListItemContent>
+            </SettingsListItem> : null}
+            {config.execution.blockBrowserUploads ? <SettingsListItem>
+              <SettingsListItemContent><SettingsListItemTitle>Browser uploads and form submissions</SettingsListItemTitle></SettingsListItemContent>
+              <SettingsStatusBadge label="Blocked" tone="neutral" />
+            </SettingsListItem> : null}
+          </SettingsList>
+        ) : null}
+        <SettingsSectionHeaderDescription>
+          {t("den.account_permissions_hint")}
+        </SettingsSectionHeaderDescription>
+      </SettingsSection>
+    </SettingsStack>
   );
 }
 
 export function CloudAccountView({ developerMode, session }: CloudAccountViewProps) {
   const { activeOrganization, isSignedIn, statusMessage } = useCloudSession();
+  const display = useControlPlaneDisplay(useOrgRestrictions().brandAppName);
   const navigate = useNavigate();
 
   React.useEffect(() => {
@@ -180,7 +276,7 @@ export function CloudAccountView({ developerMode, session }: CloudAccountViewPro
     navigate("/onboarding", { replace: true });
   }, [isSignedIn, navigate, session.needsOrgSelection]);
 
-  return (
+  const accountContent = (
     <SettingsStack>
       <Separator />
 
@@ -188,13 +284,17 @@ export function CloudAccountView({ developerMode, session }: CloudAccountViewPro
         <SettingsSectionHeader>
           <SettingsSectionHeaderContent>
             <SettingsSectionHeaderTitle>
-              {t("den.cloud_section_title")}
+              {display.isHosted ? t("den.cloud_section_title") : display.serviceName}
               <SettingsStatusBadge tone={session.summaryTone} label={session.summaryLabel} />
             </SettingsSectionHeaderTitle>
             <SettingsSectionHeaderDescription>
-              {t(isSignedIn ? "den.cloud_signed_in_desc" : "den.cloud_section_desc")}
+              {display.isHosted
+                ? t(isSignedIn ? "den.cloud_signed_in_desc" : "den.cloud_section_desc")
+                : isSignedIn
+                  ? t("den.server_signed_in_desc", { host: display.host })
+                  : t("den.server_signin_desc", { host: display.host })}
             </SettingsSectionHeaderDescription>
-            {!isSignedIn ? (
+            {!isSignedIn && display.isHosted ? (
               <SettingsSectionHeaderDescription className="text-xs">
                 {t("den.cloud_sleep_hint")}
               </SettingsSectionHeaderDescription>
@@ -239,7 +339,7 @@ export function CloudAccountView({ developerMode, session }: CloudAccountViewPro
             onRefreshOrgs={session.onRefreshOrgs}
             onSignOut={session.onSignOut}
           />
-        ) : null}
+        ) : <CloudAccountServerRow />}
       </SettingsSection>
 
       <Separator />
@@ -256,5 +356,18 @@ export function CloudAccountView({ developerMode, session }: CloudAccountViewPro
         />
       ) : null}
     </SettingsStack>
+  );
+
+  if (!isSignedIn) return accountContent;
+
+  return (
+    <Tabs defaultValue="account" className="w-full max-w-3xl gap-y-6">
+      <TabsList variant="line" aria-label="Account pages">
+        <TabsTrigger value="account">Account</TabsTrigger>
+        <TabsTrigger value="permissions">App permissions</TabsTrigger>
+      </TabsList>
+      <TabsContent value="account">{accountContent}</TabsContent>
+      <TabsContent value="permissions"><AppPermissionsView /></TabsContent>
+    </Tabs>
   );
 }

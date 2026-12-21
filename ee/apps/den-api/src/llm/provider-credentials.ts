@@ -1,12 +1,9 @@
-type JsonRecord = Record<string, unknown>
+import { readProviderEnvNames, selectPrimaryCredentialEnvName, selectLegacyScalarCredentialEnvName } from "@openwork/types/managed-provider-config"
+export { readProviderEnvNames, selectPrimaryCredentialEnvName, selectLegacyScalarCredentialEnvName } from "@openwork/types/managed-provider-config"
+import { aiSdkEnvSetting } from "@openwork-ee/utils/ai-sdk-env-settings"
+import { isAwsRegion } from "@openwork-ee/gateway-upstreams"
 
-/**
- * Provider credentials live in the single encrypted `api_key` column. Providers
- * with one env key store the bare credential string (the legacy format, still
- * written for every existing row); providers with several env keys store a JSON
- * object of env name → value. The stored value is self-describing, so decoding
- * never needs a schema migration.
- */
+type JsonRecord = Record<string, unknown>
 
 export class ProviderCredentialError extends Error {
   constructor(message: string) {
@@ -24,19 +21,63 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-export function readProviderEnvNames(providerConfig: JsonRecord): string[] {
-  return Array.isArray(providerConfig.env)
-    ? providerConfig.env.filter(
-        (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
-      )
-    : []
+const RUNTIME_ENV_TAG_LENGTH = 5
+
+export function runtimeProviderEnvTag(providerRowId: string): string {
+  if (providerRowId.startsWith("ipr_")) return providerRowId.toUpperCase().replace(/[^A-Z0-9]/g, "_")
+  const tail = providerRowId.replace(/[^0-9A-Za-z]/g, "").toUpperCase().slice(-RUNTIME_ENV_TAG_LENGTH)
+  return `LPR_${tail}`
 }
 
-/**
- * A stored credential is a multi-env map only when it parses to a non-empty
- * JSON object whose values are all strings. Real API keys never take that
- * shape, so legacy plain-string rows keep decoding as a single credential.
- */
+export type RuntimeEnvProvider = {
+  id: string
+  source: string
+  providerConfig: JsonRecord
+}
+
+export function usesRuntimeProviderEnvTag(provider: Pick<RuntimeEnvProvider, "source">): boolean {
+  return provider.source === "models_dev" || provider.source === "openwork_gateway"
+}
+
+export function runtimeProviderEnvName(provider: Pick<RuntimeEnvProvider, "id" | "source">, declaredName: string): string {
+  return usesRuntimeProviderEnvTag(provider) ? `${runtimeProviderEnvTag(provider.id)}_${declaredName}` : declaredName
+}
+
+export function runtimeProviderEnvNames(provider: RuntimeEnvProvider): string[] {
+  return readProviderEnvNames(provider.providerConfig).map((name) => runtimeProviderEnvName(provider, name))
+}
+
+export function runtimeProviderSdkOptions(
+  provider: RuntimeEnvProvider,
+  apiKeys: Record<string, string> | null | undefined,
+): JsonRecord {
+  const declaredNames = readProviderEnvNames(provider.providerConfig)
+  if (!usesRuntimeProviderEnvTag(provider) || declaredNames.length < 2 || !apiKeys) return {}
+  const options: JsonRecord = {}
+  for (const name of declaredNames) {
+    const setting = aiSdkEnvSetting(name)
+    if (!setting || Object.hasOwn(options, setting) || !apiKeys[name]?.trim()) continue
+    options[setting] = `{env:${runtimeProviderEnvName(provider, name)}}`
+  }
+  return options
+}
+
+export function toRuntimeProviderEnv<T extends RuntimeEnvProvider & { apiKeys?: Record<string, string> | null }>(provider: T): T {
+  if (!usesRuntimeProviderEnvTag(provider) || provider.providerConfig.env === undefined) return provider
+  const sdkOptions = runtimeProviderSdkOptions(provider, provider.apiKeys)
+  const declaredOptions = isRecord(provider.providerConfig.options) ? provider.providerConfig.options : {}
+  const providerConfig: JsonRecord = {
+    ...provider.providerConfig,
+    env: runtimeProviderEnvNames(provider),
+    ...(Object.keys(sdkOptions).length > 0 ? { options: { ...sdkOptions, ...declaredOptions } } : {}),
+  }
+  if (!provider.apiKeys) return { ...provider, providerConfig }
+  const apiKeys = Object.fromEntries(
+    Object.entries(provider.apiKeys).map(([name, value]) => [runtimeProviderEnvName(provider, name), value]),
+  )
+  return { ...provider, providerConfig, apiKeys }
+}
+
 function parseCredentialMap(stored: string): Record<string, string> | null {
   if (!stored.startsWith("{")) {
     return null
@@ -75,6 +116,13 @@ export function decodeProviderCredential(stored: string | null): DecodedProvider
   return { apiKey: trimmed, apiKeys: null }
 }
 
+export function bedrockCredentialError(providerConfig: JsonRecord, storedCredential: string | null): string | null {
+  if (providerConfig.npm !== "@ai-sdk/amazon-bedrock" || !storedCredential) return null
+  return isAwsRegion(decodeProviderCredential(storedCredential).apiKeys?.AWS_REGION)
+    ? null
+    : "Amazon Bedrock requires AWS_REGION set to an AWS region code such as us-east-1."
+}
+
 export function listConfiguredEnvKeys(stored: string | null, envNames: string[]): string[] {
   const credential = decodeProviderCredential(stored)
   if (credential.apiKeys) {
@@ -86,22 +134,13 @@ export function listConfiguredEnvKeys(stored: string | null, envNames: string[])
   }
 
   if (credential.apiKey) {
-    return envNames.length > 0 ? [envNames[0]] : []
+    const envName = selectLegacyScalarCredentialEnvName(envNames)
+    return envName ? [envName] : []
   }
 
   return []
 }
 
-/**
- * Compute the next `api_key` column value for a provider write.
- *
- * - `apiKeys` merges per-env values into the existing credential: a non-empty
- *   value sets that env key, an empty value clears it, an absent key keeps the
- *   stored value (the dashboard never sees secrets back, so blank inputs must
- *   not wipe them).
- * - `apiKey` keeps its legacy replace-the-whole-credential semantics.
- * - With neither field the stored value is kept verbatim.
- */
 export function resolveProviderCredential(input: {
   envNames: string[]
   existing: { value: string | null; envNames: string[] } | null
@@ -122,7 +161,7 @@ export function resolveProviderCredential(input: {
     const existing = decodeProviderCredential(existingValue)
     const values: Record<string, string> = { ...(existing.apiKeys ?? {}) }
     if (!existing.apiKeys && existing.apiKey) {
-      const legacyEnvName = input.existing?.envNames[0]
+      const legacyEnvName = selectLegacyScalarCredentialEnvName(input.existing?.envNames ?? [])
       if (legacyEnvName) {
         values[legacyEnvName] = existing.apiKey
       }

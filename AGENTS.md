@@ -1,85 +1,45 @@
 # AGENTS.md
 
-OpenWork helps users run agents, skills, and MCP. It is an open-source alternative to Claude Cowork/Codex as a desktop app.
+OpenWork is an open-source desktop app for doing work with AI agents on your
+own files, built on OpenCode. This repo is public.
 
-## What OpenWork Is
+* `apps/`, `packages/`: the desktop app.
+* `ee/apps/den-api`: the MCP gateway.
+* `ee/apps/den-*`: Den, the org control plane.
 
-OpenWork is a practical control surface for agentic work:
+## Rules
 
-* Run local and remote agent workflows from one place.
-* Use OpenCode capabilities directly through OpenWork.
-* Compose desktop app, server, and messaging connectors without lock-in.
-* Treat the OpenWork app as a client of the OpenWork server API surface.
-* Connect to hosted workers through a simple user flow: `Add a worker` -> `Connect remote`.
+* **Confidentiality.** Never let a branch name, commit, PR text, comment,
+  fixture, or evidence identify a customer, prospect, partner, or outside
+  person, or expose internal ticket IDs. Escalate a leak instead of rewriting
+  history.
+* **Feature flags.** Flag changes that expose new features or UI shifts
+  directly to live users, or carry rollout risk (perf work, rewrites, new
+  engines), so they can be rolled out or killed without a deploy
+  (`add-a-feature`). Never stack a new flag under an existing active flag:
+  build under the parent flag until it is GA. Bug fixes, polish, and refactors
+  ship without a flag.
+* **UI follows `DESIGN.md`.** Cite its rule ids in the PR and attach
+  screenshots.
+* **Migrations.** Never regenerate a Drizzle migration snapshot to resolve a
+  conflict.
+* **Code.** Reuse `@/components`; end users are non-technical.
+* **Fix the root cause.** A workaround you find is debt to remove, not a
+  pattern to copy. Never write a comment or doc that justifies a shortcut.
+* **Checks.** Run `pnpm check` before you say you are done. It is the
+  required PR checks, and the pre-push hook runs it too.
 
-## Core Philosophy
+## Prove it works
 
-* **Local-first, cloud-ready**: OpenWork runs on your machine in one click and can connect to cloud workflows when needed.
-* **Server-consumption first**: the app should consume OpenWork server surfaces (self-hosted or hosted), not invent parallel behavior.
-* **Composable**: use the desktop app, WhatsApp/Slack/Telegram connectors, or server mode based on the task.
-* **Ejectable**: OpenWork is powered by OpenCode, so anything OpenCode can do is available in OpenWork, even before a dedicated UI exists.
-* **Sharing is caring**: start solo, then share quickly; one CLI or desktop command can spin up an instantly shareable instance.
+A change is done when it is proven on the real product, not when it compiles
+(`verify-openwork`, `write-a-spec`, `run-tests`). Check UI headless:
+`pnpm world up dev-app-web --detach -- --browser`, then `drive-desktop-cdp`.
+Open a desktop window only when the user asks or the change needs the desktop
+shell, and prefer `--daytona`.
 
+## Keep this file small
 
-## Pull Request Expectations (Fast Merge)
-
-If you open a PR, you must run tests and report what you ran (commands + result).
-
-For runtime-observable changes, include the `@openwork/testkit` evidence tape.
-Custom screenshots and recordings may supplement that tape, but never determine the
-pass/fail verdict. If validation cannot run, say why and give exact repro steps.
-
-## Validate Every Experience
-
-Almost everything we change affects the filesystem, runtime DB, server API,
-provisioning, sessions, config, or UI. New executable end-to-end coverage has
-one path: `evals/specs/**/*.test.ts`, with `test` imported from
-`@openwork/testkit`. Specs that drive the app use `.slow.test.ts`.
-
-Use the skills in this order: `write-a-spec` → `run-tests` →
-`diagnose-a-red-run` when failing → `publish-evidence` for an existing ambient
-evidence tape. Evidence is ambient: do not create or pass roll handles. Report
-`Passed` only when every claim has an observable assertion in the tape;
-otherwise report `Incomplete` or `Failed` with repro steps. Pure docs/comments,
-types-only changes, and inert agent config may skip runtime proof, but say so.
-
-## Demo-Driven Development (the paved path)
-
-Feature work starts with the demo, not a PRD:
-
-1. `/voiceover <feature>` — align on the demo script; **no code until it is approved** (`voiceover` skill).
-2. Build on a fresh worktree/branch (`git worktree add ...`), never on the user's checkout.
-3. Translate the approved narration directly into `evals/specs/<slug>.slow.test.ts`, then build and run it until every claim holds.
-4. Open a PR against `dev` and publish the existing testkit evidence tape (`publish-evidence` skill).
-
-## Coding Guidelines
-
-### TypeScript
-
-- Never use `any`, typecasts, or `as`, unless 100% necessary or specifically instructed.
-
-### Package Managers
-
-- Use pnpm.
-- Never use npm or yarn.
-
-### UI and UX
-
-- Use components from @/components when possible.
-- When creating new components, we prefer using shadcn/ui with (Base UI).
-- Assume most end users of OpenWork are non-technical.
-
-### Tech Stack Preferences
-
-When uncertain, prefer: Tailwind, TypeScript, React, shadcn/ui (Base UI), TanStack Query, Zustand, Zod, Drizzle, Better-Auth.
-
-### Code Style
-
-- Always strive for concise, simple solutions.
-- If a problem can be solved in a simpler way, propose it.
-- Use the smallest possible diff to make a change. Then think of how to make it smaller and do that again.
-- Avoid fallback expressions when types or control flow already guarantee a value.
-
-### Workflow
-
-- If asked to do too much work at once, stop and state that clearly.
+Prose is the weakest guardrail. When an agent gets something wrong, make the
+mistake impossible in code, or catch it with a lint rule, type, or test. Add a
+line here or a skill only for judgment no check can encode, and delete it when
+a check replaces it.

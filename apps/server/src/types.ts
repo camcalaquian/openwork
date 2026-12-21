@@ -1,8 +1,6 @@
 import type { WorkspaceWire } from "@openwork/types/workspace";
 
-export type WorkspaceType = "local" | "remote";
-
-export type RemoteType = "opencode" | "openwork";
+export type WorkspaceType = "local";
 
 export type ApprovalMode = "manual" | "auto";
 
@@ -15,19 +13,15 @@ export type ProviderPlacement = "in-sandbox" | "host-machine" | "client-machine"
 export type LogFormat = "pretty" | "json";
 
 export interface WorkspaceConfig {
+  chatHome?: boolean;
   id?: string;
   path: string;
   name?: string;
   preset?: string;
   workspaceType?: WorkspaceType;
-  remoteType?: RemoteType;
   baseUrl?: string;
   directory?: string;
   displayName?: string;
-  openworkHostUrl?: string;
-  openworkToken?: string;
-  openworkWorkspaceId?: string;
-  openworkWorkspaceName?: string;
   sandboxBackend?: string;
   sandboxRunId?: string;
   sandboxContainerName?: string;
@@ -36,19 +30,15 @@ export interface WorkspaceConfig {
 }
 
 export interface WorkspaceInfo {
+  chatHome?: boolean;
   id: string;
   name: string;
   path: string;
   preset: string;
   workspaceType: WorkspaceType;
-  remoteType?: RemoteType;
   baseUrl?: string;
   directory?: string;
   displayName?: string;
-  openworkHostUrl?: string;
-  openworkToken?: string;
-  openworkWorkspaceId?: string;
-  openworkWorkspaceName?: string;
   sandboxBackend?: string;
   sandboxRunId?: string;
   sandboxContainerName?: string;
@@ -62,10 +52,6 @@ export interface WorkspaceInfo {
   };
 }
 
-// Compile-time contract tripwires against the shared wire shape consumed by
-// apps/app (packages/types/src/workspace.ts). The first check rejects fields
-// whose values no longer fit the wire contract; the second rejects fields the
-// contract does not know about. Both are erased at build time.
 type Extends<A extends B, B> = A;
 type _WorkspaceInfoFitsWire = Extends<WorkspaceInfo, WorkspaceWire>;
 type _WorkspaceInfoKeysKnown = Extends<keyof WorkspaceInfo, keyof WorkspaceWire>;
@@ -81,18 +67,43 @@ export interface ApprovalConfig {
   timeoutMs: number;
 }
 
+export type LocalManagedMcpVaultKeyProvider = () => Promise<Uint8Array>;
+
+export type DriveFileApprovalRequest = {
+  provider: "google-workspace" | "microsoft-365";
+  action: "push" | "overwrite" | "pull";
+  path: string;
+  fileId: string;
+  name: string;
+  webViewLink?: string | null;
+  mode?: "replace" | "copy";
+};
+
+export type DesktopFreeSigner = {
+  identity(): Promise<{ machineId: string }>;
+  sign(input: { method: string; path: string; body: Uint8Array; authorization: string; nonce?: string }): Promise<string>;
+};
+
+export type DesktopFreeHost = Partial<DesktopFreeSigner> & {
+  currentVersion: string;
+  eligible: () => boolean;
+};
+
 export interface ServerConfig {
+  desktopWorkspaceMcpApps?: boolean;
   host: string;
   port: number;
   token: string;
   hostToken: string;
   configPath?: string;
   opencodeBaseUrl?: string;
+  externalOpencode?: boolean;
   opencodeDirectory?: string;
   opencodeUsername?: string;
   opencodePassword?: string;
   approval: ApprovalConfig;
   corsOrigins: string[];
+  allowedHosts?: string[];
   workspaces: WorkspaceInfo[];
   authorizedRoots: string[];
   readOnly: boolean;
@@ -101,21 +112,32 @@ export interface ServerConfig {
   hostTokenSource: "cli" | "env" | "file" | "generated";
   logFormat: LogFormat;
   logRequests: boolean;
+  localManagedMcpVaultKey?: LocalManagedMcpVaultKeyProvider;
+  driveFileApproval?: (request: DriveFileApprovalRequest) => Promise<boolean>;
+  resumeInterruptedTasks?: boolean;
+  anonymousInference?: { desktop: DesktopFreeHost };
+  trustedDenOrigin?: string;
+  onDesktopUpdateModeAnswered?: () => Promise<void>;
+  engineSystemProxyEnv?: () => Promise<Record<string, string>>;
+  freshInstallEngine?: "v2";
+  engineAutoUpgrade?: boolean;
+  engineForcePolicy?: boolean;
 }
 
 export interface Capabilities {
   schemaVersion: number;
   serverVersion: string;
   opencodeVersion: string;
+  providerSync: true;
   skills: { read: boolean; write: boolean; source: "openwork" | "opencode" };
   plugins: { read: boolean; write: boolean };
   mcp: { read: boolean; write: boolean };
   commands: { read: boolean; write: boolean };
   config: { read: boolean; write: boolean };
+  engine: { rollover: boolean };
 
   approvals: { mode: ApprovalMode; timeoutMs: number };
   sandbox: { enabled: boolean; backend: SandboxBackend };
-  ui: { toy: boolean };
   tokens: { scoped: boolean; scopes: TokenScope[] };
   proxy: {
     opencode: boolean;
@@ -186,6 +208,7 @@ export interface SkillItem {
   description: string;
   scope: "project" | "global";
   trigger?: string;
+  error?: string;
 }
 
 export interface CommandItem {
@@ -213,6 +236,15 @@ export interface ApprovalRequest {
   paths: string[];
   createdAt: number;
   actor: Actor;
+}
+
+export type UiControlKind = "context" | "query" | "command";
+
+export interface UiControlRequest {
+  id: string;
+  kind: UiControlKind;
+  input?: unknown;
+  createdAt: number;
 }
 
 export interface AuditEntry {

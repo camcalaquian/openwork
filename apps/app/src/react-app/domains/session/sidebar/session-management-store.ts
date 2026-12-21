@@ -1,15 +1,6 @@
-/**
- * Zustand store for session management primitives (pin, manual order, custom
- * group mirror + expanded state). Persisted to localStorage via
- * zustand/middleware/persist.
- *
- * Archive is server-side (OpenCode session.time.archived). Session groups are
- * synced server-side; this store keeps a local optimistic mirror plus UI-only
- * collapsed state. Components import it directly with selectors, avoiding
- * context/prop drilling.
- */
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
+import { sessionManagementStorage } from "./session-management-storage";
 
 export type SessionGroupDefinition = {
   id: string;
@@ -58,17 +49,48 @@ type SessionGroupSyncStatus = {
   deferredServerSync?: SessionGroupDeferredServerSync;
 };
 
+export type FeedPlacement = { key: number; at: number };
+
+export type SidebarView = "workspaces" | "feed";
+
+export type FeedFolder = { workspaceId: string; groupId: string };
+
+export const FEED_GROUP_BY_OPTIONS = ["day", "activity", "none"] as const;
+export type FeedGroupBy = (typeof FEED_GROUP_BY_OPTIONS)[number];
+export const DEFAULT_FEED_GROUP_BY: FeedGroupBy = "day";
+
+export const FEED_SORT_BY_OPTIONS = ["activity", "created"] as const;
+export type FeedSortBy = (typeof FEED_SORT_BY_OPTIONS)[number];
+export const DEFAULT_FEED_SORT_BY: FeedSortBy = "activity";
+
 type SessionManagementState = {
   pinnedIds: string[];
+  promotedSideChatIdsByWorkspace: Record<string, string[]>;
   unreadIds: string[];
+  workedAtById: Record<string, number>;
+  feedPlacementById: Record<string, FeedPlacement>;
+  sidebarView: SidebarView;
+  feedFolders: FeedFolder[];
+  feedGroupBy: FeedGroupBy;
+  feedSortBy: FeedSortBy;
   orderByWorkspace: Record<string, string[]>;
   groupsByWorkspace: Record<string, WorkspaceGroupState>;
 };
 
 type SessionManagementActions = {
   togglePin: (sessionId: string) => void;
+  promoteSideChat: (workspaceId: string, sessionId: string) => void;
+  unpromoteSideChat: (workspaceId: string, sessionId: string) => void;
+  pruneSideChatPromotions: (workspaceId: string, ownedIds: ReadonlySet<string>) => void;
+  reorderPins: (sessionIds: string[]) => void;
   markUnread: (sessionId: string) => void;
   clearUnread: (sessionId: string) => void;
+  noteActivity: (sessionId: string) => void;
+  placeInFeed: (sessionId: string, key: number) => void;
+  setSidebarView: (view: SidebarView) => void;
+  setFeedGroupBy: (groupBy: FeedGroupBy) => void;
+  setFeedSortBy: (sortBy: FeedSortBy) => void;
+  toggleFeedFolder: (workspaceId: string, groupId: string) => void;
   reorderSessions: (workspaceId: string, sessionIds: string[]) => void;
   assignGroup: (workspaceId: string, sessionId: string, groupId: string | null) => void;
   createGroup: (workspaceId: string, label: string) => void;
@@ -76,7 +98,6 @@ type SessionManagementActions = {
   reorderGroups: (workspaceId: string, groupIds: string[]) => void;
   toggleGroupExpanded: (workspaceId: string, groupId: string) => void;
   replaceWorkspaceGroups: (workspaceId: string, state: SessionGroupServerState) => void;
-  /** Remove a group definition and move its sessions to another group or ungrouped. */
   removeGroup: (workspaceId: string, groupId: string, destinationGroupId?: string | null) => void;
   forgetWorkspace: (workspaceId: string) => void;
 };
@@ -84,6 +105,22 @@ type SessionManagementActions = {
 type SessionManagementStore = SessionManagementState & SessionManagementActions;
 
 const EMPTY_GROUP_STATE: WorkspaceGroupState = { groups: [], assignments: {} };
+
+function sameStrings(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function sameGroupDefinitions(left: SessionGroupDefinition[], right: SessionGroupDefinition[]): boolean {
+  return left.length === right.length && left.every((group, index) => (
+    group.id === right[index]?.id && group.label === right[index]?.label
+  ));
+}
+
+function sameAssignments(left: Record<string, string>, right: Record<string, string>): boolean {
+  const entries = Object.entries(left);
+  return entries.length === Object.keys(right).length
+    && entries.every(([sessionId, groupId]) => right[sessionId] === groupId);
+}
 
 let sessionGroupSyncHandler: SessionGroupSyncHandler | null = null;
 const sessionGroupSyncStatusByWorkspace: Record<string, SessionGroupSyncStatus> = {};
@@ -160,6 +197,36 @@ function reportSyncError(error: unknown): void {
   console.warn("[session-groups] server sync failed", error);
 }
 
+export async function createChatProject(workspaceId: string, label: string): Promise<string> {
+  const group = { id: `grp_${crypto.randomUUID()}`, label };
+  const version = beginSessionGroupMutation(workspaceId);
+  try {
+    const state = await sessionGroupSyncHandler?.createGroup(workspaceId, group);
+    if (!state?.groups.some((item) => item.id === group.id)) throw new Error("Project unavailable. Reconnect and try again.");
+    completeSessionGroupMutation(workspaceId, version, state);
+    return group.id;
+  } catch (error) {
+    completeSessionGroupMutation(workspaceId, version, null);
+    throw error;
+  }
+}
+
+export async function assignNewSessionGroup(workspaceId: string, sessionId: string, groupId: string | null): Promise<void> {
+  if (groupId && !useSessionManagementStore.getState().groupsByWorkspace[workspaceId]?.groups.some((group) => group.id === groupId)) {
+    throw new Error("Group is unavailable. Choose another destination.");
+  }
+  const version = beginSessionGroupMutation(workspaceId);
+  try {
+    const state = await sessionGroupSyncHandler?.assignGroup(workspaceId, sessionId, groupId);
+    if (!state) throw new Error("Workspace is disconnected. Reconnect and try again.");
+    if (groupId && state.assignments[sessionId] !== groupId) throw new Error("Group is unavailable. Choose another destination.");
+    completeSessionGroupMutation(workspaceId, version, state);
+  } catch (error) {
+    completeSessionGroupMutation(workspaceId, version, null);
+    throw error;
+  }
+}
+
 function syncServerState(request: Promise<SessionGroupServerState | null> | undefined, workspaceId: string): void {
   if (!request) return;
   const version = beginSessionGroupMutation(workspaceId);
@@ -171,23 +238,60 @@ function syncServerState(request: Promise<SessionGroupServerState | null> | unde
     });
 }
 
+export function migrateSessionManagementState(persisted: unknown, version: number) {
+  if (version >= 1 || typeof persisted !== "object" || persisted === null) return persisted;
+  return { ...persisted, workedAtById: {} };
+}
+
 export const useSessionManagementStore = create<SessionManagementStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       pinnedIds: [],
+      promotedSideChatIdsByWorkspace: {},
+      promoteSideChat: (workspaceId, sessionId) => set((state) => {
+        const ids = state.promotedSideChatIdsByWorkspace[workspaceId] ?? [];
+        if (ids.includes(sessionId)) return state;
+        return { promotedSideChatIdsByWorkspace: { ...state.promotedSideChatIdsByWorkspace, [workspaceId]: [...ids, sessionId] } };
+      }),
+      unpromoteSideChat: (workspaceId, sessionId) => set((state) => {
+        const ids = state.promotedSideChatIdsByWorkspace[workspaceId];
+        if (!ids?.includes(sessionId)) return state;
+        const promotedSideChatIdsByWorkspace = { ...state.promotedSideChatIdsByWorkspace };
+        const remaining = ids.filter((id) => id !== sessionId);
+        if (remaining.length) promotedSideChatIdsByWorkspace[workspaceId] = remaining;
+        else delete promotedSideChatIdsByWorkspace[workspaceId];
+        return { promotedSideChatIdsByWorkspace };
+      }),
+      pruneSideChatPromotions: (workspaceId, ownedIds) => set(state => {
+        const ids = state.promotedSideChatIdsByWorkspace[workspaceId];
+        if (!ids?.some(id => !ownedIds.has(id))) return state;
+        const promotedSideChatIdsByWorkspace = { ...state.promotedSideChatIdsByWorkspace };
+        const remaining = ids.filter(id => ownedIds.has(id));
+        if (remaining.length) promotedSideChatIdsByWorkspace[workspaceId] = remaining;
+        else delete promotedSideChatIdsByWorkspace[workspaceId];
+        return { promotedSideChatIdsByWorkspace };
+      }),
       unreadIds: [],
+      workedAtById: {},
+      feedPlacementById: {},
+      sidebarView: "workspaces",
+      feedFolders: [],
+      feedGroupBy: DEFAULT_FEED_GROUP_BY,
+      feedSortBy: DEFAULT_FEED_SORT_BY,
       orderByWorkspace: {},
       groupsByWorkspace: {},
 
       togglePin: (sessionId) =>
         set((state) => {
           const idx = state.pinnedIds.indexOf(sessionId);
-          return {
-            pinnedIds:
-              idx >= 0
-                ? state.pinnedIds.filter((id) => id !== sessionId)
-                : [...state.pinnedIds, sessionId],
-          };
+          if (idx >= 0) return { pinnedIds: state.pinnedIds.filter((id) => id !== sessionId) };
+          return { pinnedIds: [...state.pinnedIds, sessionId] };
+        }),
+
+      reorderPins: (sessionIds) =>
+        set((state) => {
+          const pinnedIds = [...new Set([...sessionIds.filter(id => state.pinnedIds.includes(id)), ...state.pinnedIds])];
+          return sameStrings(state.pinnedIds, pinnedIds) ? state : { pinnedIds };
         }),
 
       markUnread: (sessionId) =>
@@ -204,17 +308,47 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
             : state
         )),
 
+      noteActivity: (sessionId) =>
+        set((state) => ({ workedAtById: { ...state.workedAtById, [sessionId]: Date.now() } })),
+
+      placeInFeed: (sessionId, key) =>
+        set((state) => (Number.isFinite(key)
+          ? { feedPlacementById: { ...state.feedPlacementById, [sessionId]: { key, at: Date.now() } } }
+          : state)),
+
+      toggleFeedFolder: (workspaceId, groupId) =>
+        set((state) => {
+          const pinned = state.feedFolders.some((folder) => folder.workspaceId === workspaceId && folder.groupId === groupId);
+          return {
+            feedFolders: pinned
+              ? state.feedFolders.filter((folder) => folder.workspaceId !== workspaceId || folder.groupId !== groupId)
+              : [...state.feedFolders, { workspaceId, groupId }],
+          };
+        }),
+
+      setSidebarView: (view) => set({ sidebarView: view === "feed" ? "feed" : "workspaces" }),
+
+      setFeedGroupBy: (groupBy) =>
+        set({ feedGroupBy: FEED_GROUP_BY_OPTIONS.includes(groupBy) ? groupBy : DEFAULT_FEED_GROUP_BY }),
+
+      setFeedSortBy: (sortBy) =>
+        set({ feedSortBy: FEED_SORT_BY_OPTIONS.includes(sortBy) ? sortBy : DEFAULT_FEED_SORT_BY }),
+
       reorderSessions: (workspaceId, sessionIds) =>
-        set((state) => ({
-          orderByWorkspace: { ...state.orderByWorkspace, [workspaceId]: sessionIds },
-        })),
+        set((state) => (
+          sameStrings(state.orderByWorkspace[workspaceId] ?? [], sessionIds)
+            ? state
+            : { orderByWorkspace: { ...state.orderByWorkspace, [workspaceId]: sessionIds } }
+        )),
 
       assignGroup: (workspaceId, sessionId, groupId) => {
         set((state) => {
           const ws = state.groupsByWorkspace[workspaceId] ?? EMPTY_GROUP_STATE;
+          const nextGroupId = groupId && ws.groups.some((group) => group.id === groupId) ? groupId : null;
+          if ((ws.assignments[sessionId] ?? null) === nextGroupId) return state;
           const assignments = { ...ws.assignments };
-          if (groupId && ws.groups.some((g) => g.id === groupId)) {
-            assignments[sessionId] = groupId;
+          if (nextGroupId) {
+            assignments[sessionId] = nextGroupId;
           } else {
             delete assignments[sessionId];
           }
@@ -249,6 +383,8 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
       renameGroup: (workspaceId, groupId, label) => {
         set((state) => {
           const ws = state.groupsByWorkspace[workspaceId] ?? EMPTY_GROUP_STATE;
+          const target = ws.groups.find((group) => group.id === groupId);
+          if (!target || target.label === label) return state;
           return {
             groupsByWorkspace: {
               ...state.groupsByWorkspace,
@@ -277,6 +413,7 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
           for (const group of ws.groups) {
             if (!used.has(group.id)) groups.push(group);
           }
+          if (sameGroupDefinitions(ws.groups, groups)) return state;
           return {
             groupsByWorkspace: {
               ...state.groupsByWorkspace,
@@ -311,6 +448,11 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
           const collapsedGroupIds = (ws.collapsedGroupIds ?? []).filter(
             (id) => id === "__openwork_ungrouped" || knownGroupIds.has(id),
           );
+          if (
+            sameGroupDefinitions(ws.groups, serverState.groups)
+            && sameAssignments(ws.assignments, serverState.assignments)
+            && sameStrings(ws.collapsedGroupIds ?? [], collapsedGroupIds)
+          ) return state;
           return {
             groupsByWorkspace: {
               ...state.groupsByWorkspace,
@@ -362,21 +504,22 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
 
       forgetWorkspace: (workspaceId) =>
         set((state) => {
+          if (!(workspaceId in state.orderByWorkspace) && !(workspaceId in state.groupsByWorkspace)
+            && !(workspaceId in state.promotedSideChatIdsByWorkspace)) return state;
           const { [workspaceId]: _o, ...orderRest } = state.orderByWorkspace;
           const { [workspaceId]: _g, ...groupsRest } = state.groupsByWorkspace;
-          return { orderByWorkspace: orderRest, groupsByWorkspace: groupsRest };
+          const { [workspaceId]: _p, ...promotedRest } = state.promotedSideChatIdsByWorkspace;
+          return { orderByWorkspace: orderRest, groupsByWorkspace: groupsRest, promotedSideChatIdsByWorkspace: promotedRest };
         }),
     }),
     {
       name: "openwork.react.sessionManagement",
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(sessionManagementStorage),
+      version: 1,
+      migrate: migrateSessionManagementState,
     },
   ),
 );
-
-// ---------------------------------------------------------------------------
-// Selectors (keep render-stable references via shallow selectors)
-// ---------------------------------------------------------------------------
 
 const EMPTY_PINNED = new Set<string>();
 const EMPTY_UNREAD = new Set<string>();
@@ -384,8 +527,6 @@ const EMPTY_ORDER: string[] = [];
 
 export function usePinnedSessionIds(): Set<string> {
   const ids = useSessionManagementStore((s) => s.pinnedIds);
-  // Derive a Set; reference-stable when the array is the same object.
-  // Consumers only need membership checks so Set is ideal.
   return ids.length ? new Set(ids) : EMPTY_PINNED;
 }
 

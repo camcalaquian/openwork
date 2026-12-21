@@ -21,7 +21,7 @@ callback and metadata URL.
 
 ## OAuth runtime and callback compatibility
 
-Den uses `@openwork/enterprise-mcp-client` for discovery, authorization,
+Den uses `@openwork/mcp-enterprise-client` for discovery, authorization,
 refresh, tool discovery, and tool calls. There is no deployment or workspace
 runtime switch.
 
@@ -30,6 +30,13 @@ connection keeps the callback mode already stored on its row, including the
 older per-connection callback. Reconnecting therefore uses the exact redirect
 URI that was registered with the provider and does not rewrite credentials,
 tokens, access grants, or plugin bindings.
+
+One exception keeps stored state truthful: when a row still carries a
+per-connection callback mode but its administrator-supplied client recorded the
+shared callback as its registered redirect, starting authorization records the
+shared mode on that row. The redirect sent to the provider, the client
+registration, credentials, grants, and bindings do not change; only
+transactions signed with the stale mode keep failing closed.
 
 ## Add a connection
 
@@ -54,7 +61,11 @@ challenge nor the administrator selects scopes, OpenWork falls back to the
 provider's advertised `scopes_supported` set; this preserves compatibility
 with providers that reject scope-less authorization requests. A configured
 scope set still takes precedence. `offline_access` is requested only when both
-that scope and refresh-token support are advertised.
+that scope and refresh-token support are advertised. Google does not advertise
+`offline_access` and issues refresh tokens only for `access_type=offline` on a
+fresh consent, so sign-in URLs on `accounts.google.com` get
+`access_type=offline` and `prompt=consent` unless the configured sign-in
+address already sets them.
 
 ## Callback routing
 
@@ -63,6 +74,22 @@ route accepts only shared-callback transactions; the per-connection route
 accepts only transactions for that connection whose signed mode is
 `legacy-v1`. Version-one transactions already in flight remain bound to the
 legacy verifier for their original ten-minute lifetime.
+
+Signed state says who started a connection, not who approved it at the
+provider, so the callback exchanges the code only for the starter:
+
+- A browser signed in to OpenWork as the member who started the connection
+  continues as before.
+- A browser signed in to OpenWork as a different account is refused, and
+  nothing is exchanged or stored.
+- A browser with no OpenWork session (the desktop app opens the system
+  browser) first sees a page naming the OpenWork account and organization the
+  connection will belong to. The code is exchanged only after Continue.
+
+The session cookie reaches the callback only when it covers the
+`DEN_API_PUBLIC_URL` host (see `DEN_BETTER_AUTH_COOKIE_DOMAIN`); otherwise
+every sign-in shows the confirmation page. Native Google Workspace and
+Microsoft 365 connections follow the same rule.
 
 The dashboard links to the redirect URL documentation from pre-registered OAuth
 app forms instead of repeating callback and client-metadata URLs on every
@@ -83,6 +110,13 @@ so a secret can never be sent to a newly selected issuer.
   protected resource. Metadata must return that exact issuer.
 - **Reauthorization required**: the refresh grant is missing, expired, rejected,
   or bound to an older issuer/client registration.
+- **OAuth client rejected** (`invalid_client`, for example "unsupported client
+  authentication method"): the provider refused the client credentials or
+  authentication method. A registration Den created dynamically is discarded and
+  registered again on the next sign-in. An administrator-supplied client is kept
+  as saved, with its registered callback; compare its client ID, secret, and
+  token endpoint authentication method with the provider application, then sign
+  in again. Rejected tokens are cleared either way.
 - **Network trust required**: verify Den's proxy, private CA, DNS, firewall, and
   service-mesh egress. Discovery uses the same Den network policy as live MCP calls.
 - **Additional permission required**: review and approve the newly challenged

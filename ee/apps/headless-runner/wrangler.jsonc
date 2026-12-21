@@ -1,0 +1,10 @@
+{
+  "name": "openwork-headless-runner",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-09-20",
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+  "durable_objects": {
+    "bindings": [{ "name": "HEADLESS_CELL", "class_name": "HeadlessCell" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HeadlessCell"] }]
+}

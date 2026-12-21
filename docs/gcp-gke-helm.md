@@ -9,9 +9,12 @@ web/API exposure, use GKE Ingress with Google-managed certificates, a reserved
 global IP address, and explicit backend health checks.
 
 Google recommends Gateway API for new L7 traffic management, and GKE Ingress is
-in maintenance mode. The current OpenWork chart emits Ingress resources, so GKE
-Ingress is the simplest supported GCP path today. Treat Gateway API support as a
-future chart/platform hardening item.
+in maintenance mode. The chart can render opt-in `gateway.networking.k8s.io/v1`
+`HTTPRoute` resources. See the [chart routing reference](../packaging/helm/openwork-ee/README.md#gateway-api-httproute)
+and [How to expose OpenWork EE with Envoy Gateway](kubernetes-gateway-api-envoy.md).
+For GKE Gateway, configure a `HealthCheckPolicy` per routed Service for Den Web
+(`/api/health`), Den API (`/health`), and AI Gateway (`/ready`) if enabled.
+Verify backend streaming timeouts on the chosen GatewayClass before cutover.
 
 Do not use raw Kubernetes `LoadBalancer` Services as the normal GCP path for
 OpenWork. GKE `LoadBalancer` Services are useful for TCP services and quick
@@ -22,7 +25,7 @@ balancing, host routing, managed certificates, and backend health checks.
 
 - Den API on port `8788`
 - Den Web on port `3005`
-- optional inference service, disabled by default
+- optional OpenWork Gateway service, disabled by default (`inference.enabled`)
 - one Cloud SQL for MySQL database
 - one single-org OpenWork deployment
 - one external GKE Ingress backed by a Google Cloud Application Load Balancer
@@ -47,7 +50,7 @@ guidance, not a different OpenWork packaging format.
 ## Prerequisites
 
 - Google Cloud CLI authenticated to the target project.
-- `kubectl` and `helm`.
+- `kubectl`, `helm`, and `gke-gcloud-auth-plugin`.
 - Permission to create GKE, Compute Engine networking and global addresses,
   Cloud SQL, Service Networking, DNS, IAM, and Kubernetes resources.
 - Enabled APIs: Kubernetes Engine API, Compute Engine API, Cloud SQL Admin API,
@@ -88,6 +91,9 @@ gcloud container clusters create-auto "$GKE_CLUSTER" \
   --location "$GCP_REGION" \
   --project "$GCP_PROJECT"
 
+# If the cluster command reports that the auth plugin is missing:
+gcloud components install gke-gcloud-auth-plugin --quiet
+
 gcloud container clusters get-credentials "$GKE_CLUSTER" \
   --location "$GCP_REGION" \
   --project "$GCP_PROJECT"
@@ -97,6 +103,11 @@ kubectl get nodes
 
 GKE enables HTTP load balancing by default. Do not disable it; GKE Ingress needs
 that add-on.
+
+Some standalone Google Cloud SDK installations do not include
+`gke-gcloud-auth-plugin`. If `kubectl` cannot authenticate after cluster
+creation, install the component as shown above, rerun `get-credentials`, and
+verify with `kubectl get nodes` before debugging Kubernetes resources.
 
 ## 2. Create Cloud SQL for MySQL
 
@@ -236,6 +247,8 @@ spec:
     type: HTTP
     requestPath: /ready
     port: 8788
+    checkIntervalSec: 15
+    timeoutSec: 5
 ---
 apiVersion: cloud.google.com/v1
 kind: BackendConfig
@@ -246,6 +259,8 @@ spec:
     type: HTTP
     requestPath: /api/ready
     port: 3005
+    checkIntervalSec: 15
+    timeoutSec: 5
 YAML
 ```
 
@@ -311,7 +326,7 @@ helm template openwork-ee oci://ghcr.io/different-ai/charts/openwork-ee \
   --namespace openwork-ee \
   -f values.gcp.yaml > /tmp/openwork-rendered.yaml
 
-grep -E 'DATABASE_URL|BETTER_AUTH_URL|DEN_API_PUBLIC_URL|DEN_WEB_PUBLIC_ORIGIN|EMAIL_FROM|SMTP_HOST|SMTP_PORT|SMTP_SECURE' /tmp/openwork-rendered.yaml
+grep -E 'DATABASE_URL|DEN_BASE_URL|DEN_WEB_PUBLIC_ORIGIN|EMAIL_FROM|SMTP_HOST|SMTP_PORT|SMTP_SECURE' /tmp/openwork-rendered.yaml
 ```
 
 Redact secrets before sharing rendered manifests or terminal output.
@@ -427,7 +442,7 @@ update the corresponding `config.public.*` origins in `values.gcp.yaml`, then
 run `helm upgrade` again. Do not leave production deployments on raw IPs or
 placeholder hostnames.
 
-The current chart rolls the Den API, Den Web, and inference pods automatically
+The current chart rolls the Den API, Den Web, and Gateway pods automatically
 when ConfigMap or Secret content changes. On older chart versions, manually
 restart the deployments after changing public origin values:
 
@@ -473,12 +488,24 @@ config:
     requireEmailVerification: "false"
   public:
     bootstrapAdminEmails: "admin@acme.com"
+secret:
+  values:
+    initialAdminBootstrapCode: "REPLACE_BOOTSTRAP_CODE"
 ```
 
-Open `https://openwork.example.com` and sign up with the owner email. OpenWork
-creates the singleton organization and makes that user the owner. Later users
-join the same organization. If `ownerEmails` is blank, the first user to reach
-the deployment can claim ownership, which is not recommended for production.
+For releases that include initial-administrator bootstrap, inject the
+release-documented one-time setup secret through the Kubernetes Secret referenced
+by `secret.existingSecret`. Do not store the code in the values file or a
+ConfigMap. Then open `https://openwork.example.com/setup`, enter the configured
+owner email and one-time operator code, and create the first account. OpenWork
+creates the singleton organization, grants owner and configured platform-admin
+access, and signs the administrator in. Public signup remains disabled. After
+the first user exists, the setup code cannot bootstrap another account.
+
+`ownerEmails` and `bootstrapAdminEmails` authorize roles; neither setting creates
+an account or password. There is no default administrator password. Chart
+versions without `/setup` do not support private initial-administrator bootstrap
+and must be upgraded before following this step.
 
 ## 10. Configure SSO with a test IdP
 
@@ -496,7 +523,8 @@ Configure the IdP application with this callback URL:
 https://openwork.example.com/api/auth/sso/callback/openwork-sso-<org-id>
 ```
 
-In OpenWork, sign in as the owner, open the organization SSO settings, and enter
+In OpenWork, sign in as the owner, open **Settings → Auth & Security → Single sign-on (SSO)**
+(older versions: **Settings → SSO**), and enter
 the IdP issuer/client details. After saving, the organization sign-in path is:
 
 ```text
@@ -517,6 +545,7 @@ single organization. Password sign-in for that organization is rejected.
 |---|---|---|
 | Ingress does not reconcile | HTTP load balancing add-on is disabled or Ingress annotation is wrong | Keep HTTP load balancing enabled and use `kubernetes.io/ingress.class: gce` |
 | Backends are unhealthy | GKE load balancer health checks do not match OpenWork readiness endpoints | Apply the `BackendConfig` resources and keep the service annotations from the starter values |
+| Ingress events report `TimeoutSec should be less than checkIntervalSec` | The backend health-check timeout is greater than or equal to its effective interval | Set `checkIntervalSec: 15` and `timeoutSec: 5` on both `BackendConfig` resources |
 | Managed certificate is not `Active` | DNS does not point at the load balancer or provisioning is still running | Point both hosts at the reserved global IP and wait; check `kubectl describe managedcertificate` |
 | Migration Job fails to connect to MySQL | Private services access, VPC, credentials, IP, or TLS mode are wrong | Test from `mysql-client`, confirm the private IP, and confirm GKE and Cloud SQL share VPC reachability |
 | Migration Job logs show `self-signed certificate in certificate chain` | Strict certificate verification is being used without the cloud MySQL CA bundle | Use `?sslaccept=accept` for the smoke path or mount/configure the CA bundle before strict verification |

@@ -5,14 +5,15 @@ import type { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 import {
   readOpenworkCloudMcpHealth,
   type CloudMcpHealth,
+  type CloudMcpNativeEngineResolver,
   type CloudMcpLiveStatusObserver,
   type CloudMcpProviderModelContext,
   type CloudMcpServerMetadata,
 } from "./cloud-mcp-health.js";
-import { googleWorkspaceLegacyConfigured } from "./extensions/google-workspace.js";
 import { readBoundedRegularTextFile } from "./jsonc.js";
 import { runtimeStorageDir } from "./runtime-db.js";
 import {
+  ENGINE_GLOBAL_RUNTIME_CONFIG_ID,
   inspectRuntimeOpencodeConfigState,
   runtimeMcpMap,
 } from "./runtime-opencode-config-store.js";
@@ -28,12 +29,6 @@ type WorkspaceOpencodeClient = ReturnType<typeof createOpencodeClient>;
 type PersistedConnectState = {
   connectEnabled: boolean;
   updatedAt: number;
-  /**
-   * Server-scoped OpenWork Connect (`openwork-cloud`) MCP desired config.
-   * Connect is identity/org scoped, not per-workspace — workspace runtime
-   * copies remain for engine registration, but catalog/skill injection reads
-   * this host-level entry.
-   */
   cloudMcp: Record<string, unknown> | null;
 };
 
@@ -45,6 +40,7 @@ export type ConnectStateInspection = {
 };
 
 export type ConnectSnapshot = {
+  status: ConnectStateInspectionStatus;
   connectEnabled: boolean;
   connectCatalogEnabled: boolean;
   cloudMcpPresent: boolean;
@@ -55,12 +51,10 @@ export type ConnectSnapshot = {
     directory: string | null;
     reason?: string;
   };
-  googleWorkspace: {
-    legacyConfigured: boolean;
-  };
 };
 
 export type ConnectSnapshotOptions = {
+  nativeEngineForWorkspace?: CloudMcpNativeEngineResolver;
   workspaceId?: string;
   directory?: string;
   providerModel?: CloudMcpProviderModelContext;
@@ -110,28 +104,24 @@ function normalizeConnectState(value: Record<string, unknown>): PersistedConnect
   };
 }
 
-export function googleWorkspaceConnectGuidance(cloudHealthOrReady: CloudMcpHealth | boolean | null): string {
-  const usable = typeof cloudHealthOrReady === "boolean" ? cloudHealthOrReady : cloudHealthOrReady?.usable === true;
-  if (usable) {
-    return "Google Workspace is available through the OpenWork Cloud connection: call search_capabilities to find the capability, then execute_capability to run it. Do not tell the user to reconfigure extensions; the relevant settings surface is Settings > Connect.";
-  }
-  if (cloudHealthOrReady && typeof cloudHealthOrReady !== "boolean" && cloudHealthOrReady.desired.present) {
-    const failure = cloudHealthOrReady.firstFailure;
-    const suffix = failure ? ` Current health check: ${failure.code}.` : "";
-    return `Google Workspace is connected through OpenWork Connect, but agent access needs attention for this workspace. Direct the user to Settings > Connect.${suffix}`;
-  }
-  return "Google Workspace is not connected on this device. Direct the user to Settings > Connect to connect their account. Do not direct them to Settings > Extensions.";
+export function googleWorkspaceCloudRequired(cloudHealth: CloudMcpHealth | null) {
+  const failure = cloudHealth?.firstFailure;
+  return {
+    ok: false,
+    error: "use_openwork_cloud",
+    message: "Local Google Workspace actions are retired. Use Google Workspace through OpenWork Cloud Connect only: call its Google Workspace tool for this action, or when Connect lists none, discover the capability with search_capabilities and call execute_capability with the exact returned name. If Cloud reports a connection or authorization requirement, relay its exact next action; local credentials cannot be used.",
+    nextAction: cloudHealth?.usable
+      ? { recommendedAction: "Use OpenWork Cloud Connect's Google Workspace tools." }
+      : failure
+        ? { code: failure.code, stage: failure.stage, recommendedAction: failure.recommendedAction }
+        : { recommendedAction: "Open Settings > Library > Connections to check your Cloud connections, or Settings > Debug to diagnose OpenWork Cloud agent access for this workspace." },
+  };
 }
 
 export async function readConnectState(config: ServerConfig): Promise<PersistedConnectState> {
   return (await inspectConnectState(config)).state;
 }
 
-/**
- * Read the persisted Connect switch without collapsing corruption or I/O
- * failures into the legitimate first-run default. Diagnostics use the status
- * to avoid reporting an unreadable state file as a healthy disabled switch.
- */
 export async function inspectConnectState(
   config: ServerConfig,
   options?: ConnectStateInspectionOptions,
@@ -177,12 +167,10 @@ export async function writeConnectState(config: ServerConfig, state: { connectEn
   });
 }
 
-/** Read the host-level openwork-cloud MCP config used for Connect catalog/skills. */
 export async function readConnectCloudMcp(config: ServerConfig): Promise<Record<string, unknown> | null> {
   return (await readConnectState(config)).cloudMcp;
 }
 
-/** Persist the host-level openwork-cloud MCP config (server-scoped Connect). */
 export async function writeConnectCloudMcp(
   config: ServerConfig,
   cloudMcp: Record<string, unknown> | null,
@@ -196,7 +184,10 @@ export async function writeConnectCloudMcp(
 }
 
 function normalizeDirectory(directory: string): string {
-  return directory.trim().replace(/[\/]+$/, "");
+  const trimmed = directory.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed[end - 1] === "/") end -= 1;
+  return end === trimmed.length ? trimmed : trimmed.slice(0, end);
 }
 
 function workspaceDirectory(workspace: WorkspaceInfo, resolveOpencodeDirectory?: (workspace: WorkspaceInfo) => string | null): string | null {
@@ -269,6 +260,7 @@ async function resolveCloudHealth(config: ServerConfig, options: ConnectSnapshot
     serverMetadata: options.serverMetadata,
     probe: false,
     createWorkspaceOpencodeClient: options.createWorkspaceOpencodeClient,
+    nativeEngineForWorkspace: options.nativeEngineForWorkspace,
     refreshRegistrationFromLiveStatus: options.refreshRegistrationFromLiveStatus,
   });
   return {
@@ -282,27 +274,20 @@ async function resolveCloudHealth(config: ServerConfig, options: ConnectSnapshot
 }
 
 export async function getConnectSnapshot(config: ServerConfig, options: ConnectSnapshotOptions = {}): Promise<ConnectSnapshot> {
-  const state = await readConnectState(config);
+  const stateInspection = await inspectConnectState(config);
+  const state = stateInspection.state;
   const { cloudHealth, workspace } = await resolveCloudHealth(config, options);
 
   return {
+    status: stateInspection.status,
     connectEnabled: state.connectEnabled,
     connectCatalogEnabled: state.connectEnabled,
     cloudMcpPresent: cloudHealth?.usable === true,
     cloudHealth,
     workspace,
-    googleWorkspace: {
-      legacyConfigured: googleWorkspaceLegacyConfigured(),
-    },
   };
 }
 
-/**
- * Inspect Connect state without calling OpenCode or a remote MCP. This passive
- * path is intentionally separate from getConnectSnapshot's active health
- * check so diagnostics cannot create an egress attempt while building its
- * eligibility report.
- */
 export async function inspectConnectSnapshot(
   config: ServerConfig,
   options?: ConnectStateInspectionOptions,
@@ -316,6 +301,7 @@ export async function inspectConnectSnapshot(
       ? stateInspection.status
       : "unreadable",
     snapshot: {
+      status: stateInspection.status,
       connectEnabled: stateInspection.state.connectEnabled,
       connectCatalogEnabled: stateInspection.state.connectEnabled,
       cloudMcpPresent: runtimeInspection.cloudMcpPresent,
@@ -326,7 +312,6 @@ export async function inspectConnectSnapshot(
         directory: null,
         reason: "Passive diagnostics inspection does not probe OpenCode health",
       },
-      googleWorkspace: { legacyConfigured: googleWorkspaceLegacyConfigured() },
     },
   };
 }
@@ -335,8 +320,16 @@ async function inspectConnectRuntime(
   config: ServerConfig,
   options?: ConnectStateInspectionOptions,
 ): Promise<{ cloudMcpPresent: boolean; complete: boolean }> {
-  const serverCloudMcp = await readConnectCloudMcp(config);
-  if (serverCloudMcp) return { cloudMcpPresent: true, complete: true };
+  const globalInspection = await inspectRuntimeOpencodeConfigState(config, ENGINE_GLOBAL_RUNTIME_CONFIG_ID, {
+    maxBytes: options?.runtimeConfigMaxBytes,
+    signal: options?.signal,
+  });
+  if (globalInspection.status === "unreadable" || globalInspection.status === "invalid-row") {
+    return { cloudMcpPresent: false, complete: false };
+  }
+  if (Object.hasOwn(runtimeMcpMap(globalInspection.config), OPENWORK_CLOUD_MCP_NAME)) {
+    return { cloudMcpPresent: true, complete: true };
+  }
 
   const configuredMaxRows = options?.maxRuntimeRows;
   const maxRuntimeRows = typeof configuredMaxRows === "number"
@@ -370,19 +363,4 @@ async function inspectConnectRuntime(
   }
 
   return { cloudMcpPresent: false, complete: true };
-}
-
-export function shouldGateLegacyGoogleWorkspace(snapshot: ConnectSnapshot): boolean {
-  return snapshot.connectCatalogEnabled && !snapshot.googleWorkspace.legacyConfigured;
-}
-
-export function googleWorkspaceStatusConnectExtra(snapshot: ConnectSnapshot): Record<string, unknown> {
-  if (!shouldGateLegacyGoogleWorkspace(snapshot)) return {};
-  return {
-    connect: {
-      enabled: true,
-      cloudMcpPresent: snapshot.cloudMcpPresent,
-      guidance: googleWorkspaceConnectGuidance(snapshot.cloudHealth),
-    },
-  };
 }

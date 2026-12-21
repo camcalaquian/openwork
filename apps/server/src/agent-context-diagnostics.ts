@@ -41,6 +41,10 @@ import {
 } from "./connect-state.js";
 import { readJsoncFile } from "./jsonc.js";
 import {
+  inspectLocalManagedMcpVault,
+  type LocalManagedMcpVaultInspection,
+} from "./local-managed-mcp.js";
+import {
   inspectMcpLayersFromRuntimeSnapshot,
   type McpConfigCollision,
   type McpInventoryInspection,
@@ -48,7 +52,9 @@ import {
 import { resolveWorkspaceOpencodeConnection } from "./opencode-connection.js";
 import { buildOpenworkRuntimeConfigObjectFromSnapshot } from "./openwork-runtime-config.js";
 import {
+  ENGINE_GLOBAL_RUNTIME_CONFIG_ID,
   inspectRuntimeOpencodeConfigState,
+  mergeRuntimeOpencodeConfigLayers,
   runtimeMcpMap,
   type RuntimeOpencodeConfig,
   type RuntimeOpencodeConfigInspection,
@@ -126,7 +132,6 @@ type DiagnosticDependencies = {
   uuid?: () => string;
   inspectEffectiveEngine?: InspectAgentDiagnosticsEngine;
   signal?: AbortSignal;
-  /** Test seam for the administrator-provisioned enterprise activation read. */
   readActivatedEnterpriseOrigin?: (signal?: AbortSignal) => Promise<string | null>;
 };
 
@@ -258,7 +263,7 @@ export function expectedConnectBranch(snapshot: ConnectSnapshot): AgentContextDi
   const health = snapshot.cloudHealth;
   if (health?.usable === true && health.usableByCurrentModel !== false) return "cloud-active";
   if (health) return "cloud-disconnected";
-  if (!snapshot.connectCatalogEnabled || snapshot.googleWorkspace.legacyConfigured) return "extensions-only";
+  if (!snapshot.connectCatalogEnabled) return "extensions-only";
   return "cloud-disconnected";
 }
 
@@ -290,9 +295,6 @@ export function pluginLabel(spec: string): string | null {
       if (/%(?![0-9a-f]{2})/iu.test(parsed.pathname)) return "[redacted-sensitive-label]";
       candidate = decodeURIComponent(parsed.pathname);
     } catch {
-      // URL-shaped plugin specs are untrusted. If the URL or its encoded path
-      // cannot be parsed, emit a fixed marker instead of falling back to a
-      // basename that could retain credentials from userinfo, query, or hash.
       return "[redacted-sensitive-label]";
     }
   }
@@ -301,11 +303,6 @@ export function pluginLabel(spec: string): string | null {
   return safeText(extension ? file.slice(0, -extension.length) : file, 160) || null;
 }
 
-/**
- * OpenCode rewrites path-like plugin declarations to file URLs while loading
- * configuration. Compare that load identity without weakening exact matching
- * for package specs or unrelated URLs that merely share a basename.
- */
 function pluginSpecIdentity(spec: string): string {
   if (spec.startsWith("file://")) {
     try {
@@ -332,7 +329,7 @@ function promptEvidence(configuredAgent: Record<string, unknown> | null) {
     markers: {
       searchCapabilities: prompt.includes("search_capabilities"),
       executeCapability: prompt.includes("execute_capability"),
-      memoryBank: prompt.includes("Memory Bank"),
+      artifacts: prompt.includes("## Artifacts are Apps"),
     },
   };
 }
@@ -469,7 +466,6 @@ function cloudEndpointEvidenceUrl(
 function cloudTerminalPathEvidence(url: URL | null): AgentContextMcpEvidence["path"] {
   if (!url) return null;
   if (!url.pathname.endsWith(CLOUD_MCP_TERMINAL_PATH) || url.pathname.endsWith(CLOUD_MCP_TERMINAL_PATH + "/")) return null;
-  // Report the actual path prefix evidence without query, hash, or origin.
   return url.pathname.length <= 240 ? url.pathname : null;
 }
 
@@ -1177,6 +1173,7 @@ function runtimeHealthCheck(
   workspace: WorkspaceInfo,
   engineConfigured: boolean,
   inspection: RuntimeOpencodeConfigInspection,
+  managedVault: LocalManagedMcpVaultInspection | null,
   durationMs: number,
 ): AgentContextDiagnosticCheck {
   const corrupt = inspection.status === "unreadable"
@@ -1184,14 +1181,11 @@ function runtimeHealthCheck(
   const absent = inspection.status === "database-missing"
     || inspection.status === "row-missing"
     || inspection.status === "table-missing";
-  const remote = inspection.status === "remote-workspace";
-  const status = corrupt || !engineConfigured ? "failed" : absent || remote ? "warning" : "passed";
+  const status = corrupt || !engineConfigured ? "failed" : absent ? "warning" : "passed";
   const code = corrupt
     ? "runtime_config_unreadable"
     : !engineConfigured
       ? "workspace_engine_unconfigured"
-      : remote
-        ? "remote_workspace_runtime_not_inspected"
       : absent
         ? "runtime_config_not_initialized"
         : "workspace_runtime_configured";
@@ -1201,8 +1195,6 @@ function runtimeHealthCheck(
       ? "The selected workspace does not have an OpenCode runtime endpoint configured."
       : absent
         ? "The runtime configuration database or selected workspace row has not been initialized."
-        : remote
-          ? "A local runtime row was not inspected for the remote workspace shell."
         : "The selected workspace runtime configuration is available and the engine endpoint is configured.";
   return diagnosticCheck({
     id: "workspace-runtime",
@@ -1215,13 +1207,14 @@ function runtimeHealthCheck(
       ? "No action is required."
       : corrupt
         ? "Repair the OpenWork runtime state before relying on injected configuration."
-        : remote
-          ? "Run diagnostics on the OpenWork server that owns the workspace."
-          : "Start or configure the selected workspace runtime, then rerun diagnostics.",
+        : "Start or configure the selected workspace runtime, then rerun diagnostics.",
     details: {
       workspaceType: workspace.workspaceType,
-      remoteType: workspace.remoteType ?? null,
+      remoteType: null,
       runtimeInspectionStatus: inspection.status,
+      managedMcpVaultStatus: managedVault ? managedVault.status : "not-inspected",
+      managedMcpVaultRecoveredAt: managedVault?.recovery?.at ?? null,
+      managedMcpVaultQuarantinedTo: managedVault?.recovery?.quarantinedTo ?? null,
     },
     durationMs,
   });
@@ -1238,8 +1231,6 @@ export async function runAgentContextDiagnostics(input: {
   input.dependencies?.signal?.throwIfAborted();
   const now = input.dependencies?.now ?? Date.now;
   const uuid = input.dependencies?.uuid ?? randomUUID;
-  // No global-fetch fallback here: the probe resolves its transport through
-  // the named runtimeDiagnosticFetch wrapper unless a test seam is injected.
   const fetchImpl = input.dependencies?.fetchImpl;
   const startedMs = now();
   const startedAt = new Date(startedMs).toISOString();
@@ -1271,15 +1262,21 @@ export async function runAgentContextDiagnostics(input: {
 
   input.dependencies?.signal?.throwIfAborted();
   const runtimeStarted = now();
-  const runtimeInspection: RuntimeOpencodeConfigInspection = input.workspace.workspaceType === "remote"
-    ? { status: "remote-workspace", config: {} }
-    : await inspectRuntimeOpencodeConfigState(input.config, input.workspace.id, {
-      signal: input.dependencies?.signal,
-    });
+  const runtimeInspection: RuntimeOpencodeConfigInspection = await inspectRuntimeOpencodeConfigState(
+    input.config,
+    input.workspace.id,
+    { signal: input.dependencies?.signal },
+  );
+  const managedVaultInspection = await inspectLocalManagedMcpVault(input.config);
+  const globalRuntimeInspection = await inspectRuntimeOpencodeConfigState(
+    input.config,
+    ENGINE_GLOBAL_RUNTIME_CONFIG_ID,
+    { signal: input.dependencies?.signal },
+  );
+  const runtime = mergeRuntimeOpencodeConfigLayers(globalRuntimeInspection.config, runtimeInspection.config);
   input.dependencies?.signal?.throwIfAborted();
   const runtimeDuration = elapsed(runtimeStarted, now);
-  const runtime = runtimeInspection.config;
-  const expectedRuntimeConfig = buildOpenworkRuntimeConfigObjectFromSnapshot(runtime);
+  const expectedRuntimeConfig = buildOpenworkRuntimeConfigObjectFromSnapshot(globalRuntimeInspection.config);
   const expectedAgents = isRecord(expectedRuntimeConfig.agent) ? expectedRuntimeConfig.agent : {};
   const expectedAgent = isRecord(expectedAgents.openwork) ? expectedAgents.openwork : null;
   const effectiveOpenworkAgent = effectiveEngine?.agents.find((agent) => agent.name === "openwork") ?? null;
@@ -1301,7 +1298,7 @@ export async function runAgentContextDiagnostics(input: {
   const expectedPrompt = promptEvidence(expectedAgent);
   const promptMarkersPresent = prompt.markers.searchCapabilities
     && prompt.markers.executeCapability
-    && prompt.markers.memoryBank;
+    && prompt.markers.artifacts;
   const canonicalPromptDigestMatch = prompt.sha256 !== null
     && expectedPrompt.sha256 !== null
     && prompt.sha256 === expectedPrompt.sha256;
@@ -1339,7 +1336,6 @@ export async function runAgentContextDiagnostics(input: {
   let connectSnapshotAvailable = true;
   let connectStateStatus: ConnectStateInspectionStatus = "unreadable";
   try {
-    if (input.workspace.workspaceType === "remote") throw new Error("passive remote inspection");
     const inspection = await inspectConnectSnapshot(input.config, { signal: input.dependencies?.signal });
     connectStateStatus = inspection.status;
     connectSnapshotAvailable = inspection.status === "available" || inspection.status === "missing";
@@ -1348,6 +1344,7 @@ export async function runAgentContextDiagnostics(input: {
     input.dependencies?.signal?.throwIfAborted();
     connectSnapshotAvailable = false;
     connectSnapshot = {
+      status: "unreadable",
       connectEnabled: false,
       connectCatalogEnabled: false,
       cloudMcpPresent: false,
@@ -1358,7 +1355,6 @@ export async function runAgentContextDiagnostics(input: {
         directory: null,
         reason: "Passive Connect inspection was unavailable",
       },
-      googleWorkspace: { legacyConfigured: false },
     };
   }
   const selectedCloudMcpPresent = Object.hasOwn(runtimeMcpMap(runtime), OPENWORK_CLOUD_MCP_NAME);
@@ -1437,8 +1433,6 @@ export async function runAgentContextDiagnostics(input: {
     return "unspecified";
   };
   const engineReachableNow = engineInspectionStatus === "observed" || engineInspectionStatus === "invalid";
-  // Local workspaces only: the activation record describes this installation,
-  // so it must never authorize egress on behalf of a remote workspace shell.
   const activatedEnterpriseOrigin = input.workspace.workspaceType === "local"
     ? await (input.dependencies?.readActivatedEnterpriseOrigin
       ?? ((signal?: AbortSignal) => readActivatedEnterpriseDenOrigin({ signal })))(
@@ -1446,9 +1440,6 @@ export async function runAgentContextDiagnostics(input: {
       ).catch(() => null)
     : null;
   input.dependencies?.signal?.throwIfAborted();
-  // Cached engine registration and agent tool policy are comparison inputs
-  // for the differential verdict, never eligibility gates: the independent
-  // runtime probe exists precisely to diagnose engine-side failures.
   const cloudProbe = await probeOpenworkCloudCatalog({
     workspaceId: input.workspace.id,
     workspaceType: input.workspace.workspaceType,
@@ -1547,7 +1538,7 @@ export async function runAgentContextDiagnostics(input: {
         organizationConnectionsTruncated: request.organizationConnectionsProbe.truncated,
       },
     }),
-    runtimeHealthCheck(input.workspace, engineConfigured, runtimeInspection, runtimeDuration),
+    runtimeHealthCheck(input.workspace, engineConfigured, runtimeInspection, managedVaultInspection, runtimeDuration),
     diagnosticCheck({
       id: "connect-steering-scope",
       status: !connectSnapshotAvailable || crossWorkspaceSteeringDrift ? "warning" : "passed",
@@ -1572,7 +1563,6 @@ export async function runAgentContextDiagnostics(input: {
         expectedBranch: branch,
         connectStateStatus,
         connectEnabled: connectSnapshot.connectEnabled,
-        legacyGoogleWorkspaceConfigured: connectSnapshot.googleWorkspace.legacyConfigured,
         globalCloudMcpPresent: connectSnapshot.cloudMcpPresent,
         selectedWorkspaceCloudMcpPresent: selectedCloudMcpPresent,
       },
@@ -1929,7 +1919,7 @@ export async function runAgentContextDiagnostics(input: {
       id: safeText(input.workspace.id, 160, "unknown-workspace"),
       name: safeText(input.workspace.name, 240, "Unnamed workspace"),
       type: input.workspace.workspaceType,
-      remoteType: input.workspace.remoteType ?? null,
+      remoteType: null,
       engineConfigured,
     },
     checks,
@@ -1963,8 +1953,8 @@ export async function runAgentContextDiagnostics(input: {
     },
     mcps,
     connect: {
+      stateStatus: connectSnapshot.status,
       connectEnabled: connectSnapshot.connectEnabled,
-      legacyGoogleWorkspaceConfigured: connectSnapshot.googleWorkspace.legacyConfigured,
       expectedBranch: branch,
       globalCloudMcpPresent: connectSnapshot.cloudMcpPresent,
       selectedWorkspaceCloudMcpPresent: selectedCloudMcpPresent,
