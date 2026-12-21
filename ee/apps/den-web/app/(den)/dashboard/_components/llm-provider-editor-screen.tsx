@@ -8,28 +8,29 @@ import {
     CodeXml,
     Cpu,
     Search,
-    User,
-    Users,
 } from "lucide-react";
 import { DenAutoNameField } from "../../_components/ui/auto-name-field";
 import { DenBrandMark } from "../../_components/ui/brand-mark";
 import { DenButton } from "../../_components/ui/button";
 import { DenCombobox } from "../../_components/ui/combobox";
 import { DenInput } from "../../_components/ui/input";
+import { DenSecretInput } from "../../_components/ui/secret-input";
 import { DenSelectableRow } from "../../_components/ui/selectable-row";
 import { DenStickyActionBar } from "../../_components/ui/sticky-action-bar";
 import { UnderlineTabs } from "../../_components/ui/tabs";
 import { DenTextarea } from "../../_components/ui/textarea";
-import { DenToggleRow } from "../../_components/ui/toggle-row";
 import { getErrorMessage, getRequestError, requestJson } from "../../_lib/den-flow";
 import {
     getLlmProviderRoute,
     getLlmProvidersRoute,
+    getLibraryRoute,
+    getLibraryLlmProviderRoute,
 } from "../../_lib/den-org";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 import {
     buildGuidedCustomProviderConfig,
     buildGuidedProviderEnvName,
+    normalizeAzureResourceNameInput,
     parseGuidedModelIds,
     readEnvNamesFromCustomProviderText,
     readGuidedCustomProviderFields,
@@ -55,6 +56,13 @@ import {
     type DenModelsDevProviderDetail,
     type DenModelsDevProviderSummary,
 } from "./llm-provider-data";
+import { isGatewayOnlyNpm } from "./inference-provider-request";
+import { RuntimeEnvKeyChip, RuntimeEnvKeyNote, resolveRuntimeEnvKeys } from "./runtime-env-key";
+import {
+    buildCatalogProviderOptions,
+    ProviderAccessPicker,
+    ProviderModelPicker,
+} from "./llm-provider-pickers";
 
 const SOURCE_TABS = [
     { value: "models_dev" as const, label: "Catalog provider", icon: Cpu },
@@ -72,11 +80,15 @@ function getLockMemberId(
 
 export function LlmProviderEditorScreen({
     llmProviderId,
+    library = false,
 }: {
     llmProviderId?: string;
+    library?: boolean;
 }) {
     const router = useRouter();
     const { orgId, orgSlug, orgContext, runReauthableAction } = useOrgDashboard();
+    const providerRoute = (id: string) => library ? getLibraryLlmProviderRoute(orgSlug, id) : getLlmProviderRoute(orgSlug, id);
+    const listRoute = library ? `${getLibraryRoute(orgSlug)}?show=models` : getLlmProvidersRoute(orgSlug);
     const { llmProviders, busy, error, reloadProviders } =
         useOrgLlmProviders(orgId);
     const provider = useMemo(
@@ -88,8 +100,6 @@ export function LlmProviderEditorScreen({
         [llmProviderId, llmProviders],
     );
     const [source, setSource] = useState<EditableLlmProviderSource>("models_dev");
-    const [accessTab, setAccessTab] = useState<"teams" | "people">("teams");
-    const [accessQuery, setAccessQuery] = useState("");
     const [catalogProviders, setCatalogProviders] = useState<
         DenModelsDevProviderSummary[]
     >([]);
@@ -101,12 +111,9 @@ export function LlmProviderEditorScreen({
     const [detailBusy, setDetailBusy] = useState(false);
     const [detailError, setDetailError] = useState<string | null>(null);
     const [providerName, setProviderName] = useState("");
-    // False while the name still tracks the automatic "<Provider> — key N"
-    // value; any manual rename flips it permanently (clearing reverts).
     const [nameTouched, setNameTouched] = useState(false);
     const [allMembers, setAllMembers] = useState(false);
     const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
-    const [modelQuery, setModelQuery] = useState("");
     const [customConfigText, setCustomConfigText] = useState(
         buildCustomProviderTemplate(),
     );
@@ -123,9 +130,6 @@ export function LlmProviderEditorScreen({
     const [customModelQuery, setCustomModelQuery] = useState("");
     const [customManualModels, setCustomManualModels] = useState(false);
     const lastProbeKeyRef = useRef("");
-    // Azure catalog providers: once resource name + key are present, the
-    // resource is asked for its deployments and those become the only
-    // pickable models (the models.dev list is ignored).
     const [azureProbeState, setAzureProbeState] = useState<"idle" | "probing" | "ok" | "failed">("idle");
     const [azureProbeResult, setAzureProbeResult] = useState<LlmProviderProbeResult | null>(null);
     const lastAzureProbeKeyRef = useRef("");
@@ -137,8 +141,6 @@ export function LlmProviderEditorScreen({
     const [saveError, setSaveError] = useState<string | null>(null);
     const [verifyBusy, setVerifyBusy] = useState(false);
     const [verifyFailures, setVerifyFailures] = useState<LlmProviderModelVerification[]>([]);
-    // Verification outcome for the exact inputs it ran against, so a second
-    // click ("Save anyway") does not re-run completions.
     const verifiedRef = useRef<{ key: string; npm: string } | null>(null);
 
     useEffect(() => {
@@ -153,7 +155,7 @@ export function LlmProviderEditorScreen({
         void requestLlmProviderCatalog(orgId)
             .then((providers) => {
                 if (!canceled) {
-                    setCatalogProviders(providers);
+                    setCatalogProviders(providers.filter((provider) => !isGatewayOnlyNpm(provider.npm, provider.id)));
                 }
             })
             .catch((loadError) => {
@@ -196,9 +198,6 @@ export function LlmProviderEditorScreen({
                     : buildCustomProviderTemplate(),
             );
             if (provider.source === "custom") {
-                // Reopen simple configs in the guided form; anything richer
-                // (per-model metadata, custom npm, provider options) opens in
-                // the JSON editor so no data is dropped.
                 const guided = readGuidedCustomProviderFields({
                     ...provider.providerConfig,
                     models: provider.models.map((entry) => entry.config),
@@ -288,10 +287,6 @@ export function LlmProviderEditorScreen({
     const currentMemberId = orgContext?.currentMember.id ?? null;
     const lockedMemberId = getLockMemberId(provider, currentMemberId);
 
-    // Azure catalog providers: models.dev lists the whole Azure catalog, but
-    // chat/completions only accepts the *deployments* on the admin's
-    // resource. Read resource name + key from the credential inputs and ask
-    // the resource what it serves.
     const isAzureCatalog =
         source === "models_dev" &&
         catalogDetail !== null &&
@@ -338,7 +333,6 @@ export function LlmProviderEditorScreen({
                     setAzureProbeResult(result);
                     setAzureProbeState(result.ok ? "ok" : "failed");
                     if (result.ok) {
-                        // Drop selections the resource does not actually serve.
                         setSelectedModelIds((current) =>
                             current.filter((id) =>
                                 result.models.some((model) => model.id === id),
@@ -355,8 +349,6 @@ export function LlmProviderEditorScreen({
         return () => window.clearTimeout(timer);
     }, [isAzureCatalog, azureResourceName, azureApiKey]);
 
-    // The models offered for a catalog provider: the resource's real
-    // deployments when the Azure probe succeeded, models.dev otherwise.
     const catalogModelOptions = useMemo(() => {
         if (isAzureCatalog && azureProbeState === "ok" && azureProbeResult) {
             return azureProbeResult.models.map((model) => ({
@@ -368,77 +360,17 @@ export function LlmProviderEditorScreen({
         return catalogDetail?.models ?? [];
     }, [isAzureCatalog, azureProbeState, azureProbeResult, catalogDetail?.models]);
 
-    const filteredModels = useMemo(() => {
-        const normalizedQuery = modelQuery.trim().toLowerCase();
-        if (!normalizedQuery) {
-            return catalogModelOptions;
-        }
-
-        return catalogModelOptions.filter(
-            (model) =>
-                model.name.toLowerCase().includes(normalizedQuery) ||
-                model.id.toLowerCase().includes(normalizedQuery),
-        );
-    }, [catalogModelOptions, modelQuery]);
-
-    const filteredTeams = useMemo(() => {
-        const teams = orgContext?.teams ?? [];
-        const normalizedQuery = accessQuery.trim().toLowerCase();
-        if (!normalizedQuery) {
-            return teams;
-        }
-
-        return teams.filter((team) =>
-            team.name.toLowerCase().includes(normalizedQuery),
-        );
-    }, [accessQuery, orgContext?.teams]);
-
-    const filteredMembers = useMemo(() => {
-        const members = orgContext?.members ?? [];
-        const normalizedQuery = accessQuery.trim().toLowerCase();
-        if (!normalizedQuery) {
-            return members;
-        }
-
-        return members.filter(
-            (member) =>
-                member.user.name.toLowerCase().includes(normalizedQuery) ||
-                member.user.email.toLowerCase().includes(normalizedQuery),
-        );
-    }, [accessQuery, orgContext?.members]);
-
     const catalogProviderOptions = useMemo(
-        () =>
-            catalogProviders.map((catalogProvider) => ({
-                value: catalogProvider.id,
-                label: catalogProvider.name,
-                description: catalogProvider.id,
-                meta: `${catalogProvider.modelCount} ${catalogProvider.modelCount === 1 ? "model" : "models"}`,
-                // Companies always show as icon + name.
-                icon: (
-                    <DenBrandMark
-                        name={catalogProvider.name}
-                        simpleIconSlug={getProviderIconSlug(catalogProvider.id)}
-                        serviceUrl={catalogProvider.doc}
-                        className="h-6 w-6 rounded-[8px]"
-                        imageClassName="h-3.5 w-3.5"
-                    />
-                ),
-            })),
+        () => buildCatalogProviderOptions(catalogProviders),
         [catalogProviders],
     );
 
-    // The provider id only derives from the name once the admin actually
-    // typed a name — the automatic "<Provider> — key N" value is not a slug
-    // source, otherwise the two fields would derive from each other.
     const resolvedCustomProviderId = customProviderIdTouched
         ? customProviderId.trim()
         : nameTouched
           ? slugifyProviderId(providerName)
           : "";
 
-    // Automatic name: "<Provider> — key N", where N counts this org's other
-    // keys for the same provider. Manual renames win until cleared.
     const customHostName = (() => {
         try {
             return new URL(customBaseUrl.trim()).hostname;
@@ -463,9 +395,6 @@ export function LlmProviderEditorScreen({
     const autoName = autoNameBasis ? `${autoNameBasis} — key ${keyNumber}` : "";
     const effectiveName = nameTouched && providerName.trim() ? providerName.trim() : autoName;
 
-    // The env var names the selected provider reads. More than one name means
-    // the credential section renders one input per env key and saves them as
-    // an `apiKeys` map instead of the single legacy `apiKey` string.
     const credentialEnvNames =
         source === "models_dev"
             ? catalogDetail
@@ -481,15 +410,11 @@ export function LlmProviderEditorScreen({
                     : []
               : readEnvNamesFromCustomProviderText(customConfigText);
 
-    // The credential used to probe/verify the endpoint. Multi-env providers
-    // follow the models.dev env[0] convention (same as the desktop client).
     const probeCredential =
         credentialEnvNames.length > 1
             ? (apiKeyValues[credentialEnvNames[0]] ?? "").trim()
             : apiKey.trim();
 
-    // Models used for save/validation: picked from the probed endpoint list
-    // when available, or parsed from the manual text fallback.
     const resolvedCustomModelIds =
         probeState === "ok" && !customManualModels
             ? selectedCustomModelIds
@@ -498,8 +423,6 @@ export function LlmProviderEditorScreen({
     const summaryModelCount =
         source === "models_dev" ? selectedModelIds.length : resolvedCustomModelIds.length;
 
-    // "Save anyway" stays armed only while the inputs still match the run
-    // that produced the failures; any edit re-verifies on the next save.
     const currentVerifyKey = [
         customBaseUrl.trim(),
         probeCredential,
@@ -508,9 +431,6 @@ export function LlmProviderEditorScreen({
     const saveAnywayArmed =
         verifyFailures.length > 0 && verifiedRef.current?.key === currentVerifyKey;
 
-    // Probe the endpoint as soon as base URL + key are present (debounced):
-    // heals common URL mistakes and loads the models the endpoint actually
-    // serves, so users pick deployments instead of guessing ids.
     useEffect(() => {
         if (source !== "custom" || customMode !== "form") return;
         const api = customBaseUrl.trim();
@@ -532,13 +452,9 @@ export function LlmProviderEditorScreen({
                     setProbeState(result.ok ? "ok" : "failed");
                     if (result.ok) {
                         if (result.normalizedApi && result.normalizedApi !== api) {
-                            // Pre-mark the healed URL as probed so updating the
-                            // field does not schedule a redundant probe.
                             lastProbeKeyRef.current = `${result.normalizedApi}::${key}`;
                             setCustomBaseUrl(result.normalizedApi);
                         }
-                        // Keep previously chosen/stored ids selected when they
-                        // still exist on the endpoint.
                         setSelectedCustomModelIds((current) => {
                             const base = current.length
                                 ? current
@@ -615,7 +531,7 @@ export function LlmProviderEditorScreen({
         }
 
         if (provider?.source === "openwork") {
-            setSaveError("OpenWork-managed providers are controlled from Inference settings.");
+            setSaveError("OpenWork-managed providers are controlled from OpenWork Models settings.");
             return;
         }
 
@@ -652,10 +568,6 @@ export function LlmProviderEditorScreen({
             return;
         }
 
-        // Verify-on-save: run one real completion per picked model. Models
-        // that reject max_tokens (GPT-5/o-series on Azure) silently switch
-        // the provider to the OpenAI request shape; models that fail both
-        // shapes surface a per-model message and require "Save anyway".
         let guidedNpm: string | null = null;
         if (source === "custom" && customMode === "form" && probeCredential) {
             const verifyKey = [
@@ -694,8 +606,6 @@ export function LlmProviderEditorScreen({
                         return;
                     }
                 } catch {
-                    // Verification is a safety net, not a gate: if the check
-                    // itself errors (network, timeout), fall through to save.
                     verifiedRef.current = { key: verifyKey, npm: "@ai-sdk/openai-compatible" };
                     setVerifyFailures([]);
                 } finally {
@@ -734,8 +644,6 @@ export function LlmProviderEditorScreen({
             }
 
             if (credentialEnvNames.length > 1) {
-                // Per-env values. Blank inputs are omitted so the server keeps
-                // whatever is already stored for those env keys.
                 const entries = credentialEnvNames
                     .map((envName) => [envName, (apiKeyValues[envName] ?? "").trim()] as const)
                     .filter(([, value]) => value.length > 0);
@@ -784,7 +692,7 @@ export function LlmProviderEditorScreen({
             }
 
             await reloadProviders();
-            router.push(getLlmProviderRoute(orgSlug, nextProviderId));
+            router.push(providerRoute(nextProviderId));
             router.refresh();
             });
         } catch (nextError) {
@@ -830,9 +738,13 @@ export function LlmProviderEditorScreen({
     const providerEnv = catalogDetail
         ? getProviderEnvNames(catalogDetail.config)
         : [];
+    const runtimeEnvKeys = resolveRuntimeEnvKeys({
+        declaredEnvNames: providerEnv,
+        scoped: source === "models_dev",
+        saved: provider !== null && provider.source === "models_dev",
+        runtimeEnvKeys: provider?.runtimeEnvKeys ?? [],
+    });
 
-    // Credential inputs shared by the standalone Credential section and the
-    // guided custom form (where they render inline, before the endpoint).
     const credentialFields = credentialEnvNames.length > 1 ? (
                     <div className="grid gap-6">
                         <p className="text-[14px] text-gray-500">
@@ -840,14 +752,32 @@ export function LlmProviderEditorScreen({
                             Add a value for each one — values left blank keep
                             what is already saved.
                         </p>
+                        {credentialEnvNames.includes("AZURE_RESOURCE_NAME") ? (
+                            <div className="rounded-[22px] border border-sky-100 bg-sky-50 px-5 py-4 text-[13px] leading-6 text-sky-900">
+                                <p className="font-semibold">Azure resource name</p>
+                                <p className="mt-1 text-sky-800">
+                                    Azure Foundry may show a project URL such as{" "}
+                                    <code className="rounded-sm bg-white/70 px-1.5 py-0.5 font-mono text-[12px]">
+                                        https://yourFoundryResourceName.services.ai.azure.com/api/projects/your-project
+                                    </code>
+                                    . Paste that full URL here and we will save just the
+                                    resource name, for example{" "}
+                                    <code className="rounded-sm bg-white/70 px-1.5 py-0.5 font-mono text-[12px]">
+                                        yourFoundryResourceName
+                                    </code>
+                                    .
+                                </p>
+                            </div>
+                        ) : null}
                         {credentialEnvNames.map((envName) => {
                             const configured =
                                 provider?.configuredEnvKeys.includes(envName) ??
                                 false;
+                            const isAzureResourceName = envName === "AZURE_RESOURCE_NAME";
                             return (
                                 <label key={envName} className="grid gap-3">
                                     <span className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-gray-700">
-                                        <code className="rounded bg-gray-100 px-2 py-0.5 font-mono text-[12px]">
+                                        <code className="rounded-sm bg-gray-100 px-2 py-0.5 font-mono text-[12px]">
                                             {envName}
                                         </code>
                                         {configured ? (
@@ -855,22 +785,37 @@ export function LlmProviderEditorScreen({
                                                 Saved
                                             </span>
                                         ) : null}
-                                    </span>
-                                    <DenInput
-                                        type="password"
-                                        value={apiKeyValues[envName] ?? ""}
-                                        onChange={(event) =>
-                                            setApiKeyValues((current) => ({
-                                                ...current,
-                                                [envName]: event.target.value,
-                                            }))
-                                        }
-                                        placeholder={
-                                            configured
-                                                ? "Leave blank to keep current value"
-                                                : `Paste the ${envName} value`
-                                        }
-                                    />
+                                     </span>
+                                     {isAzureResourceName ? (
+                                        <DenInput
+                                            type="text"
+                                            value={apiKeyValues[envName] ?? ""}
+                                            onChange={(event) =>
+                                                setApiKeyValues((current) => ({
+                                                    ...current,
+                                                    [envName]: normalizeAzureResourceNameInput(event.target.value),
+                                                }))
+                                            }
+                                            placeholder={
+                                                configured
+                                                    ? "Leave blank to keep current value"
+                                                    : "Paste the resource name or Azure Foundry project URL"
+                                            }
+                                        />
+                                    ) : (
+                                        <DenSecretInput
+                                            autoComplete="new-password"
+                                            value={apiKeyValues[envName] ?? ""}
+                                            onChange={(value) =>
+                                                setApiKeyValues((current) => ({
+                                                    ...current,
+                                                    [envName]: value,
+                                                }))
+                                            }
+                                            saved={configured}
+                                            placeholder={`Paste the ${envName} value`}
+                                        />
+                                    )}
                                 </label>
                             );
                         })}
@@ -880,15 +825,12 @@ export function LlmProviderEditorScreen({
                         <span className="text-[14px] font-medium text-gray-700">
                             API key / credential
                         </span>
-                        <DenInput
-                            type="password"
+                        <DenSecretInput
+                            autoComplete="new-password"
                             value={apiKey}
-                            onChange={(event) => setApiKey(event.target.value)}
-                            placeholder={
-                                provider?.hasApiKey
-                                    ? "Leave blank to keep current credential"
-                                    : "Paste the provider credential"
-                            }
+                            onChange={setApiKey}
+                            saved={provider?.hasApiKey === true}
+                            placeholder="Paste the provider credential"
                         />
                     </label>
                 );
@@ -918,8 +860,8 @@ export function LlmProviderEditorScreen({
                 <Link
                     href={
                         provider
-                            ? getLlmProviderRoute(orgSlug, provider.id)
-                            : getLlmProvidersRoute(orgSlug)
+                            ? providerRoute(provider.id)
+                            : listRoute
                     }
                     className="inline-flex items-center gap-2 text-[15px] font-medium text-gray-500 transition hover:text-gray-900"
                 >
@@ -1020,17 +962,19 @@ export function LlmProviderEditorScreen({
                                         <p className="text-[12px] font-semibold uppercase text-gray-400">
                                             Env keys
                                         </p>
-                                        {providerEnv.length > 0 ? (
-                                            <div className="mt-2 flex flex-wrap gap-2">
-                                                {providerEnv.map((envName) => (
-                                                    <span
-                                                        key={envName}
-                                                        className="inline-flex max-w-full break-all rounded-md bg-white px-3 py-1.5 font-mono text-[11px] leading-5 text-gray-700 ring-1 ring-inset ring-gray-200"
-                                                    >
-                                                        {envName}
-                                                    </span>
-                                                ))}
-                                            </div>
+                                        {runtimeEnvKeys.length > 0 ? (
+                                            <>
+                                                <div className="mt-2 flex flex-wrap gap-2">
+                                                    {runtimeEnvKeys.map((envKey) => (
+                                                        <RuntimeEnvKeyChip
+                                                            key={envKey.declared}
+                                                            envKey={envKey}
+                                                            className="inline-flex max-w-full break-all rounded-md bg-white px-3 py-1.5 font-mono text-[11px] leading-5 text-gray-700 ring-1 ring-inset ring-gray-200"
+                                                        />
+                                                    ))}
+                                                </div>
+                                                <RuntimeEnvKeyNote keys={runtimeEnvKeys} />
+                                            </>
                                         ) : (
                                             <p className="mt-2">
                                                 <span className="inline-flex max-w-full rounded-md bg-white px-3 py-1.5 font-mono text-[11px] leading-5 text-gray-700 ring-1 ring-inset ring-gray-200">
@@ -1104,7 +1048,7 @@ export function LlmProviderEditorScreen({
                         <p className="-mt-3 text-[13px] text-gray-500">
                             The OpenAI-compatible endpoint of the provider
                             (usually ends in{" "}
-                            <code className="rounded bg-gray-100 px-1 py-0.5">
+                            <code className="rounded-sm bg-gray-100 px-1 py-0.5">
                                 /v1
                             </code>
                             ).
@@ -1234,6 +1178,7 @@ export function LlmProviderEditorScreen({
                             Custom provider JSON / JSONC
                         </span>
                         <DenTextarea
+                            aria-label="Custom provider JSON / JSONC"
                             value={customConfigText}
                             onChange={(event) =>
                                 setCustomConfigText(event.target.value)
@@ -1243,7 +1188,7 @@ export function LlmProviderEditorScreen({
                         <p className="text-[13px] text-gray-500">
                             Paste a models.dev provider, a single provider block,
                             or a full{" "}
-                            <code className="rounded bg-gray-100 px-1 py-0.5">
+                            <code className="rounded-sm bg-gray-100 px-1 py-0.5">
                                 opencode.jsonc
                             </code>
                             . Model maps are imported automatically.
@@ -1282,8 +1227,6 @@ export function LlmProviderEditorScreen({
                 </div>
             </section>
 
-            {/* The guided custom form collects the credential inline (before
-                the endpoint, so the probe can run as the admin types). */}
             {source === "custom" && customMode === "form" ? null : (
                 <section className="mb-8 rounded-[36px] border border-gray-200 bg-white p-8 shadow-[0_18px_48px_-34px_rgba(15,23,42,0.24)]">
                     <div className="mb-6 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
@@ -1300,6 +1243,23 @@ export function LlmProviderEditorScreen({
                     </div>
 
                     {credentialFields}
+                    {runtimeEnvKeys.some((envKey) => envKey.tag !== null) ? (
+                        <p className="mt-6 text-[13px] leading-6 text-gray-500">
+                            On members&apos; machines and cloud workers this provider reads{" "}
+                            {runtimeEnvKeys.map((envKey, index) => (
+                                <span key={envKey.declared}>
+                                    {index > 0 ? ", " : null}
+                                    <RuntimeEnvKeyChip
+                                        envKey={envKey}
+                                        className="rounded-sm bg-gray-100 px-1.5 py-0.5 font-mono text-[12px]"
+                                    />
+                                </span>
+                            ))}
+                            {runtimeEnvKeys.some((envKey) => envKey.pending)
+                                ? ". The 5-character tag is assigned when the provider is created and stays fixed."
+                                : ", so it never collides with a key someone set themselves or with another provider of the same kind."}
+                        </p>
+                    ) : null}
                 </section>
             )}
 
@@ -1353,68 +1313,13 @@ export function LlmProviderEditorScreen({
                             ) : null}
                         </div>
 
-                        <div className="mt-6">
-                            <DenInput
-                                type="search"
-                                icon={Search}
-                                value={modelQuery}
-                                onChange={(event) =>
-                                    setModelQuery(event.target.value)
-                                }
-                                placeholder="Search models..."
-                            />
-                        </div>
                     </div>
 
-                    {catalogDetail ? (
-                        filteredModels.length ? (
-                            <div className="mt-4">
-                                <div className="overflow-hidden rounded-[16px] border border-gray-200 bg-white divide-y divide-gray-200">
-                                    {filteredModels.map((model) => {
-                                        const selected =
-                                            selectedModelIds.includes(model.id);
-                                        return (
-                                            <DenSelectableRow
-                                                key={model.id}
-                                                selected={selected}
-                                                title={model.name}
-                                                description={model.id}
-                                                onClick={() =>
-                                                    setSelectedModelIds(
-                                                        (current) =>
-                                                            current.includes(
-                                                                model.id,
-                                                            )
-                                                                ? current.filter(
-                                                                      (entry) =>
-                                                                          entry !==
-                                                                          model.id,
-                                                                  )
-                                                                : [
-                                                                      ...current,
-                                                                      model.id,
-                                                                  ],
-                                                    )
-                                                }
-                                            />
-                                        );
-                                    })}
-                                </div>
-                            </div>
-                        ) : (
-                            <div className="mt-4 rounded-[24px] border border-dashed border-gray-200 bg-gray-50 px-5 py-6 text-[15px] text-gray-500">
-                                No models match{" "}
-                                <span className="font-medium text-gray-700">
-                                    &quot;{modelQuery}&quot;
-                                </span>
-                                .
-                            </div>
-                        )
-                    ) : (
-                        <div className="mt-4 rounded-[24px] border border-dashed border-gray-200 bg-gray-50 px-5 py-6 text-[15px] text-gray-500">
-                            Select a provider to browse its models.
-                        </div>
-                    )}
+                    <ProviderModelPicker
+                        models={catalogDetail ? catalogModelOptions : null}
+                        selectedModelIds={selectedModelIds}
+                        onChange={setSelectedModelIds}
+                    />
                 </section>
             ) : null}
 
@@ -1428,168 +1333,21 @@ export function LlmProviderEditorScreen({
                     </p>
                 </div>
 
-                <div className="mt-6">
-                    <DenToggleRow
-                        icon={Users}
-                        testId="llm-provider-all-members"
-                        title={`Everyone in ${orgContext?.organization.name ?? "this organization"}`}
-                        description={`All ${orgContext?.members.length ?? 0} current members — and anyone who joins later — can use these models.`}
-                        checked={allMembers}
-                        onChange={(checked) => setAllMembers(checked)}
-                    />
-                </div>
-
-                {allMembers ? (
-                    <p className="mt-3 text-[13px] text-gray-400">
-                        Turn off “Everyone” to pick specific teams and people.
-                    </p>
-                ) : null}
-
-                <div className={allMembers ? "pointer-events-none select-none opacity-45" : undefined} aria-disabled={allMembers}>
-                <div className="mt-6 grid w-80 grid-cols-2 rounded-xl bg-gray-200 p-1 text-[13px] font-medium text-gray-500">
-                    <button
-                        type="button"
-                        onClick={() => {
-                            setAccessTab("teams");
-                            setAccessQuery("");
-                        }}
-                        className={`inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 transition ${accessTab === "teams" ? "bg-white text-gray-900 shadow-sm" : "hover:text-gray-700"}`}
-                    >
-                        <Users className="h-4 w-4" />
-                        {`Teams (${selectedTeamIds.length})`}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => {
-                            setAccessTab("people");
-                            setAccessQuery("");
-                        }}
-                        className={`inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 transition ${accessTab === "people" ? "bg-white text-gray-900 shadow-sm" : "hover:text-gray-700"}`}
-                    >
-                        <User className="h-4 w-4" />
-                        {`People (${selectedMemberIds.length})`}
-                    </button>
-                </div>
-
-                <div className="mt-6">
-                    <DenInput
-                        type="search"
-                        icon={Search}
-                        value={accessQuery}
-                        onChange={(event) => setAccessQuery(event.target.value)}
-                        placeholder={
-                            accessTab === "teams"
-                                ? "Search teams..."
-                                : "Search people..."
-                        }
-                    />
-                </div>
-
-                {accessTab === "teams" ? (
-                    orgContext?.teams.length ? (
-                        filteredTeams.length ? (
-                            <div className="mt-4 overflow-hidden rounded-[16px] border border-gray-200 bg-white divide-y divide-gray-200">
-                                {filteredTeams.map((team) => {
-                                    const selected = selectedTeamIds.includes(team.id);
-                                    return (
-                                        <DenSelectableRow
-                                            key={team.id}
-                                            selected={selected}
-                                            leading={
-                                                <Users className="h-4 w-4 text-gray-400" />
-                                            }
-                                            title={team.name}
-                                            description={`${team.memberIds.length} ${team.memberIds.length === 1 ? "member" : "members"}`}
-                                            onClick={() =>
-                                                setSelectedTeamIds((current) =>
-                                                    current.includes(team.id)
-                                                        ? current.filter(
-                                                              (entry) =>
-                                                                  entry !== team.id,
-                                                          )
-                                                        : [...current, team.id],
-                                                )
-                                            }
-                                        />
-                                    );
-                                })}
-                            </div>
-                        ) : (
-                            <div className="mt-4 rounded-[24px] border border-dashed border-gray-200 bg-gray-50 px-5 py-6 text-[15px] text-gray-500">
-                                No teams match{" "}
-                                <span className="font-medium text-gray-700">
-                                    &quot;{accessQuery}&quot;
-                                </span>
-                                .
-                            </div>
-                        )
-                    ) : (
-                        <div className="mt-4 rounded-[24px] border border-dashed border-gray-200 bg-gray-50 px-5 py-6 text-[15px] text-gray-500">
-                            Create teams from the Members page before assigning team
-                            access.
-                        </div>
-                    )
-                ) : orgContext?.members.length ? (
-                    filteredMembers.length ? (
-                        <div className="mt-4 overflow-hidden rounded-[16px] border border-gray-200 bg-white divide-y divide-gray-200">
-                            {filteredMembers.map((member) => {
-                                const selected = selectedMemberIds.includes(
-                                    member.id,
-                                );
-                                const locked = lockedMemberId === member.id;
-                                return (
-                                    <DenSelectableRow
-                                        key={member.id}
-                                        disabled={locked}
-                                        selected={selected}
-                                        leading={
-                                            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0f172a] text-[11px] font-semibold uppercase text-white">
-                                                {member.user.name
-                                                    .split(" ")
-                                                    .map((part) => part[0])
-                                                    .join("")
-                                                    .slice(0, 2)}
-                                            </div>
-                                        }
-                                        descriptionBelow
-                                        title={member.user.name}
-                                        description={member.user.email}
-                                        aside={
-                                            locked ? (
-                                                <span className="rounded-full bg-gray-100 px-2.5 py-1 text-[11px] font-medium text-gray-500">
-                                                    Locked
-                                                </span>
-                                            ) : undefined
-                                        }
-                                        onClick={() =>
-                                            setSelectedMemberIds((current) =>
-                                                current.includes(member.id)
-                                                    ? current.filter(
-                                                          (entry) =>
-                                                              entry !== member.id,
-                                                      )
-                                                    : [...current, member.id],
-                                            )
-                                        }
-                                    />
-                                );
-                            })}
-                        </div>
-                    ) : (
-                        <div className="mt-4 rounded-[24px] border border-dashed border-gray-200 bg-gray-50 px-5 py-6 text-[15px] text-gray-500">
-                            No people match{" "}
-                            <span className="font-medium text-gray-700">
-                                &quot;{accessQuery}&quot;
-                            </span>
-                            .
-                        </div>
-                    )
-                ) : (
-                    <div className="mt-4 rounded-[24px] border border-dashed border-gray-200 bg-gray-50 px-5 py-6 text-[15px] text-gray-500">
-                        No people are available to assign yet.
-                    </div>
-                )}
-                </div>
+                <ProviderAccessPicker
+                    orgContext={orgContext}
+                    value={{
+                        allMembers,
+                        memberIds: selectedMemberIds,
+                        teamIds: selectedTeamIds,
+                    }}
+                    onChange={(next) => {
+                        setAllMembers(next.allMembers);
+                        setSelectedMemberIds(next.memberIds);
+                        setSelectedTeamIds(next.teamIds);
+                    }}
+                    lockedMemberId={lockedMemberId}
+                    testIdPrefix="llm-provider"
+                />
             </section>
 
             <DenStickyActionBar
@@ -1624,8 +1382,8 @@ export function LlmProviderEditorScreen({
                 <Link
                     href={
                         provider
-                            ? getLlmProviderRoute(orgSlug, provider.id)
-                            : getLlmProvidersRoute(orgSlug)
+                            ? providerRoute(provider.id)
+                            : listRoute
                     }
                     className="px-2 text-[13px] font-medium text-gray-500 transition hover:text-gray-900"
                 >

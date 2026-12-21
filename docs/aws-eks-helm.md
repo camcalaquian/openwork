@@ -10,11 +10,16 @@ simplest customer deployment, use EKS Auto Mode and Kubernetes
 the chart. Use an Ingress/ALB path later when you need one shared ALB, advanced
 HTTP routing, WAF rules, or an existing ingress platform.
 
+The chart also supports opt-in `gateway.networking.k8s.io/v1` `HTTPRoute`
+resources for clusters with a Gateway API controller. See
+[How to expose OpenWork EE with Envoy Gateway](kubernetes-gateway-api-envoy.md)
+for a separate HTTPS routing option and a staging checklist.
+
 ## What this deploys
 
 - Den API on port `8788`
 - Den Web on port `3005`
-- optional inference service, disabled by default
+- optional OpenWork Gateway service, disabled by default (`inference.enabled`)
 - one RDS MySQL database
 - one single-org OpenWork deployment
 - two public AWS Network Load Balancers by default: one for web and one for API
@@ -70,20 +75,39 @@ aws sts get-caller-identity
 aws configure get region
 ```
 
-Install Helm and `eksctl` if they are missing:
+Install pinned Helm and `eksctl` releases if they are missing. Verify each
+archive against the checksum published for that exact release before installing
+the binary:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+HELM_VERSION=v3.18.4
+HELM_ARCHIVE="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+curl -fsSL "https://get.helm.sh/${HELM_ARCHIVE}" -o "/tmp/${HELM_ARCHIVE}"
+printf '%s  %s\n' \
+  'f8180838c23d7c7d797b208861fecb591d9ce1690d8704ed1e4cb8e2add966c1' \
+  "/tmp/${HELM_ARCHIVE}" | sha256sum --check --strict
+tar -xzf "/tmp/${HELM_ARCHIVE}" -C /tmp
+sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
 
-curl -fsSL "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_Linux_amd64.tar.gz" \
-  -o /tmp/eksctl.tar.gz
-tar -xzf /tmp/eksctl.tar.gz -C /tmp
-sudo mv /tmp/eksctl /usr/local/bin/eksctl
+EKSCTL_VERSION=v0.195.0
+EKSCTL_ARCHIVE=eksctl_Linux_amd64.tar.gz
+curl -fsSL \
+  "https://github.com/eksctl-io/eksctl/releases/download/${EKSCTL_VERSION}/${EKSCTL_ARCHIVE}" \
+  -o "/tmp/${EKSCTL_ARCHIVE}"
+printf '%s  %s\n' \
+  '1cc86fd94da2378687f4db7c537da3c7316f2dca1347a4223a2ed86ad94dd818' \
+  "/tmp/${EKSCTL_ARCHIVE}" | sha256sum --check --strict
+tar -xzf "/tmp/${EKSCTL_ARCHIVE}" -C /tmp
+sudo install -m 0755 /tmp/eksctl /usr/local/bin/eksctl
 
 helm version
 eksctl version
 kubectl version --client
 ```
+
+The checksums above are the official Linux AMD64 values for Helm `v3.18.4` and
+`eksctl` `v0.195.0`. When updating either pin, replace its checksum from the
+corresponding official release rather than changing the version alone.
 
 ## 1. Create the EKS cluster
 
@@ -215,7 +239,23 @@ Use the first value for `secret.values.betterAuthSecret` and the second for
 `secret.values.denDbEncryptionKey`. Do not reuse either value across
 environments.
 
-To send transactional email, configure SMTP in the same values file:
+To send transactional email through Amazon SES with an IAM role and no mail
+password, set the transport and the sender:
+
+```yaml
+secret:
+  values:
+    emailFrom: "OpenWork <no-reply@example.com>"
+    emailUrl: "ses://us-east-1"
+```
+
+Associate an IAM role with the namespace's `default` service account (EKS Pod
+Identity or IRSA) that allows `ses:SendEmail` and `ses:SendRawEmail` on the
+sender's SES identity, and `ses:GetAccount` and `ses:GetEmailIdentity` for the
+Services page check. The chart README's "Transactional Email" section has the
+policy and the other `emailUrl` forms.
+
+Or configure SMTP in the same values file:
 
 ```yaml
 secret:
@@ -253,7 +293,7 @@ helm template openwork-ee oci://ghcr.io/different-ai/charts/openwork-ee \
   --namespace openwork-ee \
   -f values.aws.yaml > /tmp/openwork-rendered.yaml
 
-grep -E 'DATABASE_URL|BETTER_AUTH_URL|DEN_API_PUBLIC_URL|DEN_WEB_PUBLIC_ORIGIN|EMAIL_FROM|SMTP_HOST|SMTP_PORT|SMTP_SECURE' /tmp/openwork-rendered.yaml
+grep -E 'DATABASE_URL|DEN_BASE_URL|DEN_WEB_PUBLIC_ORIGIN|EMAIL_FROM|SMTP_HOST|SMTP_PORT|SMTP_SECURE' /tmp/openwork-rendered.yaml
 ```
 
 Redact secrets before sharing rendered manifests or terminal output.
@@ -391,7 +431,7 @@ temporarily update the corresponding `config.public.*` origins in
 `values.aws.yaml`, then run `helm upgrade` again. Do not leave production
 deployments on raw load balancer hostnames.
 
-The current chart rolls the Den API, Den Web, and inference pods automatically
+The current chart rolls the Den API, Den Web, and Gateway pods automatically
 when ConfigMap or Secret content changes. On older chart versions, manually
 restart the deployments after changing public origin values:
 
@@ -442,12 +482,24 @@ config:
     requireEmailVerification: "false"
   public:
     bootstrapAdminEmails: "admin@acme.com"
+secret:
+  values:
+    initialAdminBootstrapCode: "REPLACE_BOOTSTRAP_CODE"
 ```
 
-Open `https://openwork.example.com` and sign up with the owner email. OpenWork
-creates the singleton organization and makes that user the owner. Later users
-join the same organization. If `ownerEmails` is blank, the first user to reach
-the deployment can claim ownership, which is not recommended for production.
+For releases that include initial-administrator bootstrap, inject the
+release-documented one-time setup secret through the Kubernetes Secret referenced
+by `secret.existingSecret`. Do not store the code in the values file or a
+ConfigMap. Then open `https://openwork.example.com/setup`, enter the configured
+owner email and one-time operator code, and create the first account. OpenWork
+creates the singleton organization, grants owner and configured platform-admin
+access, and signs the administrator in. Public signup remains disabled. After
+the first user exists, the setup code cannot bootstrap another account.
+
+`ownerEmails` and `bootstrapAdminEmails` authorize roles; neither setting creates
+an account or password. There is no default administrator password. Chart
+versions without `/setup` do not support private initial-administrator bootstrap
+and must be upgraded before following this step.
 
 ## 9. Configure SSO with a test IdP
 
@@ -465,7 +517,8 @@ Configure the IdP application with these callback URLs:
 https://openwork.example.com/api/auth/sso/callback/openwork-sso-<org-id>
 ```
 
-In OpenWork, sign in as the owner, open the organization SSO settings, and enter
+In OpenWork, sign in as the owner, open **Settings → Auth & Security → Single sign-on (SSO)**
+(older versions: **Settings → SSO**), and enter
 the IdP issuer/client details. After saving, the organization sign-in path is:
 
 ```text

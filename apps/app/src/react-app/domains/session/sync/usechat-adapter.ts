@@ -1,115 +1,35 @@
 /** @jsxImportSource react */
 import type { UIMessage } from "ai";
-import type { FilePart, Part, ToolPart } from "@opencode-ai/sdk/v2/client";
+import { replyModelFromInfo, replyStoppedFromInfo } from "./reply-model";
+import { readGatewayUsageScope } from "@/app/lib/gateway-usage-scope";
+import type { FilePart, Part, TextPart, ToolPart } from "@opencode-ai/sdk/v2/client";
 
 import type { OpenworkSessionSnapshot } from "../../../../app/lib/openwork-server";
-import { safeStringify } from "../../../../app/utils";
 import { SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX } from "../../../../app/types";
 import {
   parseDynamicToolUIPart,
   parseStructuredOutputUIPart,
+  withToolAttachmentOwner,
+  reasoningTime,
   STRUCTURED_OUTPUT_TOOL,
 } from "./parse-tool-parts";
-
-function recordValue(value: unknown, key: string) {
-  if (!value || typeof value !== "object") return undefined;
-  return (value as Record<string, unknown>)[key];
-}
-
-function firstStringValue(records: unknown[], keys: string[]) {
-  for (const record of records) {
-    for (const key of keys) {
-      const value = recordValue(record, key);
-      if (typeof value === "string" && value.trim()) return value.trim();
-    }
-  }
-  return null;
-}
-
-function firstNumberValue(records: unknown[], keys: string[]) {
-  for (const record of records) {
-    for (const key of keys) {
-      const value = recordValue(record, key);
-      if (typeof value === "number" && Number.isFinite(value)) return value;
-    }
-  }
-  return null;
-}
-
-function defaultErrorMessage(name: string | null, fallback: string) {
-  if (name === "ProviderAuthError") return "Provider authentication failed";
-  if (name === "MessageOutputLengthError") return "The model reached its output limit before finishing";
-  if (name === "StructuredOutputError") return "The model could not produce valid structured output";
-  if (name === "ContextOverflowError") return "The conversation is too large for the model context window";
-  if (name === "MessageAbortedError") return "The message was interrupted";
-  return fallback;
-}
-
-/**
- * Unsupported file parts live in server-side session history, so the same
- * provider error replays on every later prompt. Tell the user how to escape.
- */
-function withAttachmentRecoveryHint(text: string) {
-  if (!text.includes("file part media type") || !text.includes("not supported")) return text;
-  return `${text}\nAn attached file in this conversation uses a format the model can't read. Revert the conversation to before the attachment was sent, or start a new session.`;
-}
-
-/**
- * OpenCode Codex/ChatGPT OAuth refresh failures surface as a raw engine string.
- * Narrowly rewrite the 401 case so users reconnect OpenAI — not OpenWork Cloud.
- */
-function withOpenAiTokenRefreshHint(text: string) {
-  if (!/Token refresh failed:\s*401/i.test(text)) return text;
-  return "OpenAI couldn’t renew the ChatGPT sign-in for this worker. Retry once. If it happens again, reconnect OpenAI under Connect providers → OpenAI → ChatGPT Pro/Plus.";
-}
-
-function withSessionErrorHints(text: string) {
-  return withOpenAiTokenRefreshHint(withAttachmentRecoveryHint(text));
-}
-
-export function describeOpencodeSessionError(error: unknown, fallback = "Session failed") {
-  if (error instanceof Error) return withSessionErrorHints(error.message || fallback);
-  if (typeof error === "string") return withSessionErrorHints(error.trim() || fallback);
-  if (!error || typeof error !== "object") return fallback;
-
-  const data = recordValue(error, "data");
-  const cause = recordValue(error, "cause");
-  const causeData = recordValue(cause, "data");
-  const records = [error, data, cause, causeData].filter(Boolean);
-  const name = firstStringValue(records, ["name", "type"]);
-  const message = firstStringValue(records, ["message", "detail", "reason", "error"]);
-  const status = firstNumberValue(records, ["statusCode", "status"]);
-  const provider = firstStringValue(records, ["providerID", "providerId", "provider"]);
-  const code = firstStringValue(records, ["code", "errorCode"]);
-  const retries = firstNumberValue(records, ["retries", "retryCount"]);
-  const responseBody = firstStringValue(records, ["responseBody", "body", "response"]);
-
-  const lines = [message ?? defaultErrorMessage(name, fallback)];
-  if (status && !lines[0]?.includes(String(status))) lines.push(`Status: ${status}`);
-  if (provider && !lines[0]?.includes(provider)) lines.push(`Provider: ${provider}`);
-  if (code) lines.push(`Code: ${code}`);
-  if (retries !== null) lines.push(`Retries: ${retries}`);
-  if (responseBody && responseBody !== message) lines.push(`Response: ${responseBody}`);
-  if (lines.some((line) => line !== fallback)) return withSessionErrorHints(lines.join("\n"));
-
-  const serialized = safeStringify(error);
-  return serialized && serialized !== "{}" ? serialized : fallback;
-}
+import { readComposerPill } from "../surface/composer/composer-pills";
+import { BACKGROUND_SHELL_NOTICE_KEY, readBackgroundShellNotice } from "../../../../app/lib/background-shell-tasks";
+import { SUBAGENT_NOTICE_KEY, readSubagentNotice } from "../../../../app/lib/subagent-notices";
+import {
+  presentOpencodeSessionError,
+  type OpencodeSessionErrorPresentation,
+} from "./session-error";
 
 function sessionErrorMessageId(turnKey: string) {
   return `${SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX}${turnKey}`;
 }
 
-/**
- * Build the synthetic chat message that surfaces a session error.
- *
- * The error is keyed to the *turn* that failed (`turnKey`), not the session.
- * Both the live `session.error` event and the snapshot reload derive the same
- * `turnKey` from the errored assistant message id, so they reconcile to one
- * message instead of duplicating — while a brand new error on a later turn
- * still produces its own message instead of overwriting the previous one.
- */
-export function createSessionErrorUIMessage(turnKey: string, text: string, options?: { created?: number }): UIMessage {
+export function createSessionErrorUIMessage(
+  turnKey: string,
+  presentation: OpencodeSessionErrorPresentation,
+  options?: { created?: number },
+): UIMessage {
   const id = sessionErrorMessageId(turnKey);
   const created = options?.created;
   return {
@@ -118,9 +38,9 @@ export function createSessionErrorUIMessage(turnKey: string, text: string, optio
     ...(typeof created === "number" ? { metadata: { opencode: { created } } } : {}),
     parts: [{
       type: "text",
-      text,
+      text: presentation.title,
       state: "done",
-      providerMetadata: { opencode: { partId: `${id}:text` } },
+      providerMetadata: { opencode: { partId: `${id}:text`, sessionError: presentation } },
     }],
   };
 }
@@ -192,39 +112,98 @@ function mapSnapshotToolParts(part: ToolPart): UIMessage["parts"] {
   if (!mapped) return [];
 
   if (part.state.status === "completed" && part.state.attachments) {
-    return [mapped, ...part.state.attachments.flatMap(mapFileParts)];
+    return [mapped, ...withToolAttachmentOwner(part.state.attachments.flatMap(mapFileParts), part.callID)];
   }
 
   return [mapped];
 }
 
-export function snapshotToUIMessages(snapshot: OpenworkSessionSnapshot): UIMessage[] {
-  return snapshot.messages.flatMap((message) => {
+export function attachmentNoteToUIParts(part: TextPart): UIMessage["parts"] {
+  if (!part.synthetic || part.ignored) return [];
+  const attachments = part.metadata?.openworkAttachments;
+  if (!Array.isArray(attachments)) return [];
+  return attachments.flatMap<UIMessage["parts"][number]>((attachment: unknown, index) => {
+    if (!attachment || typeof attachment !== "object"
+      || !("filename" in attachment) || typeof attachment.filename !== "string"
+      || !("mime" in attachment) || typeof attachment.mime !== "string"
+      || !("url" in attachment) || typeof attachment.url !== "string"
+      || !attachment.url.startsWith("file://")) return [];
+    const bytes = "bytes" in attachment && typeof attachment.bytes === "number" ? attachment.bytes : undefined;
+    return [{
+      type: "file",
+      filename: attachment.filename,
+      mediaType: attachment.mime,
+      url: attachment.url,
+      providerMetadata: { opencode: { partId: `${part.id}:attachment:${index}`, ...(bytes === undefined ? {} : { bytes }) } },
+    }];
+  });
+}
+
+export function textPartToUIPart(part: TextPart): UIMessage["parts"][number] | null {
+  if (part.synthetic || part.ignored) return null;
+  const composerToken = part.metadata?.openworkComposerToken;
+  const composerPill = readComposerPill(part.metadata?.openworkComposerPill);
+  const backgroundShell = readBackgroundShellNotice(part.metadata?.[BACKGROUND_SHELL_NOTICE_KEY]);
+  const subagentNotice = readSubagentNotice(part.metadata?.[SUBAGENT_NOTICE_KEY]);
+  return {
+    type: "text",
+    text: part.text,
+    state: "done",
+    providerMetadata: { opencode: {
+      partId: part.id,
+      ...(typeof composerToken === "string" ? { composerToken } : {}),
+      ...(composerPill ? { composerPill } : {}),
+      ...(backgroundShell ? { backgroundShell } : {}),
+      ...(subagentNotice ? { subagentNotice } : {}),
+      ...(part.metadata?.openworkPastedText === true ? { pastedText: true } : {}),
+      ...(typeof part.metadata?.openworkFileMention === "string" ? { fileMention: part.metadata.openworkFileMention } : {}),
+    } },
+  };
+}
+
+type SnapshotMessages = OpenworkSessionSnapshot["messages"];
+type SnapshotProjection = { messages: UIMessage[]; scopeGeneration?: number };
+const snapshotMessagesCache = new WeakMap<SnapshotMessages, SnapshotProjection>();
+const snapshotMessageCache = new WeakMap<SnapshotMessages[number], SnapshotProjection>();
+
+export function snapshotToUIMessages(snapshot: Pick<OpenworkSessionSnapshot, "messages">): UIMessage[] {
+  let scopeGeneration: number | undefined;
+  const generation = () => scopeGeneration ??= readGatewayUsageScope().generation;
+  const cached = snapshotMessagesCache.get(snapshot.messages);
+  if (cached && (cached.scopeGeneration === undefined || cached.scopeGeneration === generation())) return cached.messages;
+  let includesError = false;
+  const messages = snapshot.messages.flatMap((message) => {
+    const cachedMessage = snapshotMessageCache.get(message);
+    if (cachedMessage && (cachedMessage.scopeGeneration === undefined || cachedMessage.scopeGeneration === generation())) {
+      includesError ||= cachedMessage.scopeGeneration !== undefined;
+      return cachedMessage.messages;
+    }
     const created = message.info.time?.created;
     const time = message.info.time;
     const completed = time && "completed" in time ? time.completed : undefined;
+    const parentID = "parentID" in message.info ? message.info.parentID : undefined;
+    const replyModel = replyModelFromInfo(message.info);
     const uiMessage = {
       id: message.info.id,
       role: message.info.role,
-      ...(typeof created === "number"
-        ? { metadata: { opencode: { created, ...(typeof completed === "number" ? { completed } : {}) } } }
-        : {}),
+      metadata: { opencode: {
+        ...(typeof created === "number" ? { created } : {}),
+        ...(typeof completed === "number" ? { completed } : {}),
+        ...(typeof parentID === "string" ? { parentID } : {}),
+        ...(replyModel ? { replyModel } : {}),
+        ...(replyStoppedFromInfo(message.info) ? { stopped: true } : {}),
+      } },
       parts: message.parts.flatMap<UIMessage["parts"][number]>((part) => {
         if (part.type === "text") {
-          if (part.synthetic || part.ignored) return [];
-          return [{
-            type: "text",
-            text: getTextPartValue(part),
-            state: "done" as const,
-            providerMetadata: { opencode: { partId: part.id } },
-          }];
+          const mapped = textPartToUIPart(part);
+          return mapped ? [mapped] : attachmentNoteToUIParts(part);
         }
         if (part.type === "reasoning") {
           return [{
             type: "reasoning",
             text: getTextPartValue(part),
             state: "done" as const,
-            providerMetadata: { opencode: { partId: part.id } },
+            providerMetadata: { opencode: { partId: part.id, ...reasoningTime(part) } },
           }];
         }
         if (part.type === "file") {
@@ -238,7 +217,7 @@ export function snapshotToUIMessages(snapshot: OpenworkSessionSnapshot): UIMessa
             type: "text",
             text: part.name ? `@${part.name}` : "@agent",
             state: "done",
-            providerMetadata: { opencode: { partId: part.id } },
+            providerMetadata: { opencode: { partId: part.id, ...(part.name ? { agentMention: part.name } : {}) } },
           }];
         }
         if (part.type === "step-start") {
@@ -248,16 +227,16 @@ export function snapshotToUIMessages(snapshot: OpenworkSessionSnapshot): UIMessa
       }),
     };
 
-    // Surface a failed turn as its own synthetic error message keyed by the
-    // errored assistant message id. The live `session.error` event keys its
-    // message off the latest assistant turn the same way, so the two
-    // reconcile to one message instead of duplicating — while a later turn's
-    // error still gets its own message. An empty assistant carcass for the
-    // errored turn is dropped so the error reads as that turn's outcome.
     const error = message.info.role === "assistant" && "error" in message.info ? message.info.error : undefined;
-    if (!error) return [uiMessage];
-
-    const errorMessage = createSessionErrorUIMessage(message.info.id, describeOpencodeSessionError(error), { created });
-    return uiMessage.parts.length > 0 ? [uiMessage, errorMessage] : [errorMessage];
+    let result: UIMessage[] = [uiMessage];
+    if (error) {
+      includesError = true;
+      const errorMessage = createSessionErrorUIMessage(message.info.id, presentOpencodeSessionError(error, undefined, replyModel), { created });
+      result = uiMessage.parts.length > 0 ? [uiMessage, errorMessage] : [errorMessage];
+    }
+    snapshotMessageCache.set(message, { messages: result, ...(error ? { scopeGeneration: generation() } : {}) });
+    return result;
   });
+  snapshotMessagesCache.set(snapshot.messages, { messages, ...(includesError ? { scopeGeneration: generation() } : {}) });
+  return messages;
 }

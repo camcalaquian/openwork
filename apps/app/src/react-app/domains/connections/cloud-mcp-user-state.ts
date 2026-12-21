@@ -1,8 +1,11 @@
 import { CLOUD_MCP_SYNC_MARKER_STORAGE_KEY } from "../../../app/lib/den";
-
-/** Durable, scoped records for the auto-managed OpenWork Cloud MCP. */
+import { CONNECT_DIRECT_MCP_SERVER_NAME_PREFIX } from "../../kernel/connector-tool-identity";
 
 export const CLOUD_MCP_SERVER_NAME = "openwork-cloud";
+
+export function isConnectDirectMcpServerName(name: string): boolean {
+  return name.startsWith(CONNECT_DIRECT_MCP_SERVER_NAME_PREFIX);
+}
 
 const CLOUD_MCP_USER_STATE_KEY = "openwork.den.mcp.cloudControlUserState";
 const CLOUD_MCP_UNHEALTHY_REMINT_ATTEMPT_KEY = "openwork.den.mcp.unhealthyRemintAttempt";
@@ -23,6 +26,7 @@ export type CloudMcpUnhealthyRemintAttempt = CloudMcpScope & {
 };
 export type CloudMcpSyncMarker = CloudMcpScope & {
   expiresAt: string;
+  lastRealProbeAt?: number;
 };
 export type CloudMcpSyncMarkerScope = CloudMcpScope;
 
@@ -30,10 +34,6 @@ type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 let storageOverrideForTest: StorageLike | null = null;
 
-/**
- * Bun on Linux exposes a readonly `globalThis.window`, so tests cannot stub
- * the global. Inject a storage instead (pass null to restore the default).
- */
 export function __setCloudMcpUserStateStorageForTest(storage: StorageLike | null) {
   storageOverrideForTest = storage;
 }
@@ -117,7 +117,6 @@ function readCloudMcpUserStateEntries(): { entries: CloudMcpUserStateEntry[]; le
       legacyState: null,
     };
   } catch {
-    // Storage unavailable or corrupt — treat as no recorded intent.
   }
   return { entries: [], legacyState: null };
 }
@@ -137,8 +136,6 @@ export function readCloudMcpUserState(scope: CloudMcpScope): CloudMcpUserState |
   if (entry) return entry.state;
 
   if (legacyState) {
-    // One-time compatibility: old builds stored a single global intent. Move it
-    // to the currently active scope so it does not suppress other workspaces.
     writeCloudMcpUserState(legacyState, normalized);
     return legacyState;
   }
@@ -155,7 +152,6 @@ export function writeCloudMcpUserState(state: CloudMcpUserState, scope: CloudMcp
     );
     writeCloudMcpUserStateEntries([...entries, { ...normalized, state, updatedAt: Date.now() }]);
   } catch {
-    // Storage unavailable — the enabled-flag guard in reconciliation still applies.
   }
 }
 
@@ -169,7 +165,6 @@ export function clearCloudMcpUserState(scope: CloudMcpScope) {
     if (entries.length) writeCloudMcpUserStateEntries(entries);
     else getStorage()?.removeItem(CLOUD_MCP_USER_STATE_KEY);
   } catch {
-    // ignore
   }
 }
 
@@ -204,7 +199,6 @@ function readCloudMcpUnhealthyRemintAttempts(): { entries: CloudMcpUnhealthyRemi
       legacyOrgId: null,
     };
   } catch {
-    // Corrupt marker or storage unavailable — treat as no recorded attempt.
   }
   return { entries: [], legacyOrgId: null };
 }
@@ -216,7 +210,6 @@ function writeCloudMcpUnhealthyRemintAttempts(entries: CloudMcpUnhealthyRemintAt
   );
 }
 
-/** One re-mint attempt per unhealthy Cloud MCP episode, scoped to this exact workspace/org/server/deployment. */
 export function readCloudMcpUnhealthyRemintAttempt(scope: CloudMcpScope): CloudMcpUnhealthyRemintAttempt | null {
   const normalized = normalizeCloudMcpScope(scope);
   if (!normalized) return null;
@@ -240,7 +233,6 @@ export function writeCloudMcpUnhealthyRemintAttempt(marker: CloudMcpUnhealthyRem
     );
     writeCloudMcpUnhealthyRemintAttempts([...entries, { ...normalized, attemptedAt: marker.attemptedAt }]);
   } catch {
-    // Storage unavailable — in-memory guards still suppress same-operation retries.
   }
 }
 
@@ -254,7 +246,6 @@ export function clearCloudMcpUnhealthyRemintAttempt(scope: CloudMcpScope) {
     if (entries.length) writeCloudMcpUnhealthyRemintAttempts(entries);
     else getStorage()?.removeItem(CLOUD_MCP_UNHEALTHY_REMINT_ATTEMPT_KEY);
   } catch {
-    // ignore
   }
 }
 
@@ -267,7 +258,10 @@ function parseCloudMcpSyncMarker(value: unknown): CloudMcpSyncMarker | null {
   const expiresAt = typeof value.expiresAt === "string" ? value.expiresAt : "";
   const scope = normalizeCloudMcpScope({ denBaseUrl, serverBaseUrl, orgId, workspaceId });
   if (!scope || !expiresAt) return null;
-  return { ...scope, expiresAt };
+  const lastRealProbeAt = typeof value.lastRealProbeAt === "number" && Number.isFinite(value.lastRealProbeAt)
+    ? value.lastRealProbeAt
+    : undefined;
+  return { ...scope, expiresAt, ...(lastRealProbeAt !== undefined ? { lastRealProbeAt } : {}) };
 }
 
 function readCloudMcpSyncMarkers(): CloudMcpSyncMarker[] {
@@ -285,7 +279,6 @@ function readCloudMcpSyncMarkers(): CloudMcpSyncMarker[] {
       return marker ? [marker] : [];
     });
   } catch {
-    // Corrupt or legacy marker — force one safe re-sync.
   }
   return [];
 }
@@ -300,8 +293,17 @@ export function writeCloudMcpSyncMarker(marker: CloudMcpSyncMarker) {
   try {
     const normalized = normalizeCloudMcpScope(marker);
     if (!normalized) return;
-    const normalizedMarker = { ...normalized, expiresAt: marker.expiresAt };
-    const markers = readCloudMcpSyncMarkers().filter(
+    const allMarkers = readCloudMcpSyncMarkers();
+    const existing = allMarkers.find((entry) => cloudMcpScopeEquals(entry, normalized));
+    const lastRealProbeAt = marker.lastRealProbeAt !== undefined && Number.isFinite(marker.lastRealProbeAt)
+      ? marker.lastRealProbeAt
+      : existing?.lastRealProbeAt;
+    const normalizedMarker: CloudMcpSyncMarker = {
+      ...normalized,
+      expiresAt: marker.expiresAt,
+      ...(lastRealProbeAt !== undefined ? { lastRealProbeAt } : {}),
+    };
+    const markers = allMarkers.filter(
       (entry) => !cloudMcpScopeEquals(entry, normalized),
     );
     getStorage()?.setItem(
@@ -309,7 +311,6 @@ export function writeCloudMcpSyncMarker(marker: CloudMcpSyncMarker) {
       JSON.stringify({ version: 1, markers: [...markers, normalizedMarker] }),
     );
   } catch {
-    // Storage unavailable — reconciliation will simply run again later.
   }
 }
 
@@ -324,7 +325,6 @@ export function clearCloudMcpSyncMarker(scope: CloudMcpSyncMarkerScope) {
       getStorage()?.removeItem(CLOUD_MCP_SYNC_MARKER_STORAGE_KEY);
     }
   } catch {
-    // ignore
   }
 }
 
@@ -333,10 +333,6 @@ export function clearCloudMcpScopedMetadata(scope: CloudMcpScope) {
   clearCloudMcpUnhealthyRemintAttempt(scope);
 }
 
-/**
- * Pure marker-freshness check for the cloud MCP sync marker. Extracted so
- * the margin arithmetic is unit-testable.
- */
 export function isCloudMcpSyncMarkerFresh(input: {
   expiresAt: string;
   now: number;

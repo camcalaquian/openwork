@@ -3,7 +3,7 @@ import { SiteFooter } from "../../components/site-footer";
 import { SiteNav } from "../../components/site-nav";
 import { StructuredData } from "../../components/structured-data";
 import { getGithubData } from "../../lib/github";
-import { baseOpenGraph } from "../../lib/seo";
+import { baseOpenGraph, withSocialMetadata } from "../../lib/seo";
 
 const pricingSchema = {
   "@context": "https://schema.org",
@@ -15,16 +15,17 @@ const pricingSchema = {
   offers: [
     {
       "@type": "Offer",
-      name: "Solo",
+      name: "Free",
       price: "0",
       priceCurrency: "USD",
       url: "https://app.openworklabs.com?mode=sign-up",
       availability: "https://schema.org/InStock",
-      description: "Free forever. Open source desktop app with bring-your-own-keys."
+      description:
+        "Free plan on OpenWork Cloud, limited to 5 users. Open source desktop app with bring-your-own-keys; self-host the full platform free for organizations up to 5 users."
     },
     {
       "@type": "Offer",
-      name: "Team Starter",
+      name: "Team",
       price: "10",
       priceCurrency: "USD",
       url: "https://app.openworklabs.com/dashboard/billing",
@@ -33,25 +34,34 @@ const pricingSchema = {
         "@type": "UnitPriceSpecification",
         price: "10",
         priceCurrency: "USD",
-        unitText: "seat per month"
+        unitText: "user per month"
       },
       description:
-        "First 5 seats free, then $10 per seat per month. API access, Extension Marketplace, distributed keys."
+        "$10 per user per month, unlimited users. SSO/SAML, Extension Marketplace, distributed keys, cloud automations, basic analytics, standard support included."
     },
     {
       "@type": "Offer",
       name: "Enterprise",
-      url: "https://openworklabs.com/enterprise",
+      price: "25",
+      priceCurrency: "USD",
+      url: "https://app.openworklabs.com/dashboard/billing?plan=enterprise",
+      availability: "https://schema.org/InStock",
+      priceSpecification: {
+        "@type": "UnitPriceSpecification",
+        price: "25",
+        priceCurrency: "USD",
+        unitText: "user per month"
+      },
       description:
-        "Custom pricing. SSO/SAML and SCIM, bring your own inference, desktop policies and version controls, managed deployment, custom skill development, MCP consulting, and custom commercial terms."
+        "$25 per user per month by card. Everything in Team plus SCIM, desktop policies, usage analytics, audit log and white-labeling. Annual contracts available."
     }
   ]
 };
 
-export const metadata = {
-  title: "OpenWork Pricing — Free desktop, $10/seat teams, enterprise",
+export const metadata = withSocialMetadata({
+  title: "OpenWork Pricing — Free for up to 5 users, Team $10 and Enterprise $25 per user",
   description:
-    "OpenWork is free forever for solo use with bring-your-own-keys. Teams get their first 5 seats free, then $10 per seat per month, plus custom enterprise plans with SSO and bring-your-own inference.",
+    "OpenWork Cloud Free plan for up to 5 users; Team is $10 per user/month with SSO; self-hosting is free for organizations up to 5 users. Enterprise is $25 per user/month and adds SCIM, desktop policies and audit logs, by card or on an annual contract.",
   alternates: {
     canonical: "/pricing"
   },
@@ -59,7 +69,7 @@ export const metadata = {
     ...baseOpenGraph,
     url: "https://openworklabs.com/pricing"
   }
-};
+});
 
 export default async function PricingPage() {
   const github = await getGithubData();
@@ -73,7 +83,6 @@ export default async function PricingPage() {
           <SiteNav
             stars={github.stars}
             callUrl={callUrl}
-            downloadHref={github.downloads.macos}
             active="pricing"
           />
         </div>

@@ -1,4 +1,6 @@
 import { createHmac, createSign, randomUUID, timingSafeEqual } from "node:crypto"
+import { isAgentPluginManifestSchema } from "./agent-plugin-v1.js"
+import { requireApprovedGithubInstallation } from "./github-installation-policy.js"
 
 export class GithubConnectorConfigError extends Error {
   constructor(message: string) {
@@ -27,7 +29,7 @@ export type GithubConnectorAppConfig = {
 
 type GithubFetch = typeof fetch
 
-export type GithubManifestKind = "marketplace" | "plugin" | null
+export type GithubManifestKind = "agent-plugin" | "marketplace" | "plugin" | null
 
 type GithubRepositorySummary = {
   defaultBranch: string | null
@@ -42,6 +44,7 @@ type GithubRepositorySummary = {
 export type GithubRepositoryTreeEntry = {
   id: string
   kind: "blob" | "tree"
+  mode?: string | null
   path: string
   sha: string | null
   size: number | null
@@ -77,8 +80,25 @@ export type GithubInstallStatePayload = {
   userId: string
 }
 
-const GITHUB_API_BASE = "https://api.github.com"
 const GITHUB_API_VERSION = "2022-11-28"
+const GITHUB_INSTALLATION_TOKEN_CACHE_TTL_MS = 55 * 60_000
+const GITHUB_INSTALLATION_TOKEN_REQUEST_TIMEOUT_MS = 15_000
+const GITHUB_REPOSITORY_MAX_PAGES = 30
+const GITHUB_REPOSITORY_PAGE_SIZE = 100
+const githubInstallationTokenCache = new Map<string, { token: string; expiresAtMs: number }>()
+const githubInstallationTokenRequests = new Map<string, Promise<string>>()
+let githubInstallationTokenCacheGeneration = 0
+
+export function clearGithubInstallationTokenCache() {
+  githubInstallationTokenCacheGeneration += 1
+  githubInstallationTokenCache.clear()
+  githubInstallationTokenRequests.clear()
+}
+
+function githubApiBase(): string {
+  const override = process.env.GITHUB_CONNECTOR_API_BASE?.trim()
+  return override ? override.replace(/\/+$/, "") : "https://api.github.com"
+}
 
 function base64UrlEncode(value: unknown) {
   const buffer = typeof value === "string"
@@ -210,9 +230,10 @@ async function requestGithubJson<TResponse>(input: {
   method?: "GET" | "POST"
   path: string
   allowStatuses?: number[]
+  signal?: AbortSignal
 }) {
   const fetchFn = input.fetchFn ?? fetch
-  const response = await fetchFn(`${GITHUB_API_BASE}${input.path}`, {
+  const response = await fetchFn(`${githubApiBase()}${input.path}`, {
     headers: {
       Accept: "application/vnd.github+json",
       "User-Agent": "openwork-den-api",
@@ -220,6 +241,7 @@ async function requestGithubJson<TResponse>(input: {
       ...input.headers,
     },
     method: input.method ?? "GET",
+    signal: input.signal,
   })
 
   const text = await response.text()
@@ -268,7 +290,8 @@ export function buildGithubAppInstallUrl(input: { app: GithubAppSummary; state: 
   return url.toString()
 }
 
-export async function getGithubInstallationSummary(input: { config: GithubConnectorAppConfig; fetchFn?: GithubFetch; installationId: number }) {
+export async function getGithubInstallationSummary(input: { config: GithubConnectorAppConfig; fetchFn?: GithubFetch; installationId: number; organizationId: string }) {
+  requireApprovedGithubInstallation(input.organizationId, input.installationId)
   const jwt = createGithubAppJwt(input.config)
   const response = await requestGithubJson<{
     account?: {
@@ -286,7 +309,10 @@ export async function getGithubInstallationSummary(input: { config: GithubConnec
     path: `/app/installations/${input.installationId}`,
   })
 
-  const installationId = typeof response.body.id === "number" ? response.body.id : input.installationId
+  if (response.body?.id !== input.installationId) {
+    throw new GithubConnectorRequestError("GitHub returned an unexpected installation.", 502)
+  }
+  const installationId = input.installationId
   const accountLogin = typeof response.body.account?.login === "string" ? response.body.account.login.trim() : ""
   const accountType = response.body.account?.type === "Organization" ? "Organization" : "User"
   const repositorySelection = response.body.repository_selection === "selected" ? "selected" : "all"
@@ -304,7 +330,8 @@ export async function getGithubInstallationSummary(input: { config: GithubConnec
   } satisfies GithubInstallationSummary
 }
 
-async function createGithubInstallationAccessToken(input: { config: GithubConnectorAppConfig; fetchFn?: GithubFetch; installationId: number }) {
+async function createGithubInstallationAccessToken(input: { config: GithubConnectorAppConfig; fetchFn?: GithubFetch; installationId: number; organizationId: string; requestTimeoutMs?: number }) {
+  requireApprovedGithubInstallation(input.organizationId, input.installationId)
   const jwt = createGithubAppJwt(input.config)
   const response = await requestGithubJson<{ token?: string }>({
     fetchFn: input.fetchFn,
@@ -313,6 +340,7 @@ async function createGithubInstallationAccessToken(input: { config: GithubConnec
     },
     method: "POST",
     path: `/app/installations/${input.installationId}/access_tokens`,
+    signal: AbortSignal.timeout(input.requestTimeoutMs ?? GITHUB_INSTALLATION_TOKEN_REQUEST_TIMEOUT_MS),
   })
 
   const token = typeof response.body?.token === "string" ? response.body.token : null
@@ -323,8 +351,42 @@ async function createGithubInstallationAccessToken(input: { config: GithubConnec
   return token
 }
 
-export async function getGithubInstallationAccessToken(input: { config: GithubConnectorAppConfig; fetchFn?: GithubFetch; installationId: number }) {
-  return createGithubInstallationAccessToken(input)
+async function getGithubInstallationAccessToken(input: {
+  config: GithubConnectorAppConfig
+  fetchFn?: GithubFetch
+  installationId: number
+  nowMs?: number
+  organizationId: string
+  requestTimeoutMs?: number
+}) {
+  requireApprovedGithubInstallation(input.organizationId, input.installationId)
+  const nowMs = input.nowMs ?? Date.now()
+  const generation = githubInstallationTokenCacheGeneration
+  const cacheKey = JSON.stringify([input.config.appId, input.organizationId, input.installationId])
+  const cached = githubInstallationTokenCache.get(cacheKey)
+  if (cached && cached.expiresAtMs > nowMs) {
+    return cached.token
+  }
+
+  const existingRequest = githubInstallationTokenRequests.get(cacheKey)
+  if (existingRequest) return existingRequest
+
+  const request = createGithubInstallationAccessToken(input)
+  githubInstallationTokenRequests.set(cacheKey, request)
+  try {
+    const token = await request
+    if (generation === githubInstallationTokenCacheGeneration) {
+      githubInstallationTokenCache.set(cacheKey, {
+        expiresAtMs: nowMs + GITHUB_INSTALLATION_TOKEN_CACHE_TTL_MS,
+        token,
+      })
+    }
+    return token
+  } finally {
+    if (githubInstallationTokenRequests.get(cacheKey) === request) {
+      githubInstallationTokenRequests.delete(cacheKey)
+    }
+  }
 }
 
 function normalizeGithubRepository(entry: unknown): GithubRepositorySummary | null {
@@ -356,40 +418,56 @@ function normalizeGithubRepository(entry: unknown): GithubRepositorySummary | nu
   }
 }
 
-export async function listGithubInstallationRepositories(input: { config: GithubConnectorAppConfig; fetchFn?: GithubFetch; installationId: number }) {
-  const token = await createGithubInstallationAccessToken(input)
-  const response = await requestGithubJson<{ repositories?: unknown[] }>({
-    fetchFn: input.fetchFn,
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-    path: "/installation/repositories",
-  })
-
-  if (!Array.isArray(response.body.repositories)) {
-    return []
-  }
-
-  const repositories: GithubRepositorySummary[] = []
-  for (const entry of response.body.repositories) {
-    const normalized = normalizeGithubRepository(entry)
-    if (!normalized) {
-      continue
+export async function listGithubInstallationRepositories(input: { config: GithubConnectorAppConfig; fetchFn?: GithubFetch; installationId: number; organizationId: string }) {
+  const token = await getGithubInstallationAccessToken(input)
+  const normalizedRepositories: GithubRepositorySummary[] = []
+  for (let page = 1; page <= GITHUB_REPOSITORY_MAX_PAGES; page += 1) {
+    const response = await requestGithubJson<{ repositories?: unknown[] }>({
+      fetchFn: input.fetchFn,
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      path: `/installation/repositories?per_page=${GITHUB_REPOSITORY_PAGE_SIZE}&page=${page}`,
+    })
+    const pageRepositories = response.body.repositories
+    if (!Array.isArray(pageRepositories) || pageRepositories.length === 0) {
+      break
     }
 
-    const manifest = await detectRepositoryManifest({
-      fetchFn: input.fetchFn,
-      ownerAndRepo: normalized.fullName,
-      token,
-    })
-
-    repositories.push({
-      ...normalized,
-      hasPluginManifest: manifest.manifestKind !== null,
-      manifestKind: manifest.manifestKind,
-      marketplacePluginCount: manifest.marketplacePluginCount,
-    })
+    for (const entry of pageRepositories) {
+      const normalized = normalizeGithubRepository(entry)
+      if (normalized) {
+        normalizedRepositories.push(normalized)
+      }
+    }
+    if (pageRepositories.length < GITHUB_REPOSITORY_PAGE_SIZE) {
+      break
+    }
   }
+
+  const repositories = new Array<GithubRepositorySummary>(normalizedRepositories.length)
+  let nextIndex = 0
+  const workerCount = Math.max(1, Math.min(8, normalizedRepositories.length))
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < normalizedRepositories.length) {
+      const index = nextIndex
+      nextIndex += 1
+      const normalized = normalizedRepositories[index]
+      const manifest = await detectRepositoryManifest({
+        fetchFn: input.fetchFn,
+        ownerAndRepo: normalized.fullName,
+        token,
+      })
+
+      repositories[index] = {
+        ...normalized,
+        hasPluginManifest: manifest.manifestKind !== null,
+        manifestKind: manifest.manifestKind,
+        marketplacePluginCount: manifest.marketplacePluginCount,
+      }
+    }
+  })
+  await Promise.all(workers)
 
   return repositories
 }
@@ -439,6 +517,30 @@ async function detectRepositoryManifest(input: { fetchFn?: GithubFetch; ownerAnd
     return { manifestKind: "plugin", marketplacePluginCount: null }
   }
 
+  const agentPluginResponse = await requestGithubJson<{ content?: string; encoding?: string }>({
+    allowStatuses: [404],
+    fetchFn: input.fetchFn,
+    headers: {
+      Authorization: `Bearer ${input.token}`,
+    },
+    path: `/repos/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.repo)}/contents/plugin.json`,
+  })
+  if (agentPluginResponse.ok && typeof agentPluginResponse.body?.content === "string" && agentPluginResponse.body.encoding === "base64") {
+    try {
+      const decoded = Buffer.from(agentPluginResponse.body.content.replace(/\n/g, ""), "base64").toString("utf8")
+      const parsed = JSON.parse(decoded) as unknown
+      if (
+        parsed
+        && typeof parsed === "object"
+        && !Array.isArray(parsed)
+        && isAgentPluginManifestSchema((parsed as Record<string, unknown>).$schema)
+      ) {
+        return { manifestKind: "agent-plugin", marketplacePluginCount: null }
+      }
+    } catch {
+    }
+  }
+
   return { manifestKind: null, marketplacePluginCount: null }
 }
 
@@ -455,17 +557,17 @@ export async function getGithubRepositoryTextFile(input: {
   config: GithubConnectorAppConfig
   fetchFn?: GithubFetch
   installationId: number
+  organizationId: string
   path: string
   ref: string
   repositoryFullName: string
-  token?: string
 }) {
   const repositoryParts = splitRepositoryFullName(input.repositoryFullName)
   if (!repositoryParts) {
     throw new GithubConnectorRequestError("GitHub repository full name is invalid.", 400)
   }
 
-  const token = input.token ?? await createGithubInstallationAccessToken(input)
+  const token = await getGithubInstallationAccessToken(input)
   const response = await requestGithubJson<{ content?: string; encoding?: string }>({
     allowStatuses: [404],
     fetchFn: input.fetchFn,
@@ -484,6 +586,35 @@ export async function getGithubRepositoryTextFile(input: {
   }
 
   return Buffer.from(response.body.content.replace(/\n/g, ""), "base64").toString("utf8")
+}
+
+export async function getGithubRepositoryBlobBytes(input: {
+  config: GithubConnectorAppConfig
+  fetchFn?: GithubFetch
+  installationId: number
+  organizationId: string
+  repositoryFullName: string
+  sha: string
+}): Promise<Uint8Array> {
+  const repositoryParts = splitRepositoryFullName(input.repositoryFullName)
+  if (!repositoryParts || !/^[0-9a-f]{40,64}$/i.test(input.sha)) {
+    throw new GithubConnectorRequestError("GitHub repository or file reference is invalid.", 400)
+  }
+
+  const token = await getGithubInstallationAccessToken(input)
+  const response = await requestGithubJson<{ content?: string; encoding?: string }>({
+    fetchFn: input.fetchFn,
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    path: `/repos/${encodeURIComponent(repositoryParts.owner)}/${encodeURIComponent(repositoryParts.repo)}/git/blobs/${encodeURIComponent(input.sha)}`,
+  })
+
+  if (response.body.encoding !== "base64" || typeof response.body.content !== "string") {
+    throw new GithubConnectorRequestError("GitHub file response was incomplete.", 502, response.body)
+  }
+
+  return new Uint8Array(Buffer.from(response.body.content.replace(/\n/g, ""), "base64"))
 }
 
 export type GithubImportFilePlan = {
@@ -513,14 +644,12 @@ export async function fetchGithubImportFilesWithRevisionGuard(input: {
       const file = input.files[index]
       if (file.lastSeenSourceRevisionRef !== null
         && (file.lastSeenSourceRevisionRef === file.sourceFileRevisionRef || file.lastSeenSourceRevisionRef === file.sourceRevisionRef)) {
-        // The bound source file already matches this revision: skip the contents API call entirely.
         results[index] = { status: "skipped_unchanged" }
         continue
       }
       try {
         results[index] = { rawSourceText: await input.fetchFile(file.path), status: "fetched" }
       } catch (error) {
-        // One file failing must not abort the others; the caller decides how to surface it.
         results[index] = { error, status: "failed" }
       }
     }
@@ -529,25 +658,20 @@ export async function fetchGithubImportFilesWithRevisionGuard(input: {
   return results
 }
 
-/**
- * Resolve the current head commit SHA of a branch with a single commits API
- * call. Used as a cheap staleness probe for the discovery cache: a branch
- * name alone says nothing about content (#1871).
- */
 export async function getGithubRepositoryHeadSha(input: {
   branch: string
   config: GithubConnectorAppConfig
   fetchFn?: GithubFetch
   installationId: number
+  organizationId: string
   repositoryFullName: string
-  token?: string
 }) {
   const repositoryParts = splitRepositoryFullName(input.repositoryFullName)
   if (!repositoryParts) {
     throw new GithubConnectorRequestError("GitHub repository full name is invalid.", 400)
   }
 
-  const token = input.token ?? await createGithubInstallationAccessToken(input)
+  const token = await getGithubInstallationAccessToken(input)
   const commitResponse = await requestGithubJson<{ sha?: string }>({
     fetchFn: input.fetchFn,
     headers: {
@@ -568,15 +692,15 @@ export async function getGithubRepositoryTree(input: {
   config: GithubConnectorAppConfig
   fetchFn?: GithubFetch
   installationId: number
+  organizationId: string
   repositoryFullName: string
-  token?: string
 }) {
   const repositoryParts = splitRepositoryFullName(input.repositoryFullName)
   if (!repositoryParts) {
     throw new GithubConnectorRequestError("GitHub repository full name is invalid.", 400)
   }
 
-  const token = input.token ?? await createGithubInstallationAccessToken(input)
+  const token = await getGithubInstallationAccessToken(input)
   const authHeaders = {
     Authorization: `Bearer ${token}`,
   }
@@ -602,6 +726,7 @@ export async function getGithubRepositoryTree(input: {
   const treeResponse = await requestGithubJson<{
     truncated?: boolean
     tree?: Array<{
+      mode?: string
       path?: string
       sha?: string
       size?: number
@@ -624,6 +749,7 @@ export async function getGithubRepositoryTree(input: {
         return [{
           id: path,
           kind,
+          ...(typeof entry.mode === "string" ? { mode: entry.mode } : {}),
           path,
           sha: typeof entry.sha === "string" ? entry.sha : null,
           size: typeof entry.size === "number" ? entry.size : null,
@@ -644,10 +770,10 @@ export async function validateGithubInstallationTarget(input: {
   config: GithubConnectorAppConfig
   fetchFn?: GithubFetch
   installationId: number
+  organizationId: string
   ref: string
   repositoryFullName: string
   repositoryId: number
-  token?: string
 }) {
   const repositoryParts = splitRepositoryFullName(input.repositoryFullName)
   if (!repositoryParts) {
@@ -658,7 +784,7 @@ export async function validateGithubInstallationTarget(input: {
     }
   }
 
-  const token = input.token ?? await createGithubInstallationAccessToken(input)
+  const token = await getGithubInstallationAccessToken(input)
   const authHeaders = {
     Authorization: `Bearer ${token}`,
   }

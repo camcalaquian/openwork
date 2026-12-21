@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNull, or } from "@openwork-ee/den-db/drizzle"
+import { invalidateTeamInferenceOAuth } from "./llm/inference-provider-lifecycle.js"
 import {
   AuthUserTable,
   MemberTable,
@@ -9,7 +10,14 @@ import {
   TeamTable,
 } from "@openwork-ee/den-db/schema"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
+import { appendDomainChanges } from "./audit/domain/legacy.js"
+import { recordScimGroupTeamLink, scimGroupMappingUpdatedEvent } from "./audit/domain/scim.js"
+import type { AuditChangeCapture } from "./audit/request-capture.js"
 import { db } from "./db.js"
+import { linkScimTeams, ScimTeamLinkConflict, type ScimTeamLink } from "./scim-team-links.js"
+import { withOrganizationTeamMutation, withOrganizationMembershipUsageMutation, type TeamMutationTransaction } from "./organization-team-roles.js"
+import { archiveTeamPermissionSets } from "./permissions/team-set-archive.js"
+import { requireHeldInTransaction } from "./permissions/in-transaction.js"
 
 export const SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 export const SCIM_LIST_RESPONSE_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
@@ -150,14 +158,23 @@ export function applyScimGroupPatch(input: {
   return { externalId, displayName, members }
 }
 
-async function loadGroupMembers(groupId: ScimGroup["id"]) {
-  return db
+async function loadGroupMembers(groupId: ScimGroup["id"], database: Pick<typeof db, "select"> = db) {
+  return database
     .select()
     .from(ScimGroupMemberTable)
     .where(eq(ScimGroupMemberTable.groupId, groupId))
 }
 
-async function findActiveOrganizationMember(input: {
+async function loadScimProvider(tx: TeamMutationTransaction, provider: ScimProvider) {
+  const rows = await tx.select().from(ScimProviderTable).where(and(
+    eq(ScimProviderTable.id, provider.id),
+    eq(ScimProviderTable.organizationId, provider.organizationId),
+    eq(ScimProviderTable.providerId, provider.providerId),
+  )).limit(1)
+  return rows[0] ?? null
+}
+
+async function findActiveOrganizationMember(tx: TeamMutationTransaction, input: {
   organizationId: ScimProvider["organizationId"]
   remoteUserId: string
 }) {
@@ -168,7 +185,7 @@ async function findActiveOrganizationMember(input: {
     return null
   }
 
-  const rows = await db
+  const rows = await tx
     .select()
     .from(MemberTable)
     .where(and(
@@ -180,12 +197,12 @@ async function findActiveOrganizationMember(input: {
   return rows[0] ?? null
 }
 
-async function chooseScimTeamName(input: {
+async function chooseScimTeamName(tx: TeamMutationTransaction, input: {
   organizationId: ScimProvider["organizationId"]
   displayName: string
   currentTeamId?: typeof TeamTable.$inferSelect.id
 }) {
-  const exactRows = await db
+  const exactRows = await tx
     .select({ id: TeamTable.id })
     .from(TeamTable)
     .where(and(eq(TeamTable.organizationId, input.organizationId), eq(TeamTable.name, input.displayName)))
@@ -195,7 +212,7 @@ async function chooseScimTeamName(input: {
   }
 
   const suffixedName = `${input.displayName} (SCIM)`
-  const suffixedRows = await db
+  const suffixedRows = await tx
     .select({ id: TeamTable.id })
     .from(TeamTable)
     .where(and(eq(TeamTable.organizationId, input.organizationId), eq(TeamTable.name, suffixedName)))
@@ -207,7 +224,7 @@ async function chooseScimTeamName(input: {
   return `${input.displayName} (SCIM ${createDenTypeId("team").slice(-6)})`
 }
 
-async function ensureGroupTeam(provider: ScimProvider, group: ScimGroup) {
+async function ensureGroupTeam(tx: TeamMutationTransaction, provider: ScimProvider, group: ScimGroup) {
   if (normalizeMappingMode(provider.groupMappingMode) !== "create_teams") {
     return group
   }
@@ -217,34 +234,37 @@ async function ensureGroupTeam(provider: ScimProvider, group: ScimGroup) {
 
   const teamId = createDenTypeId("team")
   const now = new Date()
-  const name = await chooseScimTeamName({
+  const name = await chooseScimTeamName(tx, {
     organizationId: provider.organizationId,
     displayName: group.displayName,
   })
 
-  await db.transaction(async (tx) => {
-    await tx.insert(TeamTable).values({
-      id: teamId,
-      organizationId: provider.organizationId,
-      name,
-      createdAt: now,
-      updatedAt: now,
-    })
-    await tx
-      .update(ScimGroupTable)
-      .set({ teamId, updatedAt: now })
-      .where(and(eq(ScimGroupTable.id, group.id), isNull(ScimGroupTable.teamId)))
+  await tx.insert(TeamTable).values({
+    id: teamId,
+    organizationId: provider.organizationId,
+    name,
+    createdAt: now,
+    updatedAt: now,
   })
+  await tx
+    .update(ScimGroupTable)
+    .set({ teamId, updatedAt: now })
+    .where(and(eq(ScimGroupTable.id, group.id), isNull(ScimGroupTable.teamId)))
 
+  await recordScimGroupTeamLink(tx, provider.organizationId, group.id, teamId, name === group.displayName ? "created" : "created_with_suffix")
   return { ...group, teamId, updatedAt: now }
 }
 
-async function attachGroupMemberToTeam(input: {
+async function attachGroupMemberToTeam(tx: TeamMutationTransaction, input: {
   provider: ScimProvider
   group: ScimGroup
   member: ScimGroupMember
 }) {
-  const organizationMember = await findActiveOrganizationMember({
+  if (!input.member.remoteUserId) {
+    return
+  }
+
+  const organizationMember = await findActiveOrganizationMember(tx, {
     organizationId: input.provider.organizationId,
     remoteUserId: input.member.remoteUserId,
   })
@@ -254,7 +274,7 @@ async function attachGroupMemberToTeam(input: {
 
   let teamMemberId: typeof TeamMemberTable.$inferSelect.id | null = null
   if (normalizeMappingMode(input.provider.groupMappingMode) === "create_teams" && input.group.teamId) {
-    const existingRows = await db
+    const existingRows = await tx
       .select({ id: TeamMemberTable.id })
       .from(TeamMemberTable)
       .where(and(
@@ -263,18 +283,20 @@ async function attachGroupMemberToTeam(input: {
       ))
       .limit(1)
 
+    teamMemberId = existingRows[0]?.id ?? null
     if (!existingRows[0]) {
       teamMemberId = createDenTypeId("teamMember")
-      await db.insert(TeamMemberTable).values({
+      await tx.insert(TeamMemberTable).values({
         id: teamMemberId,
         teamId: input.group.teamId,
         orgMembershipId: organizationMember.id,
+        userId: organizationMember.userId,
         createdAt: new Date(),
       })
     }
   }
 
-  await db
+  await tx
     .update(ScimGroupMemberTable)
     .set({
       userId: organizationMember.userId,
@@ -285,27 +307,35 @@ async function attachGroupMemberToTeam(input: {
     .where(eq(ScimGroupMemberTable.id, input.member.id))
 }
 
-async function detachOwnedTeamMembership(member: ScimGroupMember) {
-  if (member.teamMemberId) {
-    await db.delete(TeamMemberTable).where(eq(TeamMemberTable.id, member.teamMemberId))
+async function detachOwnedTeamMembership(tx: TeamMutationTransaction, provider: ScimProvider, member: ScimGroupMember) {
+  if (normalizeMappingMode(provider.groupMappingMode) === "create_teams" && member.teamMemberId) {
+    const [membership] = await tx.select({ teamId: TeamMemberTable.teamId }).from(TeamMemberTable)
+      .where(eq(TeamMemberTable.id, member.teamMemberId))
+    if (membership) await invalidateTeamInferenceOAuth(tx, membership.teamId)
+    await tx.delete(TeamMemberTable).where(eq(TeamMemberTable.id, member.teamMemberId))
   }
 }
 
-export async function replaceScimGroupMembers(input: {
+async function replaceScimGroupMembers(tx: TeamMutationTransaction, input: {
   provider: ScimProvider
   group: ScimGroup
   members: ScimGroupMemberInput[]
 }) {
-  const group = await ensureGroupTeam(input.provider, input.group)
+  const group = await ensureGroupTeam(tx, input.provider, input.group)
   const nextMembers = uniqueMembers(input.members)
-  const existing = await loadGroupMembers(group.id)
+  const existing = await loadGroupMembers(group.id, tx)
   const nextValues = new Set(nextMembers.map((member) => member.value))
-  const existingByValue = new Map(existing.map((member) => [member.remoteUserId, member]))
+  const existingByValue = new Map(
+    existing.flatMap((member) => member.remoteUserId ? [[member.remoteUserId, member]] : []),
+  )
 
   for (const member of existing) {
+    if (!member.remoteUserId) {
+      continue
+    }
     if (!nextValues.has(member.remoteUserId)) {
-      await detachOwnedTeamMembership(member)
-      await db.delete(ScimGroupMemberTable).where(eq(ScimGroupMemberTable.id, member.id))
+      await detachOwnedTeamMembership(tx, input.provider, member)
+      await tx.delete(ScimGroupMemberTable).where(eq(ScimGroupMemberTable.id, member.id))
     }
   }
 
@@ -314,14 +344,16 @@ export async function replaceScimGroupMembers(input: {
     if (!member) {
       const memberId = createDenTypeId("scimGroupMember")
       const now = new Date()
-      await db.insert(ScimGroupMemberTable).values({
+      await tx.insert(ScimGroupMemberTable).values({
         id: memberId,
         groupId: group.id,
+        organizationId: input.provider.organizationId,
+        providerId: input.provider.providerId,
         remoteUserId: nextMember.value,
         createdAt: now,
         updatedAt: now,
       })
-      const rows = await db
+      const rows = await tx
         .select()
         .from(ScimGroupMemberTable)
         .where(eq(ScimGroupMemberTable.id, memberId))
@@ -329,7 +361,7 @@ export async function replaceScimGroupMembers(input: {
       member = rows[0]
     }
     if (member && !member.teamMemberId) {
-      await attachGroupMemberToTeam({ provider: input.provider, group, member })
+      await attachGroupMemberToTeam(tx, { provider: input.provider, group, member })
     }
   }
 
@@ -340,54 +372,59 @@ export async function createScimGroup(input: {
   provider: ScimProvider
   value: ScimGroupInput
 }): Promise<ScimGroupMutationResult> {
-  const displayName = input.value.displayName.trim()
-  if (!displayName) {
-    return { ok: false, status: 400, detail: "displayName is required" }
-  }
-
-  if (input.value.externalId) {
-    const duplicateRows = await db
-      .select({ id: ScimGroupTable.id })
-      .from(ScimGroupTable)
-      .where(and(
-        eq(ScimGroupTable.providerId, input.provider.providerId),
-        eq(ScimGroupTable.externalId, input.value.externalId),
-      ))
-      .limit(1)
-    if (duplicateRows[0]) {
-      return { ok: false, status: 409, detail: "A group with that externalId already exists" }
+  return withOrganizationTeamMutation(input.provider.organizationId, async (tx): Promise<ScimGroupMutationResult> => {
+    const provider = await loadScimProvider(tx, input.provider)
+    if (!provider) return { ok: false, status: 404, detail: "Provider not found" }
+    const displayName = input.value.displayName.trim()
+    if (!displayName) {
+      return { ok: false, status: 400, detail: "displayName is required" }
     }
-  }
 
-  const now = new Date()
-  const groupId = createDenTypeId("scimGroup")
-  await db.insert(ScimGroupTable).values({
-    id: groupId,
-    organizationId: input.provider.organizationId,
-    providerId: input.provider.providerId,
-    externalId: input.value.externalId ?? null,
-    displayName,
-    createdAt: now,
-    updatedAt: now,
-  })
+    if (input.value.externalId) {
+      const duplicateRows = await tx
+        .select({ id: ScimGroupTable.id })
+        .from(ScimGroupTable)
+        .where(and(
+          eq(ScimGroupTable.providerId, provider.providerId),
+          eq(ScimGroupTable.externalId, input.value.externalId),
+        ))
+        .limit(1)
+      if (duplicateRows[0]) {
+        return { ok: false, status: 409, detail: "A group with that externalId already exists" }
+      }
+    }
 
-  const rows = await db.select().from(ScimGroupTable).where(eq(ScimGroupTable.id, groupId)).limit(1)
-  const created = rows[0]
-  if (!created) {
-    throw new Error("SCIM group was created but could not be loaded")
-  }
-  const group = await replaceScimGroupMembers({
-    provider: input.provider,
-    group: created,
-    members: input.value.members ?? [],
+    const now = new Date()
+    const groupId = createDenTypeId("scimGroup")
+    await tx.insert(ScimGroupTable).values({
+      id: groupId,
+      organizationId: provider.organizationId,
+      providerId: provider.providerId,
+      scimGroupId: groupId,
+      externalId: input.value.externalId ?? null,
+      displayName,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    const rows = await tx.select().from(ScimGroupTable).where(eq(ScimGroupTable.id, groupId)).limit(1)
+    const created = rows[0]
+    if (!created) {
+      throw new Error("SCIM group was created but could not be loaded")
+    }
+    const group = await replaceScimGroupMembers(tx, {
+      provider,
+      group: created,
+      members: input.value.members ?? [],
+    })
+    return { ok: true, group }
   })
-  return { ok: true, group }
 }
 
 export async function getScimGroup(input: {
   provider: ScimProvider
   groupId: string
-}) {
+}, database: Pick<typeof db, "select"> = db) {
   let groupId: ScimGroup["id"]
   try {
     groupId = normalizeDenTypeId("scimGroup", input.groupId)
@@ -395,7 +432,7 @@ export async function getScimGroup(input: {
     return null
   }
 
-  const rows = await db
+  const rows = await database
     .select()
     .from(ScimGroupTable)
     .where(and(
@@ -407,8 +444,8 @@ export async function getScimGroup(input: {
   return rows[0] ?? null
 }
 
-export async function listScimGroups(provider: ScimProvider) {
-  return db
+export async function listScimGroups(provider: ScimProvider, database: Pick<typeof db, "select"> = db) {
+  return database
     .select()
     .from(ScimGroupTable)
     .where(and(
@@ -417,87 +454,131 @@ export async function listScimGroups(provider: ScimProvider) {
     ))
 }
 
+async function scimUsageMembers(tx: TeamMutationTransaction, provider: ScimProvider, groups: ScimGroup[], added: ScimGroupMemberInput[] = []) {
+  const ids = new Set<typeof MemberTable.$inferSelect.id>()
+  const values = new Set(added.map((member) => member.value))
+  for (const group of groups) {
+    for (const member of await loadGroupMembers(group.id, tx)) {
+      if (member.orgMembershipId) ids.add(member.orgMembershipId)
+      if (member.remoteUserId) values.add(member.remoteUserId)
+    }
+    if (group.teamId) {
+      const rows = await tx.select({ id: TeamMemberTable.orgMembershipId }).from(TeamMemberTable).where(eq(TeamMemberTable.teamId, group.teamId))
+      for (const row of rows) if (row.id) ids.add(row.id)
+    }
+  }
+  for (const value of values) {
+    const member = await findActiveOrganizationMember(tx, { organizationId: provider.organizationId, remoteUserId: value })
+    if (member) ids.add(member.id)
+  }
+  return [...ids]
+}
+
 export async function updateScimGroup(input: {
   provider: ScimProvider
   groupId: string
-  value: ScimGroupInput
-}): Promise<ScimGroupMutationResult> {
-  const group = await getScimGroup({ provider: input.provider, groupId: input.groupId })
-  if (!group) {
-    return { ok: false, status: 404, detail: "Group not found" }
-  }
-  const displayName = input.value.displayName.trim()
-  if (!displayName) {
-    return { ok: false, status: 400, detail: "displayName is required" }
-  }
-  if (input.value.externalId && input.value.externalId !== group.externalId) {
-    const duplicateRows = await db
-      .select({ id: ScimGroupTable.id })
-      .from(ScimGroupTable)
-      .where(and(
-        eq(ScimGroupTable.providerId, input.provider.providerId),
-        eq(ScimGroupTable.externalId, input.value.externalId),
-      ))
-      .limit(1)
-    if (duplicateRows[0]) {
-      return { ok: false, status: 409, detail: "A group with that externalId already exists" }
+} & ({ value: ScimGroupInput } | { operations: ScimGroupPatchOperation[] })): Promise<ScimGroupMutationResult> {
+  return withOrganizationMembershipUsageMutation(input.provider.organizationId, async (tx): Promise<ScimGroupMutationResult> => {
+    const provider = await loadScimProvider(tx, input.provider)
+    if (!provider) return { ok: false, status: 404, detail: "Provider not found" }
+    const group = await getScimGroup({ provider, groupId: input.groupId }, tx)
+    if (!group) {
+      return { ok: false, status: 404, detail: "Group not found" }
     }
-  }
-
-  const now = new Date()
-  await db
-    .update(ScimGroupTable)
-    .set({ externalId: input.value.externalId ?? null, displayName, updatedAt: now })
-    .where(eq(ScimGroupTable.id, group.id))
-
-  if (group.teamId && normalizeMappingMode(input.provider.groupMappingMode) === "create_teams") {
-    const teamName = await chooseScimTeamName({
-      organizationId: input.provider.organizationId,
-      displayName,
-      currentTeamId: group.teamId,
+    const value = "value" in input ? input.value : applyScimGroupPatch({
+      current: {
+        displayName: group.displayName,
+        externalId: group.externalId,
+        members: (await loadGroupMembers(group.id, tx)).flatMap((member) => member.remoteUserId ? [{ value: member.remoteUserId }] : []),
+      },
+      operations: input.operations,
     })
-    await db.update(TeamTable).set({ name: teamName, updatedAt: now }).where(eq(TeamTable.id, group.teamId))
-  }
+    const displayName = value.displayName.trim()
+    if (!displayName) {
+      return { ok: false, status: 400, detail: "displayName is required" }
+    }
+    if (value.externalId && value.externalId !== group.externalId) {
+      const duplicateRows = await tx
+        .select({ id: ScimGroupTable.id })
+        .from(ScimGroupTable)
+        .where(and(
+          eq(ScimGroupTable.providerId, provider.providerId),
+          eq(ScimGroupTable.externalId, value.externalId),
+        ))
+        .limit(1)
+      if (duplicateRows[0]) {
+        return { ok: false, status: 409, detail: "A group with that externalId already exists" }
+      }
+    }
 
-  const updated = { ...group, externalId: input.value.externalId ?? null, displayName, updatedAt: now }
-  const replaced = await replaceScimGroupMembers({
-    provider: input.provider,
-    group: updated,
-    members: input.value.members ?? [],
+    const now = new Date()
+    await tx
+      .update(ScimGroupTable)
+      .set({ externalId: value.externalId ?? null, displayName, updatedAt: now })
+      .where(eq(ScimGroupTable.id, group.id))
+
+    if (group.teamId && normalizeMappingMode(provider.groupMappingMode) === "create_teams") {
+      const teamName = await chooseScimTeamName(tx, {
+        organizationId: provider.organizationId,
+        displayName,
+        currentTeamId: group.teamId,
+      })
+      await tx.update(TeamTable).set({ name: teamName, updatedAt: now }).where(eq(TeamTable.id, group.teamId))
+    }
+
+    const updated = { ...group, externalId: value.externalId ?? null, displayName, updatedAt: now }
+    const replaced = await replaceScimGroupMembers(tx, {
+      provider,
+      group: updated,
+      members: value.members ?? [],
+    })
+    return { ok: true, group: replaced }
+  }, async (tx) => {
+    const group = await getScimGroup({ provider: input.provider, groupId: input.groupId }, tx)
+    if (!group) return []
+    const current = await loadGroupMembers(group.id, tx)
+    const value = "value" in input ? input.value : applyScimGroupPatch({ current: { displayName: group.displayName, externalId: group.externalId, members: current.flatMap((member) => member.remoteUserId ? [{ value: member.remoteUserId }] : []) }, operations: input.operations })
+    return scimUsageMembers(tx, input.provider, [group], value.members ?? [])
   })
-  return { ok: true, group: replaced }
 }
 
 export async function deleteScimGroup(input: {
   provider: ScimProvider
   groupId: string
 }): Promise<{ ok: true } | { ok: false; status: 404; detail: string }> {
-  const group = await getScimGroup(input)
-  if (!group) {
-    return { ok: false, status: 404, detail: "Group not found" }
-  }
-
-  const members = await loadGroupMembers(group.id)
-  for (const member of members) {
-    await detachOwnedTeamMembership(member)
-  }
-  await db.transaction(async (tx) => {
+  return withOrganizationMembershipUsageMutation(input.provider.organizationId, async (tx): Promise<{ ok: true } | { ok: false; status: 404; detail: string }> => {
+    const provider = await loadScimProvider(tx, input.provider)
+    const group = provider ? await getScimGroup({ provider, groupId: input.groupId }, tx) : null
+    if (!provider || !group) return { ok: false, status: 404, detail: "Group not found" }
+    if (group.teamId && normalizeMappingMode(provider.groupMappingMode) === "create_teams") {
+      await tx.update(TeamTable).set({ grantsOrganizationAdmin: false })
+        .where(and(eq(TeamTable.id, group.teamId), eq(TeamTable.organizationId, input.provider.organizationId)))
+      await archiveTeamPermissionSets(tx, { organizationId: input.provider.organizationId, teamIds: [group.teamId], actorMemberId: null, at: new Date() })
+    }
+    const members = await tx.select().from(ScimGroupMemberTable).where(eq(ScimGroupMemberTable.groupId, group.id))
+    const teamMemberIds = members.flatMap((member) => provider.groupMappingMode === "create_teams" && member.teamMemberId ? [member.teamMemberId] : [])
+    if (teamMemberIds.length > 0) await tx.delete(TeamMemberTable).where(inArray(TeamMemberTable.id, teamMemberIds))
     await tx.delete(ScimGroupMemberTable).where(eq(ScimGroupMemberTable.groupId, group.id))
     await tx.delete(ScimGroupTable).where(eq(ScimGroupTable.id, group.id))
+    return { ok: true }
+  }, async (tx) => {
+    const group = await getScimGroup({ provider: input.provider, groupId: input.groupId }, tx)
+    return group ? scimUsageMembers(tx, input.provider, [group]) : []
   })
-  return { ok: true }
 }
 
-export async function serializeScimGroup(group: ScimGroup, baseUrl: string): Promise<ScimGroupResource> {
-  const members = await loadGroupMembers(group.id)
+export async function serializeScimGroup(group: ScimGroup, baseUrl: string, database: Pick<typeof db, "select"> = db): Promise<ScimGroupResource> {
+  const members = await loadGroupMembers(group.id, database)
   const resource: ScimGroupResource = {
     schemas: [SCIM_GROUP_SCHEMA],
     id: group.id,
     displayName: group.displayName,
-    members: members.map((member) => ({
-      value: member.remoteUserId,
-      $ref: `${baseUrl}/Users/${encodeURIComponent(member.remoteUserId)}`,
-    })),
+    members: members.flatMap((member) => member.remoteUserId
+      ? [{
+          value: member.remoteUserId,
+          $ref: `${baseUrl}/Users/${encodeURIComponent(member.remoteUserId)}`,
+        }]
+      : []),
     meta: {
       resourceType: "Group",
       created: group.createdAt.toISOString(),
@@ -514,62 +595,96 @@ export async function serializeScimGroup(group: ScimGroup, baseUrl: string): Pro
 export async function setScimGroupMappingMode(input: {
   provider: ScimProvider
   mode: ScimGroupMappingMode
-}) {
-  await db
-    .update(ScimProviderTable)
-    .set({ groupMappingMode: input.mode, updatedAt: new Date() })
-    .where(eq(ScimProviderTable.id, input.provider.id))
-
-  if (input.mode === "create_teams") {
-    const provider = { ...input.provider, groupMappingMode: input.mode }
-    const groups = await listScimGroups(provider)
-    for (const group of groups) {
-      const members = await loadGroupMembers(group.id)
-      await replaceScimGroupMembers({
-        provider,
-        group,
-        members: members.map((member) => ({ value: member.remoteUserId })),
-      })
+  teamLinks?: readonly ScimTeamLink[]
+  actorMemberId?: typeof MemberTable.$inferSelect.id
+}, capture: AuditChangeCapture | null = null): Promise<string[]> {
+  return withOrganizationMembershipUsageMutation(input.provider.organizationId, async (tx) => {
+    if (input.actorMemberId) await requireHeldInTransaction(tx, { organizationId: input.provider.organizationId, memberId: input.actorMemberId, key: "scim.manage" })
+    const provider = await loadScimProvider(tx, input.provider)
+    if (!provider) return []
+    if (provider.groupMappingMode !== input.mode) {
+      const groups = await tx.select({ teamId: ScimGroupTable.teamId }).from(ScimGroupTable)
+        .where(and(eq(ScimGroupTable.providerId, input.provider.providerId), eq(ScimGroupTable.organizationId, input.provider.organizationId)))
+      const teamIds = groups.flatMap((group) => group.teamId ? [group.teamId] : [])
+      if (teamIds.length > 0) {
+        await tx.update(TeamTable).set({ grantsOrganizationAdmin: false })
+          .where(and(eq(TeamTable.organizationId, input.provider.organizationId), inArray(TeamTable.id, teamIds)))
+        await archiveTeamPermissionSets(tx, { organizationId: input.provider.organizationId, teamIds, actorMemberId: null, at: new Date() })
+        if (input.mode === "create_teams") {
+          await tx.delete(TeamMemberTable).where(inArray(TeamMemberTable.teamId, teamIds))
+        }
+      }
     }
-  }
+    if (input.teamLinks?.length) {
+      if (input.mode !== "create_teams" || !input.actorMemberId) throw new ScimTeamLinkConflict()
+      await linkScimTeams(tx, provider, input.actorMemberId, input.teamLinks)
+    }
+    if (input.mode === "metadata_only" || provider.groupMappingMode !== input.mode) {
+      await tx.update(ScimGroupMemberTable).set({ teamMemberId: null })
+        .where(and(eq(ScimGroupMemberTable.providerId, provider.providerId), eq(ScimGroupMemberTable.organizationId, provider.organizationId)))
+    }
+    await tx.update(ScimProviderTable)
+      .set({ groupMappingMode: input.mode, updatedAt: new Date() })
+      .where(eq(ScimProviderTable.id, input.provider.id))
+    if (input.mode === "create_teams") {
+      const nextProvider = { ...provider, groupMappingMode: input.mode }
+      const groups = await listScimGroups(nextProvider, tx)
+      for (const group of groups) {
+        const members = await loadGroupMembers(group.id, tx)
+        await replaceScimGroupMembers(tx, {
+          provider: nextProvider,
+          group,
+          members: members.flatMap((member) => member.remoteUserId
+            ? [{ value: member.remoteUserId }]
+            : []),
+        })
+      }
+    }
+    return appendDomainChanges(tx, capture, [scimGroupMappingUpdatedEvent(provider.organizationId, provider, input.mode)])
+  }, async (tx) => scimUsageMembers(tx, input.provider, await listScimGroups(input.provider, tx)))
 }
 
 export async function reconcileScimGroupsForUser(input: {
   provider: ScimProvider
   userId: typeof AuthUserTable.$inferSelect.id
 }) {
-  const memberships = await db
-    .select()
-    .from(ScimGroupMemberTable)
-    .where(or(
-      eq(ScimGroupMemberTable.remoteUserId, input.userId),
-      eq(ScimGroupMemberTable.userId, input.userId),
-    ))
-  if (memberships.length === 0) {
-    return
-  }
-
-  const groupIds = [...new Set(memberships.map((member) => member.groupId))]
-  const groups = await db
-    .select()
-    .from(ScimGroupTable)
-    .where(and(
-      inArray(ScimGroupTable.id, groupIds),
-      eq(ScimGroupTable.providerId, input.provider.providerId),
-      eq(ScimGroupTable.organizationId, input.provider.organizationId),
-    ))
-  const groupsById = new Map(groups.map((group) => [group.id, group]))
-
-  for (const member of memberships) {
-    const group = groupsById.get(member.groupId)
-    if (group && !member.teamMemberId) {
-      await attachGroupMemberToTeam({ provider: input.provider, group, member })
+  return withOrganizationMembershipUsageMutation(input.provider.organizationId, async (tx) => {
+    const provider = await loadScimProvider(tx, input.provider)
+    if (!provider) return
+    const memberships = await tx
+      .select()
+      .from(ScimGroupMemberTable)
+      .where(and(
+        eq(ScimGroupMemberTable.organizationId, provider.organizationId),
+        eq(ScimGroupMemberTable.providerId, provider.providerId),
+        or(eq(ScimGroupMemberTable.remoteUserId, input.userId), eq(ScimGroupMemberTable.userId, input.userId)),
+      ))
+    if (memberships.length === 0) {
+      return
     }
-  }
+
+    const groupIds = [...new Set(memberships.map((member) => member.groupId))]
+    const groups = await tx
+      .select()
+      .from(ScimGroupTable)
+      .where(and(
+        inArray(ScimGroupTable.id, groupIds),
+        eq(ScimGroupTable.providerId, provider.providerId),
+        eq(ScimGroupTable.organizationId, provider.organizationId),
+      ))
+    const groupsById = new Map(groups.map((group) => [group.id, group]))
+
+    for (const member of memberships) {
+      const group = groupsById.get(member.groupId)
+      if (group && !member.teamMemberId) {
+        await attachGroupMemberToTeam(tx, { provider, group, member })
+      }
+    }
+  }, async (tx) => (await tx.select({ id: MemberTable.id }).from(MemberTable).where(and(eq(MemberTable.organizationId, input.provider.organizationId), eq(MemberTable.userId, input.userId)))).map((row) => row.id))
 }
 
-export async function getScimManagedTeamIds(organizationId: ScimProvider["organizationId"]) {
-  const rows = await db
+export async function getScimManagedTeamIds(organizationId: ScimProvider["organizationId"], database: Pick<typeof db, "select"> = db) {
+  const rows = await database
     .select({ teamId: ScimGroupTable.teamId })
     .from(ScimGroupTable)
     .innerJoin(ScimProviderTable, eq(ScimProviderTable.providerId, ScimGroupTable.providerId))
@@ -583,8 +698,8 @@ export async function getScimManagedTeamIds(organizationId: ScimProvider["organi
 export async function isScimManagedTeam(input: {
   organizationId: ScimProvider["organizationId"]
   teamId: typeof TeamTable.$inferSelect.id
-}) {
-  const rows = await db
+}, database: Pick<typeof db, "select"> = db) {
+  const rows = await database
     .select({ id: ScimGroupTable.id })
     .from(ScimGroupTable)
     .innerJoin(ScimProviderTable, eq(ScimProviderTable.providerId, ScimGroupTable.providerId))

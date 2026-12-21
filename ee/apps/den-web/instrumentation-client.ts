@@ -1,4 +1,8 @@
 import * as Sentry from "@sentry/nextjs";
+import posthog from "posthog-js";
+import { captureWebAcquisition } from "./app/(den)/_lib/acquisition";
+import { beforeSendPosthog } from "./posthog-privacy";
+import { posthogUiHost } from "./posthog-ui";
 
 import { parseBrowserObservabilityEnv } from "./observability/browser-config";
 import {
@@ -8,6 +12,37 @@ import {
   scrubText,
   scrubUnknownRecord,
 } from "./observability/scrub";
+
+if (typeof window !== "undefined") {
+  captureWebAcquisition();
+}
+
+const posthogToken = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+if (process.env.NODE_ENV === "production" && posthogToken && typeof window !== "undefined"
+  && window.location.origin === "https://app.openworklabs.com" && !window.posthog) {
+  try {
+    posthog.init(posthogToken, {
+      api_host: "/ow",
+      ui_host: posthogUiHost(),
+      defaults: "2026-05-30",
+      persistence: "localStorage",
+      cross_subdomain_cookie: false,
+      person_profiles: "identified_only",
+      capture_pageview: "history_change",
+      capture_pageleave: false,
+      autocapture: false,
+      rageclick: false,
+      disable_session_recording: true,
+      disable_surveys: true,
+      advanced_disable_flags: true,
+      save_referrer: false,
+      save_campaign_params: false,
+      before_send: beforeSendPosthog,
+    });
+    window.posthog = posthog;
+  } catch {
+  }
+}
 
 const config = parseBrowserObservabilityEnv({
   backend: process.env.NEXT_PUBLIC_DEN_OBSERVABILITY_BACKEND,

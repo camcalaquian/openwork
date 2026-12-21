@@ -8,10 +8,6 @@ export function getElectronBrowser() {
   return window.__OPENWORK_ELECTRON__?.browser ?? null;
 }
 
-// Bounds and points are sent in renderer CSS pixels. The Electron main process
-// converts them to window device-independent pixels using the authoritative
-// webContents zoom factor at apply time, so the renderer never needs to track
-// (and can never disagree with) the real zoom state.
 export function getNativeMenuPoint(
   el: HTMLElement | null,
   point?: { clientX: number; clientY: number },
@@ -32,40 +28,36 @@ export function getNativeMenuPoint(
   };
 }
 
-export function computeBounds(el: HTMLElement) {
-  const rect = el.getBoundingClientRect();
+type BrowserOccluderBounds = { x: number; y: number; width: number; height: number };
 
-  return {
-    x: rect.x,
-    y: rect.y,
-    width: rect.width,
-    height: rect.height,
-  };
+function isShownOverlay(overlay: Element): overlay is HTMLElement {
+  const OwnHTMLElement = overlay.ownerDocument.defaultView?.HTMLElement ?? HTMLElement;
+  return overlay instanceof OwnHTMLElement && overlay.getAttribute("aria-hidden") !== "true" && overlay.getClientRects().length > 0;
 }
 
-export function sameBounds(
-  left: { x: number; y: number; width: number; height: number } | null,
-  right: { x: number; y: number; width: number; height: number },
-) {
-  return Boolean(
-    left &&
-      left.x === right.x &&
-      left.y === right.y &&
-      left.width === right.width &&
-      left.height === right.height,
-  );
+function overlapsBounds(overlay: HTMLElement, bounds: BrowserOccluderBounds | null) {
+  if (!bounds) return false;
+  const rect = overlay.getBoundingClientRect();
+  return rect.right > bounds.x && rect.left < bounds.x + bounds.width
+    && rect.bottom > bounds.y && rect.top < bounds.y + bounds.height;
 }
 
-export function hasNativeBrowserOccluder() {
-  const overlays = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
-  for (const overlay of overlays) {
-    if (!(overlay instanceof HTMLElement)) {
-      continue;
-    }
-
-    if (overlay.offsetParent !== null || overlay.getClientRects().length > 0) {
-      return true;
-    }
+export function hasNativeBrowserOccluder({ bounds, exclude, doc, extendedOccluders = false }: {
+  bounds: BrowserOccluderBounds | null;
+  exclude?: Element | null;
+  doc: Document;
+  extendedOccluders?: boolean;
+}) {
+  const dialogs = extendedOccluders ? '[role="dialog"], [role="alertdialog"], dialog[open]' : '[role="dialog"], [role="alertdialog"]';
+  const OwnHTMLElement = doc.defaultView?.HTMLElement ?? HTMLElement;
+  for (const overlay of doc.querySelectorAll(dialogs)) {
+    if (overlay === exclude || !(overlay instanceof OwnHTMLElement)) continue;
+    if (extendedOccluders ? isShownOverlay(overlay) : overlay.offsetParent !== null || overlay.getClientRects().length > 0) return true;
+  }
+  const overlays = extendedOccluders ? '[role="menu"], [role="listbox"], [role="tooltip"]' : '[role="menu"]';
+  for (const overlay of doc.querySelectorAll(overlays)) {
+    const isMenu = overlay.getAttribute("role") === "menu";
+    if ((isMenu || !exclude?.contains(overlay)) && isShownOverlay(overlay) && overlapsBounds(overlay, bounds)) return true;
   }
   return false;
 }

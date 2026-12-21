@@ -1,12 +1,18 @@
 import { describeRoute } from "hono-openapi"
-import type { Hono } from "hono"
+import type { Context, Hono } from "hono"
 import { resolver } from "hono-openapi"
 import { normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import { z } from "zod"
 import { auth } from "../../auth.js"
-import { deleteScimProvisionedAccessForProvider, recordScimSyncFailure, recordScimSyncFailureFromBearerToken, resolveScimProviderFromBearerToken, syncExternalIdentityFromScimResource, syncExternalIdentityFromScimUserId } from "../../scim.js"
+import { db } from "../../db.js"
+import { env } from "../../env.js"
+import { checkScimRateLimit, getVerifiedScimProvider, withScimRateLimitContext, SCIM_RATE_LIMIT_WINDOW_MS, type ScimProviderRow } from "../../scim-rate-limit.js"
+import { isWellFormedScimBearerToken } from "../../scim-token-storage.js"
+import { betterAuthRequest } from "../../request-client-ip.js"
+import { rawRefusalAttribution } from "../../audit/better-auth.js"
+import { attributeAuditRequest, auditServiceAttribution } from "../../audit/request-capture.js"
+import { deleteScimProvisionedAccessForProvider, getScimBaseUrl, recordScimSyncFailure, recordScimSyncFailureFromBearerToken, resolveScimProviderFromBearerToken, syncExternalIdentityFromScimResource, syncExternalIdentityFromScimUserId } from "../../scim.js"
 import {
-  applyScimGroupPatch,
   createScimGroup,
   deleteScimGroup,
   getScimGroup,
@@ -19,6 +25,9 @@ import {
 } from "../../scim-groups.js"
 import { authenticatedRoute, tokenRoute } from "../../middleware/index.js"
 import { appLogger } from "../../observability/logger.js"
+import { createScimDiagnosticsMiddleware, timeScimDiagnosticStage } from "../../observability/scim-diagnostics.js"
+import { emptyObjectSchema, emptyResponse, scimJsonResponse } from "../../openapi.js"
+import { listOrganizationScimUsers, parseScimUserFilter } from "../../scim-user-list.js"
 import type { AuthContextVariables } from "../../session.js"
 
 const scimErrorSchema = z.object({
@@ -33,8 +42,8 @@ const logger = appLogger.child({ component: "scim_auth_routes" })
 
 const scimGroupMemberSchema = z.object({
   value: z.string().trim().min(1),
-  display: z.string().optional(),
-  $ref: z.string().optional(),
+  display: z.preprocess((value) => value === null ? undefined : value, z.string().optional()),
+  $ref: z.preprocess((value) => value === null ? undefined : value, z.string().optional()),
 }).passthrough()
 
 const scimGroupInputSchema = z.object({
@@ -56,31 +65,57 @@ const scimGroupPatchSchema = z.object({
   })).min(1),
 }).passthrough()
 
-function scimJson(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/scim+json" },
+function scimRoute(input: {
+  summary: string
+  description?: string
+  responses: Record<number, ReturnType<typeof scimJsonResponse> | ReturnType<typeof emptyResponse>>
+}) {
+  return describeRoute({
+    "x-mcp": false,
+    tags: ["SCIM"],
+    security: [{ scimBearerToken: [] }],
+    summary: input.summary,
+    description: input.description,
+    responses: {
+      ...input.responses,
+      401: scimJsonResponse("The SCIM bearer token was missing or invalid.", scimErrorSchema),
+    },
   })
 }
 
-function scimError(detail: string, status: number) {
+const scimResourceResponse = (description: string) => scimJsonResponse(description, emptyObjectSchema)
+
+function scimJson(body: unknown, status = 200, headers?: Record<string, string>) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/scim+json", ...headers },
+  })
+}
+
+function scimError(detail: string, status: number, headers?: Record<string, string>) {
   return scimJson({
     schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"],
     detail,
     status: String(status),
-  }, status)
+  }, status, headers)
 }
 
-async function resolveRequestScimProvider(request: Request) {
-  const bearerToken = readBearerToken(request.headers)
-  if (!bearerToken) {
-    return null
-  }
-  return resolveScimProviderFromBearerToken(bearerToken)
+async function attributeScimProvider(c: Context, provider: ScimProviderRow): Promise<Response | null> {
+  const audited = await attributeAuditRequest(c, {
+    organizationId: provider.organizationId, ...auditServiceAttribution("scim", provider.providerId),
+  })
+  return audited.ok ? null : audited.response
+}
+
+async function authorizeScimRequest(c: Context): Promise<{ provider: ScimProviderRow; response?: undefined } | { provider?: undefined; response: Response }> {
+  const provider = getVerifiedScimProvider()
+  if (!provider) return { response: scimError("Invalid SCIM token", 401) }
+  const blocked = await attributeScimProvider(c, provider)
+  return blocked ? { response: blocked } : { provider }
 }
 
 async function appendScimMetadataResource(request: Request, resource: Record<string, unknown>) {
-  const response = await auth.handler(request)
+  const response = await auth.handler(betterAuthRequest(request))
   if (!response.ok) {
     return response
   }
@@ -126,6 +161,29 @@ function failedScimSync(action: ScimSyncAction, error: unknown): ScimSyncResult 
 
 function isScimResource(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
+}
+
+async function readScimDeactivation(request: Request): Promise<boolean> {
+  const body: unknown = await request.clone().json().catch(() => null)
+  if (!isScimResource(body)) {
+    return false
+  }
+
+  if (request.method.toUpperCase() === "PUT") {
+    return body.active === false
+  }
+  if (request.method.toUpperCase() !== "PATCH" || !Array.isArray(body.Operations)) {
+    return false
+  }
+
+  return body.Operations.some((operation: unknown) => {
+    if (!isScimResource(operation) || typeof operation.op !== "string" || operation.op.toLowerCase() !== "replace") {
+      return false
+    }
+    const value = operation.value
+    return (isScimResource(value) && value.active === false)
+      || (operation.path === "active" && (value === false || value === "False"))
+  })
 }
 
 async function getScimResponsePayload(response: Response) {
@@ -183,11 +241,12 @@ export async function syncScimMutationFromResponse(input: {
   const syncUserId = input.syncUserId ?? syncExternalIdentityFromScimUserId
 
   if (input.response.status === 204 && input.fallbackUserId) {
+    const fallbackUserId = input.fallbackUserId
     try {
-      const synced = await syncUserId({
+      const synced = await timeScimDiagnosticStage("den_mirror_ms", () => syncUserId({
         bearerToken: input.bearerToken,
-        userId: normalizeDenTypeId("user", input.fallbackUserId),
-      })
+        userId: normalizeDenTypeId("user", fallbackUserId),
+      }))
       if (!synced) {
         return failedScimSync("sync_user_id", "external identity sync returned false")
       }
@@ -203,10 +262,10 @@ export async function syncScimMutationFromResponse(input: {
   }
 
   try {
-    const synced = await syncResource({
+    const synced = await timeScimDiagnosticStage("den_mirror_ms", () => syncResource({
       bearerToken: input.bearerToken,
       resource: payload,
-    })
+    }))
     if (!synced) {
       return failedScimSync("sync_resource", "external identity sync returned false")
     }
@@ -218,6 +277,32 @@ export async function syncScimMutationFromResponse(input: {
 }
 
 export function registerScimAuthRoutes<T extends { Variables: AuthContextVariables }>(app: Hono<T>) {
+  app.use("/api/auth/scim/v2/*", createScimDiagnosticsMiddleware({
+    resolveProvider: resolveScimProviderFromBearerToken,
+    logger,
+  }))
+  app.use("/api/auth/scim/v2/*", async (c, next) => {
+    const token = readBearerToken(c.req.raw.headers)
+    if (token && !isWellFormedScimBearerToken(token)) return scimError("Invalid SCIM token", 401)
+    const provider = token ? await resolveScimProviderFromBearerToken(token) : null
+    if (!env.devMode) {
+      const retryAfter = await checkScimRateLimit(c.req.raw.headers, provider)
+      if (retryAfter !== null) {
+        return scimError("Too many SCIM requests. Retry after the indicated delay.", 429, {
+          "Retry-After": String(Math.min(retryAfter, Math.ceil(SCIM_RATE_LIMIT_WINDOW_MS / 1000))),
+          "Cache-Control": "no-store",
+        })
+      }
+    }
+    if (provider) return withScimRateLimitContext(provider, next)
+    const isDiscoveryRead = c.req.method === "GET"
+      && /^\/api\/auth\/scim\/v2\/(?:ServiceProviderConfig|(?:Schemas|ResourceTypes)(?:\/[^/]+)?)\/?$/.test(c.req.path)
+    if (isDiscoveryRead) {
+      return withScimRateLimitContext(null, next)
+    }
+    return scimError(token ? "Invalid SCIM token" : "SCIM token is required", 401)
+  })
+
   const rejectManagementRoute = (c: {
     get: (key: "user") => AuthContextVariables["user"]
     json: (object: unknown, status?: number | { status: number }) => Response
@@ -231,6 +316,16 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
       error: "forbidden",
       message: "Use the organization SCIM endpoints instead of the raw Better Auth management routes.",
     }, 403)
+  }
+
+  const refusalAttribution = async (userId: string | null | undefined, activeOrganizationId: string | null | undefined, body: unknown) => {
+    if (!userId) return null
+    const requested = typeof body === "object" && body !== null ? Object.getOwnPropertyDescriptor(body, "organizationId")?.value : undefined
+    return rawRefusalAttribution({
+      userId,
+      requestedOrganizationId: typeof requested === "string" && requested.trim() ? requested.trim() : null,
+      activeOrganizationId: activeOrganizationId ?? null,
+    })
   }
 
   app.post(
@@ -253,7 +348,11 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
       },
     }),
     authenticatedRoute(),
-    (c) => rejectManagementRoute(c),
+    async (c) => {
+      const attribution = await refusalAttribution(c.get("user")?.id, c.get("session")?.activeOrganizationId, await c.req.json().catch(() => null))
+      if (attribution) await attributeAuditRequest(c, attribution)
+      return rejectManagementRoute(c)
+    },
   )
 
   app.get(
@@ -322,12 +421,24 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
       },
     }),
     authenticatedRoute(),
-    (c) => rejectManagementRoute(c),
+    async (c) => {
+      const attribution = await refusalAttribution(c.get("user")?.id, c.get("session")?.activeOrganizationId, await c.req.json().catch(() => null))
+      if (attribution) await attributeAuditRequest(c, attribution)
+      return rejectManagementRoute(c)
+    },
   )
 
-  app.get("/api/auth/scim/v2/Schemas/urn:ietf:params:scim:schemas:core:2.0:Group", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.get(
+    "/api/auth/scim/v2/Schemas/urn:ietf:params:scim:schemas:core:2.0:Group",
+    scimRoute({
+      summary: "Get the SCIM Group schema",
+      description: "Returns the SCIM core Group schema definition (RFC 7643 section 4.2) so identity providers can discover supported attributes.",
+      responses: { 200: scimResourceResponse("SCIM Group schema.") },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
     return scimJson({
       id: SCIM_GROUP_SCHEMA,
       name: "Group",
@@ -338,22 +449,39 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
       ],
       meta: { resourceType: "Schema", location: `${c.req.url}` },
     })
-  })
+    },
+  )
 
-  app.get("/api/auth/scim/v2/Schemas", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.get(
+    "/api/auth/scim/v2/Schemas",
+    scimRoute({
+      summary: "List SCIM schemas",
+      description: "Returns the SCIM schemas this server supports (RFC 7644 section 4), combining the Better Auth User schema with the Den Group schema.",
+      responses: { 200: scimResourceResponse("SCIM ListResponse of schemas.") },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
     return appendScimMetadataResource(c.req.raw, {
       id: SCIM_GROUP_SCHEMA,
       name: "Group",
       description: "Group",
       meta: { resourceType: "Schema", location: `${c.req.url}/${SCIM_GROUP_SCHEMA}` },
     })
-  })
+    },
+  )
 
-  app.get("/api/auth/scim/v2/ResourceTypes/Group", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.get(
+    "/api/auth/scim/v2/ResourceTypes/Group",
+    scimRoute({
+      summary: "Get the SCIM Group resource type",
+      responses: { 200: scimResourceResponse("SCIM Group ResourceType.") },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
     return scimJson({
       schemas: ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
       id: "Group",
@@ -362,11 +490,20 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
       schema: SCIM_GROUP_SCHEMA,
       schemaExtensions: [],
     })
-  })
+    },
+  )
 
-  app.get("/api/auth/scim/v2/ResourceTypes", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.get(
+    "/api/auth/scim/v2/ResourceTypes",
+    scimRoute({
+      summary: "List SCIM resource types",
+      description: "Returns the SCIM resource types this server supports (RFC 7644 section 4), combining the Better Auth User type with the Den Group type.",
+      responses: { 200: scimResourceResponse("SCIM ListResponse of resource types.") },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
     return appendScimMetadataResource(c.req.raw, {
       schemas: ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
       id: "Group",
@@ -375,11 +512,21 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
       schema: SCIM_GROUP_SCHEMA,
       schemaExtensions: [],
     })
-  })
+    },
+  )
 
-  app.get("/api/auth/scim/v2/Groups", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.get(
+    "/api/auth/scim/v2/Groups",
+    scimRoute({
+      summary: "List SCIM groups",
+      description: "Lists the organization's SCIM-managed groups. Supports the `filter` (displayName or externalId equality), `startIndex` and `count` query parameters from RFC 7644 section 3.4.2.",
+      responses: { 200: scimResourceResponse("SCIM ListResponse of Group resources.") },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    const provider = authorized.provider
 
     const groups = await listScimGroups(provider)
     const filter = c.req.query("filter")?.trim() ?? ""
@@ -405,71 +552,135 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
       itemsPerPage: page.length,
       Resources: page,
     })
-  })
+    },
+  )
 
-  app.post("/api/auth/scim/v2/Groups", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.post(
+    "/api/auth/scim/v2/Groups",
+    scimRoute({
+      summary: "Create a SCIM group",
+      responses: {
+        201: scimResourceResponse("The created SCIM Group resource."),
+        400: scimJsonResponse("The request body was not a valid SCIM Group resource.", scimErrorSchema),
+        409: scimJsonResponse("A group with the same displayName or externalId already exists.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    const provider = authorized.provider
     const parsed = scimGroupInputSchema.safeParse(await c.req.json().catch(() => null))
     if (!parsed.success) return scimError("Invalid SCIM Group resource", 400)
     const result = await createScimGroup({ provider, value: parsed.data })
     if (!result.ok) return scimError(result.detail, result.status)
     const baseUrl = c.req.url.replace(/\/Groups$/, "")
-    return scimJson(await serializeScimGroup(result.group, baseUrl), 201)
-  })
+    return scimJson(await serializeScimGroup(result.group, baseUrl, db.$primary), 201)
+    },
+  )
 
-  app.get("/api/auth/scim/v2/Groups/:groupId", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.get(
+    "/api/auth/scim/v2/Groups/:groupId",
+    scimRoute({
+      summary: "Get a SCIM group",
+      responses: {
+        200: scimResourceResponse("The SCIM Group resource."),
+        404: scimJsonResponse("The group does not exist.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    const provider = authorized.provider
     const group = await getScimGroup({ provider, groupId: c.req.param("groupId") })
     if (!group) return scimError("Group not found", 404)
     const baseUrl = c.req.url.replace(/\/Groups\/[^/]+$/, "")
     return scimJson(await serializeScimGroup(group, baseUrl))
-  })
+    },
+  )
 
-  app.put("/api/auth/scim/v2/Groups/:groupId", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.put(
+    "/api/auth/scim/v2/Groups/:groupId",
+    scimRoute({
+      summary: "Replace a SCIM group",
+      responses: {
+        200: scimResourceResponse("The replaced SCIM Group resource."),
+        400: scimJsonResponse("The request body was not a valid SCIM Group resource.", scimErrorSchema),
+        404: scimJsonResponse("The group does not exist.", scimErrorSchema),
+        409: scimJsonResponse("Another group already uses the requested displayName or externalId.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    const provider = authorized.provider
     const parsed = scimGroupInputSchema.safeParse(await c.req.json().catch(() => null))
     if (!parsed.success) return scimError("Invalid SCIM Group resource", 400)
     const result = await updateScimGroup({ provider, groupId: c.req.param("groupId"), value: parsed.data })
     if (!result.ok) return scimError(result.detail, result.status)
     const baseUrl = c.req.url.replace(/\/Groups\/[^/]+$/, "")
-    return scimJson(await serializeScimGroup(result.group, baseUrl))
-  })
+    return scimJson(await serializeScimGroup(result.group, baseUrl, db.$primary))
+    },
+  )
 
-  app.patch("/api/auth/scim/v2/Groups/:groupId", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.patch(
+    "/api/auth/scim/v2/Groups/:groupId",
+    scimRoute({
+      summary: "Patch a SCIM group",
+      description: "Applies an RFC 7644 section 3.5.2 PatchOp (add, remove, replace) to the group and returns the updated resource.",
+      responses: {
+        200: scimResourceResponse("The patched SCIM Group resource."),
+        400: scimJsonResponse("The request body was not a valid SCIM PatchOp.", scimErrorSchema),
+        404: scimJsonResponse("The group does not exist.", scimErrorSchema),
+        409: scimJsonResponse("Another group already uses the requested displayName or externalId.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    const provider = authorized.provider
     const parsed = scimGroupPatchSchema.safeParse(await c.req.json().catch(() => null))
     if (!parsed.success || (parsed.data.schemas && !parsed.data.schemas.includes(SCIM_PATCH_SCHEMA))) {
       return scimError("Invalid SCIM PATCH request", 400)
     }
-    const group = await getScimGroup({ provider, groupId: c.req.param("groupId") })
-    if (!group) return scimError("Group not found", 404)
     const baseUrl = c.req.url.replace(/\/Groups\/[^/]+$/, "")
-    const current = await serializeScimGroup(group, baseUrl)
-    const value = applyScimGroupPatch({ current, operations: parsed.data.Operations })
-    const result = await updateScimGroup({ provider, groupId: group.id, value })
+    const result = await updateScimGroup({ provider, groupId: c.req.param("groupId"), operations: parsed.data.Operations })
     if (!result.ok) return scimError(result.detail, result.status)
-    return scimJson(await serializeScimGroup(result.group, baseUrl))
-  })
+    return scimJson(await serializeScimGroup(result.group, baseUrl, db.$primary))
+    },
+  )
 
-  app.delete("/api/auth/scim/v2/Groups/:groupId", tokenRoute, async (c) => {
-    const provider = await resolveRequestScimProvider(c.req.raw)
-    if (!provider) return scimError("Invalid SCIM token", 401)
+  app.delete(
+    "/api/auth/scim/v2/Groups/:groupId",
+    scimRoute({
+      summary: "Delete a SCIM group",
+      responses: {
+        204: emptyResponse("The group was deleted."),
+        404: scimJsonResponse("The group does not exist.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    const provider = authorized.provider
     const result = await deleteScimGroup({ provider, groupId: c.req.param("groupId") })
     if (!result.ok) return scimError(result.detail, result.status)
     return new Response(null, { status: 204 })
-  })
+    },
+  )
 
   app.delete(
     "/api/auth/scim/v2/Users/:userId",
     describeRoute({
       hide: true,
       tags: ["Authentication"],
+      security: [{ scimBearerToken: [] }],
       summary: "Delete SCIM provisioned org access",
-      description: "Tombstones the organization member and deletes the global user only when no other active organization membership remains.",
+      description: "Removes the organization's access for one of its own users. The global user is deleted only when this SCIM connection provisioned them and no other active organization membership remains; a user the organization does not know answers 404.",
       responses: {
         204: {
           description: "SCIM provisioned org access deleted.",
@@ -494,11 +705,6 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
     }),
     tokenRoute,
     async (c) => {
-      const bearerToken = readBearerToken(c.req.raw.headers)
-      if (!bearerToken) {
-        return c.json({ detail: "SCIM token is required" }, 401)
-      }
-
       let normalizedUserId
       try {
         normalizedUserId = normalizeDenTypeId("user", c.req.param("userId"))
@@ -506,10 +712,9 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
         return c.json({ detail: "User not found" }, 404)
       }
 
-      const provider = await resolveScimProviderFromBearerToken(bearerToken)
-      if (!provider) {
-        return c.json({ detail: "Invalid SCIM token" }, 401)
-      }
+      const authorized = await authorizeScimRequest(c)
+      if (!authorized.provider) return authorized.response
+      const provider = authorized.provider
 
       let deleted: Awaited<ReturnType<typeof deleteScimProvisionedAccessForProvider>>
       try {
@@ -553,26 +758,62 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
     },
   )
 
-  const handleScimMutation = async (c: { req: { raw: Request; param: (key: string) => string } }) => {
+  const handleScimMutation = async (c: Context) => {
     const bearerToken = readBearerToken(c.req.raw.headers)
-    const response = await auth.handler(c.req.raw)
-    if (!bearerToken) {
-      return response
+    const userIdParam = c.req.param("userId")
+    const method = c.req.raw.method.toUpperCase()
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    if (!bearerToken) return scimError("SCIM token is required", 401)
+    if (
+      userIdParam
+      && (method === "PATCH" || method === "PUT")
+      && await readScimDeactivation(c.req.raw)
+    ) {
+      const provider = authorized.provider
+      const normalizedUserId = maybeNormalizeUserId(userIdParam)
+      if (!normalizedUserId) {
+        return scimError("User not found", 404)
+      }
+      const resource = { id: normalizedUserId, active: false }
+      const deprovisioned = await timeScimDiagnosticStage("den_mirror_ms", () => deleteScimProvisionedAccessForProvider({ provider, userId: normalizedUserId }))
+      if (!deprovisioned.ok && deprovisioned.status === 404) {
+        return scimError(deprovisioned.body.detail, 404)
+      }
+      if (!deprovisioned.ok) {
+        await recordScimFailureSafely(() =>
+          recordScimSyncFailure({
+            provider,
+            action: "sync_resource",
+            userId: normalizedUserId,
+            payloadJson: resource,
+            error: "SCIM deactivation sync failed",
+          }),
+        )
+        return scimJson({
+          schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"],
+          detail: "SCIM deactivation sync failed; retry later.",
+          status: "500",
+          action: "sync_resource",
+        }, 500)
+      }
+      return new Response(null, { status: 204 })
     }
 
+    const response = await timeScimDiagnosticStage("better_auth_ms", () => auth.handler(betterAuthRequest(c.req.raw)))
     const syncResult = await syncScimMutationFromResponse({
       bearerToken,
       response,
-      fallbackUserId: c.req.param("userId") || undefined,
+      fallbackUserId: userIdParam || undefined,
     })
     if (!syncResult.ok) {
       await recordScimFailureSafely(async () =>
         recordScimSyncFailureFromBearerToken({
           bearerToken,
           action: syncResult.action,
-          userId: maybeNormalizeUserId(c.req.param("userId")),
+          userId: maybeNormalizeUserId(userIdParam),
           payloadJson: response.status === 204
-            ? { userId: c.req.param("userId") }
+            ? { userId: userIdParam }
             : await getScimResponsePayload(response),
           error: syncResult.message,
         }),
@@ -582,7 +823,84 @@ export function registerScimAuthRoutes<T extends { Variables: AuthContextVariabl
     return response
   }
 
-  app.post("/api/auth/scim/v2/Users", tokenRoute, async (c) => handleScimMutation(c))
-  app.put("/api/auth/scim/v2/Users/:userId", tokenRoute, async (c) => handleScimMutation(c))
-  app.patch("/api/auth/scim/v2/Users/:userId", tokenRoute, async (c) => handleScimMutation(c))
+  const listUsers = async (c: Context) => {
+    const authorized = await authorizeScimRequest(c)
+    if (!authorized.provider) return authorized.response
+    const filter = parseScimUserFilter(c.req.query("filter"))
+    if (filter === false) {
+      return scimJson({
+        schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"],
+        detail: "Expected a userName or externalId equality filter",
+        scimType: "invalidFilter",
+        status: "400",
+      }, 400)
+    }
+    return scimJson(await listOrganizationScimUsers({
+      provider: authorized.provider,
+      baseUrl: getScimBaseUrl(),
+      filter,
+      startIndex: c.req.query("startIndex"),
+      count: c.req.query("count"),
+    }))
+  }
+  app.get(
+    "/api/auth/scim/v2/Users",
+    scimRoute({
+      summary: "List SCIM users",
+      description: "Lists the organization's SCIM users. Supports userName or externalId equality filters and one-based startIndex pagination. Count defaults to and is capped at 100.",
+      responses: {
+        200: scimResourceResponse("SCIM ListResponse of User resources."),
+        400: scimJsonResponse("The user filter is invalid or unsupported.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    listUsers,
+  )
+  app.get("/api/auth/scim/v2/Users/", describeRoute({ hide: true }), tokenRoute, listUsers)
+
+  const scimUserMutationDescription = "Forwarded to the Better Auth SCIM server after the bearer token is validated; the resulting user is then synchronized into the organization's membership."
+  app.post(
+    "/api/auth/scim/v2/Users",
+    scimRoute({
+      summary: "Create a SCIM user",
+      description: scimUserMutationDescription,
+      responses: {
+        201: scimResourceResponse("The created SCIM User resource."),
+        400: scimJsonResponse("The request body was not a valid SCIM User resource.", scimErrorSchema),
+        409: scimJsonResponse("A user with the same userName already exists.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => handleScimMutation(c),
+  )
+  app.put(
+    "/api/auth/scim/v2/Users/:userId",
+    scimRoute({
+      summary: "Replace a SCIM user",
+      description: scimUserMutationDescription,
+      responses: {
+        200: scimResourceResponse("The replaced SCIM User resource."),
+        204: emptyResponse("The user was deactivated and their organization access removed."),
+        400: scimJsonResponse("The request body was not a valid SCIM User resource.", scimErrorSchema),
+        404: scimJsonResponse("The user does not exist.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => handleScimMutation(c),
+  )
+  app.patch(
+    "/api/auth/scim/v2/Users/:userId",
+    scimRoute({
+      summary: "Patch a SCIM user",
+      description: scimUserMutationDescription,
+      responses: {
+        200: scimResourceResponse("The patched SCIM User resource."),
+        204: emptyResponse("The user was deactivated and their organization access removed."),
+        400: scimJsonResponse("The request body was not a valid SCIM PatchOp.", scimErrorSchema),
+        404: scimJsonResponse("The user does not exist.", scimErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => handleScimMutation(c),
+  )
 }

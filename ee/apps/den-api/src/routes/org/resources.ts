@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, or } from "@openwork-ee/den-db/drizzle"
+import { and, desc, eq, inArray, isNull, sql } from "@openwork-ee/den-db/drizzle"
 import {
   ConfigObjectTable,
   LlmProviderAccessTable,
@@ -14,7 +14,7 @@ import { describeRoute } from "hono-openapi"
 import { z } from "zod"
 import { db } from "../../db.js"
 import { env } from "../../env.js"
-import { memberFacingMcpConnectionsEnabled } from "../../capability-sources/external-mcp-rollout.js"
+import { organizationAllowsManagedModels } from "../../inference.js"
 import { listAccessibleMarketplaceCapabilityReferences } from "../../mcp/marketplace-capabilities.js"
 import {
   type MemberTeamsContext,
@@ -22,6 +22,7 @@ import {
   resolveMemberTeamsMiddleware,
 } from "../../middleware/index.js"
 import { jsonResponse, unauthorizedSchema } from "../../openapi.js"
+import { listAccessibleLlmProviderAccess } from "./llm-provider-access.js"
 import { resolvePluginArchResourceRole, type PluginArchActorContext } from "./plugin-system/access.js"
 import type { OrgRouteVariables } from "./shared.js"
 
@@ -102,27 +103,24 @@ async function listAccessibleLlmProviders(input: {
   organizationId: OrganizationId
   teamIds: TeamId[]
 }) {
-  const accessWhere = input.teamIds.length > 0
-    ? and(
-        eq(LlmProviderTable.organizationId, input.organizationId),
-        or(
-          eq(LlmProviderAccessTable.orgMembershipId, input.currentMemberId),
-          inArray(LlmProviderAccessTable.teamId, input.teamIds),
-        ),
-      )
-    : and(
-        eq(LlmProviderTable.organizationId, input.organizationId),
-        eq(LlmProviderAccessTable.orgMembershipId, input.currentMemberId),
-      )
+  const access = await listAccessibleLlmProviderAccess(input)
+  const providerIds = [...new Set(access.map((entry) => entry.llmProviderId))]
+  if (providerIds.length === 0) {
+    return {}
+  }
 
+  const managedModelsAllowed = await organizationAllowsManagedModels(input.organizationId)
   const rows = await db
     .select({
       id: LlmProviderTable.id,
       updatedAt: LlmProviderTable.updatedAt,
     })
-    .from(LlmProviderAccessTable)
-    .innerJoin(LlmProviderTable, eq(LlmProviderAccessTable.llmProviderId, LlmProviderTable.id))
-    .where(accessWhere)
+    .from(LlmProviderTable)
+    .where(and(
+      eq(LlmProviderTable.organizationId, input.organizationId),
+      inArray(LlmProviderTable.id, providerIds),
+      managedModelsAllowed ? undefined : sql`${LlmProviderTable.source} <> 'openwork'`,
+    ))
     .orderBy(desc(LlmProviderTable.updatedAt), desc(LlmProviderTable.id))
 
   const providers: Record<string, string> = {}
@@ -257,6 +255,7 @@ export function registerOrgResourceRoutes<T extends { Variables: OrgRouteVariabl
   app.get(
     "/v1/resources/marketplace-capabilities",
     describeRoute({
+      "x-mcp": false,
       tags: ["Resources"],
       summary: "List assigned marketplace capabilities",
       description: "Returns grant-scoped marketplace capability references for the current member. Organization administration visibility never expands this desktop and agent inventory.",
@@ -282,17 +281,20 @@ export function registerOrgResourceRoutes<T extends { Variables: OrgRouteVariabl
           orgMembershipId: organizationContext.currentMember.id,
           teamIds,
         },
-        enabled: memberFacingMcpConnectionsEnabled(organizationContext.organization.metadata, {
-          gatingEnabled: env.mcpConnectionsGatingEnabled,
-        }),
       })
-      return c.json({ items })
+      return c.json({
+        items: items.map((item) => ({
+          ...item,
+          objectType: item.objectType === "workflow" ? "script" : item.objectType,
+        })),
+      })
     },
   )
 
   app.get(
     "/v1/resources",
     describeRoute({
+      "x-mcp": false,
       tags: ["Resources"],
       summary: "Get accessible resource snapshot",
       description: "Returns IDs and update timestamps for cloud resources visible to the current organization member.",

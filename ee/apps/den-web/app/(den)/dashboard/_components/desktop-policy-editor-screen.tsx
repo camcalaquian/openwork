@@ -1,12 +1,16 @@
 "use client";
 
+import { ExecutionPolicyFields, validateExecutionPolicy } from "./execution-policy-fields";
+import { desktopExecutionPolicySchema, type DesktopExecutionPolicy } from "@openwork/types/den/desktop-policies";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Laptop } from "lucide-react";
 import {
+  applyRestrictedDesktopPolicy,
   desktopPolicyDefaults,
   desktopPolicyKeys,
+  isRestrictedDesktopPolicyValue,
   type DesktopPolicyDocumentWrite,
   type DesktopPolicyValue,
 } from "@openwork/types/den/desktop-policies";
@@ -14,7 +18,7 @@ import { DashboardPageTemplate } from "../../_components/ui/dashboard-page-templ
 import { DenButton } from "../../_components/ui/button";
 import { DenInput } from "../../_components/ui/input";
 import { DenTextarea } from "../../_components/ui/textarea";
-import { getDesktopPoliciesRoute, getMembersRoute, getOrgAccessFlags } from "../../_lib/den-org";
+import { getDesktopPoliciesRoute, getMembersRoute, getTeamRoute, getOrgAccessFlags, permissionLockReason } from "../../_lib/den-org";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 import {
   createDesktopPolicy,
@@ -26,8 +30,12 @@ import {
 } from "./desktop-policy-data";
 import { EnterprisePlanNotice } from "./enterprise-plan-notice";
 
+type PolicyMode = "custom" | "restricted";
+
 type PolicyDraft = {
+  execution: DesktopExecutionPolicy;
   policyName: string;
+  mode: PolicyMode;
   policy: Required<DesktopPolicyValue>;
   priority: number;
   onboardingPromptsEnabled: boolean;
@@ -39,7 +47,9 @@ type PolicyDraft = {
 };
 
 const EMPTY_DRAFT: PolicyDraft = {
+  execution: desktopExecutionPolicySchema.parse({}),
   policyName: "New desktop policy",
+  mode: "custom",
   policy: { ...desktopPolicyDefaults },
   priority: 0,
   onboardingPromptsEnabled: false,
@@ -49,6 +59,21 @@ const EMPTY_DRAFT: PolicyDraft = {
   teamIds: [],
   roles: [],
 };
+
+const POLICY_MODES: Array<{ id: PolicyMode; name: string; description: string }> = [
+  {
+    id: "custom",
+    name: "Custom",
+    description: "Choose each capability below.",
+  },
+  {
+    id: "restricted",
+    name: "Restricted",
+    description:
+      "Members cannot change desktop settings, add providers or models, add workspaces, or install local extensions and MCP servers. Set command and browser restrictions below.",
+  },
+];
+const POLICY_MODE_HELP_ID = "desktop-policy-mode-help";
 
 const ONBOARDING_PROMPT_LABELS = ["First prompt", "Second prompt", "Optional third prompt"];
 const ONBOARDING_PROMPT_DESCRIPTION_MAX_LENGTH = 120;
@@ -65,9 +90,12 @@ function requiredPolicyValue(value: DesktopPolicyValue): Required<DesktopPolicyV
 function draftFromPolicy(policy: DenDesktopPolicy): PolicyDraft {
   const onboardingPrompts = policy.policy.onboardingPrompts ?? [];
   const onboardingPromptDescriptions = policy.policy.onboardingPromptDescriptions ?? [];
+  const policyValue = requiredPolicyValue(policy.policy);
   return {
+    execution: policy.policy.execution ?? desktopExecutionPolicySchema.parse({}),
     policyName: policy.policyName,
-    policy: requiredPolicyValue(policy.policy),
+    mode: isRestrictedDesktopPolicyValue(policyValue) ? "restricted" : "custom",
+    policy: policyValue,
     priority: policy.priority,
     onboardingPromptsEnabled: onboardingPrompts.length > 0,
     onboardingPromptTexts: [
@@ -181,6 +209,7 @@ function policyDocumentFromDraft(draft: PolicyDraft): DesktopPolicyDocumentWrite
     ? getOnboardingPromptDescriptions(draft, onboardingPrompts.length)
     : undefined;
   return {
+    execution: validateExecutionPolicy(draft.execution),
     ...draft.policy,
     ...(draft.onboardingPromptsEnabled
       ? onboardingPrompts !== undefined
@@ -223,10 +252,10 @@ export function DesktopPolicyEditorScreen({ desktopPolicyId }: { desktopPolicyId
   const access = getOrgAccessFlags(
     orgContext?.currentMember.role ?? "member",
     orgContext?.currentMember.isOwner ?? false,
-    orgContext?.roles,
+    orgContext?.currentMember.permissions,
   );
-  const canManage = access.canManageSettings;
-  const canView = access.canViewSettings;
+  const canManage = access.canManageDesktopPolicies;
+  const canView = access.canViewDesktopPolicies;
   const isEditing = Boolean(desktopPolicyId);
   const isDefault = policy?.isDefault === true;
   const listRoute = getDesktopPoliciesRoute(orgSlug);
@@ -236,10 +265,19 @@ export function DesktopPolicyEditorScreen({ desktopPolicyId }: { desktopPolicyId
   const priorityError = getPriorityError(draft, isDefault);
   const disabledPromptCopy = getDisabledPromptCopy(isDefault);
   const formDisabled = saving || togglingEnabled || !canManage;
+  const restrictedMode = draft.mode === "restricted";
+
+  const handleSelectMode = (mode: PolicyMode) => {
+    setDraft({
+      ...draft,
+      mode,
+      policy: mode === "restricted" ? applyRestrictedDesktopPolicy(draft.policy) : draft.policy,
+    });
+  };
 
   const handleSave = async () => {
     if (!canManage) {
-      setPageError("Only workspace owners and super-admins can save desktop policies.");
+      setPageError("You don't have permission to save desktop policies.");
       return;
     }
 
@@ -275,8 +313,6 @@ export function DesktopPolicyEditorScreen({ desktopPolicyId }: { desktopPolicyId
           roles: isDefault ? [] : draft.roles,
         };
         if (isEditing && desktopPolicyId) {
-          // Preserve the current enabled state when saving form edits; the
-          // dedicated Enable/Disable button is the only way to flip it.
           payload.isEnabled = policy?.isEnabled ?? true;
           await updateDesktopPolicy(desktopPolicyId, payload);
         } else {
@@ -295,7 +331,7 @@ export function DesktopPolicyEditorScreen({ desktopPolicyId }: { desktopPolicyId
 
   const handleToggleEnabled = async () => {
     if (!canManage) {
-      setPageError("Only workspace owners and super-admins can enable or disable desktop policies.");
+      setPageError("You don't have permission to enable or disable desktop policies.");
       return;
     }
     if (!policy || !desktopPolicyId || isDefault) return;
@@ -326,8 +362,7 @@ export function DesktopPolicyEditorScreen({ desktopPolicyId }: { desktopPolicyId
     <DashboardPageTemplate
       icon={Laptop}
       title={isEditing ? "Edit desktop policy" : "New desktop policy"}
-      description="Default policy values apply org-wide. Other policies can grant access to specific users or teams."
-      colors={["#F8FAFC", "#0F172A", "#38BDF8", "#A78BFA"]}
+      description="Advanced app defaults and grants. Manage team modes and permissions from Team → Access."
     >
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <Link
@@ -353,19 +388,27 @@ export function DesktopPolicyEditorScreen({ desktopPolicyId }: { desktopPolicyId
         <div className="rounded-[32px] border border-dashed border-gray-200 bg-white px-6 py-12 text-center text-[15px] text-gray-500">
           Desktop policy not found.
         </div>
+      ) : policy?.policy.access ? (
+        <section className="rounded-2xl border border-gray-200 bg-white p-6">
+          <h2 className="text-lg font-semibold">Managed in Team access</h2>
+          <p className="mt-2 text-sm text-gray-500">This configuration represents the team’s permissions. Change the mode and individual capabilities from the team’s Access page.</p>
+          {policy.assignments.flatMap((assignment) => assignment.teamId ? [
+            <DenButton key={assignment.teamId} className="mt-4" href={getTeamRoute(orgSlug, assignment.teamId)}>Open team access</DenButton>,
+          ] : [])}
+        </section>
       ) : !canView ? (
         <div className="rounded-[32px] border border-dashed border-gray-200 bg-white px-6 py-12 text-center text-[15px] text-gray-500">
-          Only workspace admins can view desktop policies.
+          {permissionLockReason("desktop_policies.view")}
         </div>
       ) : !isEditing && !canManage ? (
         <div className="rounded-[32px] border border-dashed border-gray-200 bg-white px-6 py-12 text-center text-[15px] text-gray-500">
-          Admins can view desktop policies. Owners and super-admins can create them.
+          {`You can view desktop policies. Creating them is locked. ${permissionLockReason("desktop_policies.manage")}`}
         </div>
       ) : (
         <section className="grid gap-5 rounded-[28px] border border-gray-200 bg-white p-6">
           {!canManage ? (
-            <div className="rounded-[22px] border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800">
-              Read-only: owners and super-admins can edit desktop policies.
+            <div className="rounded-[22px] border border-[var(--dls-border)] bg-[var(--dls-hover)] px-4 py-3 text-[13px] text-[var(--dls-text-primary)]">
+              {`Read only. ${permissionLockReason("desktop_policies.manage")}`}
             </div>
           ) : null}
           <div className="flex flex-wrap items-end gap-3">
@@ -419,31 +462,75 @@ export function DesktopPolicyEditorScreen({ desktopPolicyId }: { desktopPolicyId
             ) : null}
           </div>
 
+          <fieldset className="grid gap-3" aria-describedby={POLICY_MODE_HELP_ID} data-testid="desktop-policy-mode">
+            <legend className="text-[13px] font-medium text-gray-700">Policy mode</legend>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {POLICY_MODES.map((mode) => (
+                <label
+                  key={mode.id}
+                  className={`flex items-start gap-3 rounded-[22px] border px-5 py-4 ${
+                    draft.mode === mode.id ? "border-[var(--dls-border)] bg-[var(--dls-active)]" : "border-gray-200 bg-gray-50"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="desktop-policy-mode"
+                    className="mt-1 h-5 w-5"
+                    value={mode.id}
+                    checked={draft.mode === mode.id}
+                    onChange={() => handleSelectMode(mode.id)}
+                    disabled={formDisabled}
+                  />
+                  <span>
+                    <span className="block text-[14px] font-medium text-gray-950">{mode.name}</span>
+                    <span className="mt-1 block text-[13px] leading-6 text-gray-500">{mode.description}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+            <p id={POLICY_MODE_HELP_ID} className="text-[12px] text-gray-500">
+              {restrictedMode
+                ? isDefault
+                  ? "Locked capabilities stay off until you switch back to Custom."
+                  : "Targeted policies only grant capabilities. Apply Restricted to the default policy to lock members down."
+                : "Switch to Restricted to lock every capability to its restricted value."}
+            </p>
+          </fieldset>
+
           <div className="grid gap-3">
-            {definitions.map((definition) => (
-              <label
-                key={definition.id}
-                className="flex items-start justify-between gap-4 rounded-[22px] border border-gray-200 bg-gray-50 px-5 py-4"
-              >
-                <span>
-                  <span className="block text-[14px] font-medium text-gray-950">{definition.name}</span>
-                  <span className="mt-1 block text-[13px] leading-6 text-gray-500">{definition.description}</span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="mt-1 h-5 w-5"
-                  checked={draft.policy[definition.id] === true}
-                  onChange={(event) =>
-                    setDraft({
-                      ...draft,
-                      policy: { ...draft.policy, [definition.id]: event.target.checked },
-                    })
-                  }
-                  disabled={formDisabled}
-                />
-              </label>
-            ))}
+            {definitions.map((definition) => {
+              const locked = restrictedMode && definition.restrictedValue !== null;
+              return (
+                <label
+                  key={definition.id}
+                  className="flex items-start justify-between gap-4 rounded-[22px] border border-gray-200 bg-gray-50 px-5 py-4"
+                >
+                  <span>
+                    <span className="block text-[14px] font-medium text-gray-950">{definition.name}</span>
+                    <span className="mt-1 block text-[13px] leading-6 text-gray-500">{definition.description}</span>
+                    {locked ? (
+                      <span className="mt-1 block text-[12px] text-gray-500">Locked by Restricted mode.</span>
+                    ) : null}
+                  </span>
+                  <input
+                    type="checkbox"
+                    className="mt-1 h-5 w-5"
+                    data-desktop-policy-key={definition.id}
+                    checked={draft.policy[definition.id] === true}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        policy: { ...draft.policy, [definition.id]: event.target.checked },
+                      })
+                    }
+                    disabled={formDisabled || locked}
+                  />
+                </label>
+              );
+            })}
           </div>
+
+          <ExecutionPolicyFields value={draft.execution} disabled={formDisabled} onChange={(execution) => setDraft({ ...draft, execution })} />
 
           <div className="grid gap-4 rounded-[22px] border border-gray-200 bg-gray-50 px-5 py-4">
             <label className="flex items-start gap-3">

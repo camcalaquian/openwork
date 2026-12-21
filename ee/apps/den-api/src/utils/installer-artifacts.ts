@@ -1,5 +1,6 @@
 import { stat } from "node:fs/promises"
 import path from "node:path"
+import { resolveInstallerReleaseTag } from "../desktop-releases.js"
 import { env } from "../env.js"
 
 export type ConfiguredInstallerArtifact = {
@@ -10,13 +11,22 @@ export type ConfiguredInstallerArtifact = {
 
 export const DEFAULT_INSTALLER_RELEASE_REPO = "different-ai/openwork"
 
+type InstallerReleaseAssetOptions = { releaseRepo?: string; releaseTag?: string }
+type ExplicitInstallerReleaseAssetOptions = InstallerReleaseAssetOptions & { releaseTag: string }
+
+export function installerReleaseAssetUrl(fileName: string, options: ExplicitInstallerReleaseAssetOptions): string
+export function installerReleaseAssetUrl(fileName: string, options?: InstallerReleaseAssetOptions): Promise<string>
 export function installerReleaseAssetUrl(
   fileName: string,
-  options: { releaseRepo?: string; releaseTag?: string } = {},
+  options: InstallerReleaseAssetOptions = {},
 ) {
   const releaseRepo = options.releaseRepo ?? env.installerReleaseRepo
-  const releaseTag = options.releaseTag ?? env.installerReleaseTag
-  return `https://github.com/${releaseRepo}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(fileName)}`
+  if (options.releaseTag !== undefined) {
+    return `https://github.com/${releaseRepo}/releases/download/${encodeURIComponent(options.releaseTag)}/${encodeURIComponent(fileName)}`
+  }
+  return resolveInstallerReleaseTag().then((releaseTag) =>
+    `https://github.com/${releaseRepo}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(fileName)}`
+  )
 }
 
 export function installerLatestReleaseAssetUrl(
@@ -24,8 +34,6 @@ export function installerLatestReleaseAssetUrl(
   options: { releaseRepo?: string } = {},
 ) {
   const releaseRepo = options.releaseRepo ?? env.installerReleaseRepo
-  // GitHub latest only flips when publish-release un-drafts after release assets are ready,
-  // so this URL cannot 404 during a release window.
   return `https://github.com/${releaseRepo}/releases/latest/download/${encodeURIComponent(fileName)}`
 }
 
@@ -56,11 +64,6 @@ export function cloudDesktopReleaseAssetName(platform: string, releaseTag: strin
   return publicName?.replace(/^openwork-/, "openwork-cloud-") ?? null
 }
 
-/**
- * Resolves only an explicitly provisioned desktop artifact. The normal
- * internet-connected path redirects the browser to GitHub instead, so Den
- * never downloads or caches a release artifact on demand.
- */
 export async function resolveConfiguredInstallerArtifact(
   fileName: string,
 ): Promise<ConfiguredInstallerArtifact | null> {
@@ -74,7 +77,6 @@ export async function resolveConfiguredInstallerArtifact(
       return { filePath, fileName, size: artifact.size }
     }
   } catch {
-    // Missing or inaccessible artifacts are treated as unmounted.
   }
   return null
 }

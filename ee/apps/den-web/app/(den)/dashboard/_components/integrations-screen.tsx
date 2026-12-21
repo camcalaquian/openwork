@@ -1,11 +1,12 @@
 "use client";
 
+import { openDashboardAuthorization, openDashboardUrl } from "../../_lib/dashboard-host";
 import Link from "next/link";
 import { useState } from "react";
 import { Cable, Check, GitBranch, Loader2, Plus, Settings, Trash2 } from "lucide-react";
 import { getGithubIntegrationAccountRoute, getGithubIntegrationRoute, getGithubIntegrationSetupRoute } from "../../_lib/den-org";
 import { DenButton } from "../../_components/ui/button";
-import { DashboardPageTemplate } from "../../_components/ui/dashboard-page-template";
+import { DenNotice } from "../../_components/ui/notice";
 import { IntegrationConnectDialog } from "./integration-connect-dialog";
 import { IntegrationIcon } from "./integration-icon";
 import {
@@ -19,9 +20,9 @@ import {
 } from "./integration-data";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 
-export function IntegrationsScreen() {
+export function IntegrationsPanel() {
   const { orgSlug } = useOrgDashboard();
-  const { data: connections = [], isLoading, error } = useIntegrations();
+  const { data: connections = [], isLoading, error, refetch } = useIntegrations();
   const disconnect = useDisconnectIntegration();
   const startGithubInstall = useStartGithubInstall();
   const [dialogProvider, setDialogProvider] = useState<IntegrationProvider | null>(null);
@@ -36,7 +37,7 @@ export function IntegrationsScreen() {
       const result = await startGithubInstall.mutateAsync({
         returnPath: getGithubIntegrationRoute(orgSlug),
       });
-      window.location.assign(result.redirectUrl);
+      openDashboardAuthorization(result.redirectUrl, refetch);
     } catch {
       return;
     }
@@ -54,26 +55,21 @@ export function IntegrationsScreen() {
   const providers = Object.values(INTEGRATION_PROVIDERS);
 
   return (
-    <DashboardPageTemplate
-      icon={Cable}
-      badgeLabel="Alpha"
-      title="Sources"
-      description="Connect to GitHub or Bitbucket. Once an account is linked, plugins and skills from those repositories show up on the Plugins page."
-      colors={["#E0F2FE", "#0C4A6E", "#0284C7", "#7DD3FC"]}
-    >
+    <>
       {error || startGithubInstall.error ? (
-        <div className="mb-6 rounded-[24px] border border-red-200 bg-red-50 px-5 py-4 text-[14px] text-red-700">
-          {error instanceof Error
+        <DenNotice
+          className="mb-6"
+          message={error instanceof Error
             ? error.message
             : startGithubInstall.error instanceof Error
               ? startGithubInstall.error.message
               : "Failed to load integrations."}
-        </div>
+        />
       ) : null}
 
       {isLoading ? (
         <div className="rounded-[28px] border border-gray-200 bg-white px-6 py-10 text-[15px] text-gray-500">
-          Loading integrations…
+          Loading sources…
         </div>
       ) : (
         <div className="grid gap-4 lg:grid-cols-2">
@@ -86,7 +82,6 @@ export function IntegrationsScreen() {
                 key={meta.provider}
                 className="overflow-hidden rounded-2xl border border-gray-100 bg-white"
               >
-                {/* Header */}
                 <div
                   className={`flex items-start gap-4 px-6 py-5 ${isConnected ? "border-b border-gray-100" : ""}`}
                 >
@@ -131,7 +126,6 @@ export function IntegrationsScreen() {
                   </div>
                 </div>
 
-                {/* Body: connected accounts + repos */}
                 {isConnected ? (
                   <div className="divide-y divide-gray-100">
                     {providerConnections.map((connection) => (
@@ -139,7 +133,7 @@ export function IntegrationsScreen() {
                         key={connection.id}
                         connection={connection}
                         orgSlug={orgSlug}
-                        onConfigureNewRepo={meta.provider === "github" ? () => window.location.assign(getGithubIntegrationAccountRoute(orgSlug, connection.account.id)) : undefined}
+                        onConfigureNewRepo={meta.provider === "github" ? () => openDashboardUrl(getGithubIntegrationAccountRoute(orgSlug, connection.account.id)) : undefined}
                         onDisconnect={() => disconnect.mutate(connection.id)}
                         busy={disconnect.isPending && disconnect.variables === connection.id}
                       />
@@ -157,7 +151,7 @@ export function IntegrationsScreen() {
         provider={dialogProvider}
         onClose={() => setDialogProvider(null)}
       />
-    </DashboardPageTemplate>
+    </>
   );
 }
 
@@ -188,7 +182,7 @@ function ConnectionRow({
         onClick={() => setConfirmOpen(true)}
         aria-label={`Disconnect ${accountLogin}`}
         disabled={busy}
-        className="absolute right-4 top-4 inline-flex h-8 w-8 items-center justify-center rounded-full text-gray-400 opacity-0 transition-all duration-150 hover:bg-red-50 hover:text-red-600 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-red-500/30 group-hover:opacity-100 disabled:cursor-not-allowed"
+        className="absolute right-4 top-4 inline-flex h-8 w-8 items-center justify-center rounded-full text-gray-400 opacity-0 transition-all duration-150 hover:bg-red-50 hover:text-red-600 focus:opacity-100 focus:outline-hidden focus:ring-2 focus:ring-red-500/30 group-hover:opacity-100 disabled:cursor-not-allowed"
       >
         {busy ? (
           <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
@@ -340,7 +334,7 @@ function DisconnectConfirmDialog({
               </li>
               <li className="flex gap-2">
                 <span className="text-gray-400">•</span>
-                <span>All plugins and marketplaces created from those repos</span>
+                <span>All plugins and collections created from those repos</span>
               </li>
               <li className="flex gap-2">
                 <span className="text-gray-400">•</span>

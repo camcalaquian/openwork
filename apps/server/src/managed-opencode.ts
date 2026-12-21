@@ -1,6 +1,26 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { chmod, mkdir } from "node:fs/promises";
 import net from "node:net";
+import { homedir } from "node:os";
+import { join, relative, resolve, isAbsolute } from "node:path";
+import { deleteEnv, mergeEnv } from "@openwork/paths";
+import { startupPhase } from "./startup-phase.js";
+import { engineSpawnTimeoutMs } from "./engine-spawn-timeout.js";
 import { randomUUID } from "node:crypto";
+import { appendEngineOutputTail, createEngineStartupLineReader } from "./engine-output.js";
+
+export type ManagedChildProcess = {
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+  killed: boolean;
+  kill: (signal?: NodeJS.Signals | number) => boolean;
+  once: (event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void) => unknown;
+};
+
+export type ManagedProcessCloseOptions = {
+  termTimeoutMs?: number;
+  killTimeoutMs?: number;
+};
 
 export type ManagedOpencodeServer = {
   url: string;
@@ -24,6 +44,54 @@ export type OpencodeExecutionSnapshot = {
   cwd: string;
   env: OpencodeExecutionEnvEntry[];
 };
+
+export function createManagedProcessClose(
+  child: ManagedChildProcess,
+  options: ManagedProcessCloseOptions = {},
+): { isAlive: () => boolean; close: () => Promise<void> } {
+  let closePromise: Promise<void> | null = null;
+  let exited = child.exitCode !== null || child.signalCode !== null;
+  const exitedPromise = new Promise<void>((resolve) => {
+    if (exited) {
+      resolve();
+      return;
+    }
+    child.once("exit", () => {
+      exited = true;
+      resolve();
+    });
+  });
+  const waitForExit = async (timeoutMs: number): Promise<boolean> => {
+    if (exited) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    const didExit = await Promise.race([exitedPromise.then(() => true), timedOut]);
+    if (timer !== undefined) clearTimeout(timer);
+    return didExit;
+  };
+  const isAlive = () => !exited && child.exitCode === null && child.signalCode === null;
+  const close = (): Promise<void> => {
+    closePromise ??= (async () => {
+      if (!isAlive()) return;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+      if (await waitForExit(options.termTimeoutMs ?? 1_000)) return;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+      if (!await waitForExit(options.killTimeoutMs ?? 500)) {
+        throw new Error("Managed OpenCode process did not exit after SIGKILL");
+      }
+    })();
+    return closePromise;
+  };
+  return { isAlive, close };
+}
 
 const SECRET_ENV_PATTERN = /(TOKEN|PASSWORD|USERNAME|AUTH|SECRET|KEY|CREDENTIAL)/i;
 
@@ -56,7 +124,7 @@ async function findFreePort(hostname: string, excludedPorts: number[] = []): Pro
   throw new Error("Failed to resolve free port outside the excluded set");
 }
 
-export async function createManagedOpencodeServer(options: {
+type ManagedOpencodeServerOptions = {
   bin?: string;
   cwd: string;
   hostname?: string;
@@ -64,20 +132,90 @@ export async function createManagedOpencodeServer(options: {
   excludedPorts?: number[];
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
-}): Promise<ManagedOpencodeServer> {
-  const hostname = options.hostname ?? "127.0.0.1";
-  const port = options.port ?? await findFreePort(hostname, options.excludedPorts);
+  stateDir?: string;
+};
+
+export function engineStartupBudgetMs(lastOutputMs: number, minimumMs = 60_000): number {
+  return Math.max(minimumMs, Math.min(90_000, lastOutputMs + 15_000));
+}
+
+export class ManagedOpencodeExitError extends Error {
+  readonly exitCode: number | null;
+  readonly addressInUse: boolean;
+
+  constructor(exitCode: number | null, output: string, addressInUse: boolean) {
+    super(`OpenCode server exited with code ${exitCode}${addressInUse ? " (EADDRINUSE)" : ""}${output.trim() ? `\n${output}` : ""}`);
+    this.exitCode = exitCode;
+    this.addressInUse = addressInUse;
+  }
+}
+
+function isRetryableAddressInUseExit(error: unknown): boolean {
+  return error instanceof ManagedOpencodeExitError &&
+    error.exitCode === 1 &&
+    error.addressInUse;
+}
+
+type ForeignStorage = "database" | "config";
+
+const FOREIGN_DATABASE_EXIT = /Database is not empty and has no session table/;
+const FOREIGN_CONFIG_EXIT = /Configuration is invalid at (.+?)\s*(?:\n|$)[\s\S]*V2 permissions are not supported by OpenCode V1/;
+
+function globalOpencodeConfigDir(env: NodeJS.ProcessEnv): string {
+  return join(env.XDG_CONFIG_HOME?.trim() || join(env.HOME?.trim() || homedir(), ".config"), "opencode");
+}
+
+function isInside(parent: string, child: string): boolean {
+  const path = relative(resolve(parent), resolve(child));
+  return path === "" || (!path.startsWith("..") && !isAbsolute(path));
+}
+
+export function foreignStorageExit(error: unknown, env: NodeJS.ProcessEnv): ForeignStorage | null {
+  if (!(error instanceof ManagedOpencodeExitError) || error.exitCode !== 1) return null;
+  if (FOREIGN_DATABASE_EXIT.test(error.message)) return "database";
+  const config = error.message.match(FOREIGN_CONFIG_EXIT)?.[1]?.trim();
+  if (config && isInside(globalOpencodeConfigDir(env), config)) return "config";
+  return null;
+}
+
+let isolatedDatabase: string | undefined;
+
+export function isolatedOpencodeV1Database(): string | undefined {
+  return isolatedDatabase;
+}
+
+async function isolatedEngineStorageEnv(stateDir: string, storage: ForeignStorage): Promise<Record<string, string>> {
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await chmod(stateDir, 0o700);
+  if (storage === "database") {
+    isolatedDatabase = join(stateDir, "opencode.db");
+    return { OPENCODE_DB: isolatedDatabase };
+  }
+  const xdgConfig = join(stateDir, "xdg-config");
+  await mkdir(join(xdgConfig, "opencode"), { recursive: true, mode: 0o700 });
+  return { XDG_CONFIG_HOME: xdgConfig };
+}
+
+async function startManagedOpencodeServer(
+  options: ManagedOpencodeServerOptions,
+  hostname: string,
+  port: number,
+): Promise<ManagedOpencodeServer> {
   const username = randomSecret();
   const password = randomSecret();
   const args = ["serve", "--hostname", hostname, "--port", String(port), "--cors", "*"];
   const command = options.bin?.trim() || "opencode";
-  const env = {
-    ...process.env,
-    ...options.env,
-    OPENCODE_SERVER_USERNAME: username,
-    OPENCODE_SERVER_PASSWORD: password,
-  };
+  const engineEnvDefaults = { npm_config_audit: "false" };
+  const env: NodeJS.ProcessEnv = mergeEnv([
+    process.env,
+    engineEnvDefaults,
+    options.env,
+    { OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
+  ]);
+  deleteEnv(env, "OPENWORK_ENCRYPTION_KEY");
+  deleteEnv(env, "DEN_ACTIVITY_HEARTBEAT_TOKEN");
   const injectedEnv = Object.entries({
+    ...engineEnvDefaults,
     ...(options.env ?? {}),
     OPENCODE_SERVER_USERNAME: username,
     OPENCODE_SERVER_PASSWORD: password,
@@ -95,37 +233,83 @@ export async function createManagedOpencodeServer(options: {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  let closePromise: Promise<void> | null = null;
-  const exited = new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-  });
+  const processLifecycle = createManagedProcessClose(child);
 
-  const url = await new Promise<string>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`Timeout waiting for OpenCode server after ${options.timeoutMs ?? 15000}ms`)), options.timeoutMs ?? 15000);
-    let output = "";
-    const done = (value: string) => {
-      clearTimeout(timeout);
-      resolve(value);
-    };
-    const fail = (error: Error) => {
-      clearTimeout(timeout);
-      reject(error);
-    };
-    child.stdout?.on("data", (chunk) => {
-      output += chunk.toString();
-      for (const line of output.split("\n")) {
-        if (!line.startsWith("opencode server listening")) continue;
+  let url: string;
+  try {
+    url = await new Promise<string>((resolve, reject) => {
+      let settled = false;
+      let stdout = "";
+      let stderr = "";
+      let addressInUse = false;
+      const startedAt = performance.now();
+      const minimumMs = options.timeoutMs ?? engineSpawnTimeoutMs();
+      let budgetMs = minimumMs;
+      const output = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
+      const collect = (tail: string, text: string) => {
+        if (options.timeoutMs === undefined && text.trim()) {
+          budgetMs = engineStartupBudgetMs(Math.floor(performance.now() - startedAt), minimumMs);
+        }
+        addressInUse ||= /\bEADDRINUSE\b[\s\S]/.test((tail.length > 16 ? "_" : "") + tail.slice(-16) + text);
+        return appendEngineOutputTail(tail, text);
+      };
+      const finish = () => {
+        settled = true;
+        clearTimeout(timeout);
+        lines.stop();
+        stdout = "";
+        stderr = "";
+        child.removeListener("close", onClose);
+      };
+      const done = (value: string) => {
+        if (settled) return;
+        finish();
+        resolve(value);
+      };
+      const fail = (error: Error) => {
+        if (settled) return;
+        finish();
+        reject(error);
+      };
+      const lines = createEngineStartupLineReader((line) => {
+        if (!line.startsWith("opencode server listening")) return;
         const match = line.match(/on\s+(https?:\/\/[^\s]+)/);
-        if (!match?.[1]) return fail(new Error(`Failed to parse OpenCode server URL from: ${line}`));
+        if (!match?.[1]) return fail(new Error(`Failed to parse OpenCode server URL from: ${line}\n${output()}`));
         done(match[1]);
-      }
+      });
+      const checkDeadline = () => {
+        if (settled) return;
+        const remaining = startedAt + budgetMs - performance.now();
+        if (remaining > 0 && processLifecycle.isAlive()) {
+          timeout = setTimeout(checkDeadline, Math.ceil(remaining));
+          return;
+        }
+        fail(Object.assign(new Error(`Timeout waiting for OpenCode server after ${budgetMs}ms\n${output()}`), {
+          code: "ENGINE_START_TIMEOUT",
+        }));
+      };
+      let timeout = setTimeout(checkDeadline, budgetMs);
+      const onClose = (code: number | null) => {
+        if (!settled) fail(new ManagedOpencodeExitError(code, output(),
+          addressInUse || /\bEADDRINUSE$/.test(stdout) || /\bEADDRINUSE$/.test(stderr)));
+      };
+      child.stdout?.on("data", (chunk) => {
+        if (settled) return;
+        const text = chunk.toString();
+        stdout = collect(stdout, text);
+        lines.write(text);
+      });
+      child.stderr?.on("data", (chunk) => {
+        if (settled) return;
+        stderr = collect(stderr, chunk.toString());
+      });
+      child.on("error", fail);
+      child.once("close", onClose);
     });
-    child.stderr?.on("data", (chunk) => {
-      output += chunk.toString();
-    });
-    child.once("error", fail);
-    child.once("exit", (code) => fail(new Error(`OpenCode server exited with code ${code}${output.trim() ? `\n${output}` : ""}`)));
-  });
+  } catch (error) {
+    await processLifecycle.close();
+    throw error;
+  }
 
   return {
     url,
@@ -138,27 +322,36 @@ export async function createManagedOpencodeServer(options: {
       cwd: options.cwd,
       env: injectedEnv,
     },
-    isAlive() {
-      return child.exitCode === null && child.signalCode === null && !child.killed;
-    },
-    close() {
-      closePromise ??= (async () => {
-        if (child.exitCode !== null) return;
-        if (!child.killed) child.kill("SIGTERM");
-        const timeout = new Promise<void>((resolve) => {
-          setTimeout(() => resolve(), 1000);
-        });
-        await Promise.race([exited, timeout]);
-        if (child.exitCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Process already exited.
-          }
-          await Promise.race([exited, new Promise<void>((resolve) => setTimeout(() => resolve(), 500))]);
-        }
-      })();
-      return closePromise;
-    },
+    isAlive: processLifecycle.isAlive,
+    close: processLifecycle.close,
   };
+}
+
+export async function createManagedOpencodeServer(options: ManagedOpencodeServerOptions): Promise<ManagedOpencodeServer> {
+  return startupPhase("engine.v1.serve", () => createManagedOpencodeServerInner(options));
+}
+
+async function createManagedOpencodeServerInner(options: ManagedOpencodeServerOptions): Promise<ManagedOpencodeServer> {
+  const hostname = options.hostname ?? "127.0.0.1";
+  let port = options.port ?? await findFreePort(hostname, options.excludedPorts);
+  let env = options.env;
+  const retried = new Set<"port" | ForeignStorage>();
+  for (;;) {
+    try {
+      return await startManagedOpencodeServer({ ...options, env }, hostname, port);
+    } catch (error) {
+      if (options.port === undefined && !retried.has("port") && isRetryableAddressInUseExit(error)) {
+        retried.add("port");
+        port = await findFreePort(hostname, [...(options.excludedPorts ?? []), port]);
+        continue;
+      }
+      const storage = options.stateDir ? foreignStorageExit(error, mergeEnv([process.env, env])) : null;
+      if (options.stateDir && storage && !retried.has(storage)) {
+        retried.add(storage);
+        env = { ...env, ...(await isolatedEngineStorageEnv(options.stateDir, storage)) };
+        continue;
+      }
+      throw error;
+    }
+  }
 }

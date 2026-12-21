@@ -1,10 +1,9 @@
-import { createOpencodeClient, type Message, type Part, type Session, type Todo } from "@opencode-ai/sdk/v2/client";
+import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 
-import { desktopFetch } from "./desktop";
-import { createOpenworkServerClient, OpenworkServerError } from "./openwork-server";
+import { desktopFetch, desktopFetchViaMain, isPermissionReplyRequest } from "./desktop";
 import { isDesktopRuntime } from "./runtime-env";
 
-type FieldsResult<T> =
+export type FieldsResult<T> =
   | ({ data: T; error?: undefined } & { request: Request; response: Response })
   | ({ data?: undefined; error: unknown } & { request: Request; response: Response });
 
@@ -35,25 +34,6 @@ type CommandParameters = {
   reasoning_effort?: string;
 };
 
-type SessionListParameters = {
-  directory?: string;
-  roots?: boolean;
-  start?: number;
-  search?: string;
-  limit?: number;
-};
-
-type SessionLookupParameters = {
-  sessionID: string;
-  directory?: string;
-};
-
-type SessionMessagesParameters = {
-  sessionID: string;
-  directory?: string;
-  limit?: number;
-};
-
 export type OpencodeAuth = {
   username?: string;
   password?: string;
@@ -64,7 +44,49 @@ export type OpencodeAuth = {
 const DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS = 10_000;
 const OAUTH_OPENCODE_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const MCP_AUTH_OPENCODE_REQUEST_TIMEOUT_MS = 90_000;
-const SESSION_LONG_RUNNING_URL_RE = /\/session\/[^/?#]+\/(?:command|prompt_async|summarize)(?:[?#]|$)/;
+const PROMPT_ASYNC_REQUEST_TIMEOUT_MS = 30_000;
+const V2_SESSION_WRITE_TIMEOUT_MS = 60_000;
+const V2_SESSION_WRITE_URL_RE = /\/opencode2\/api\/session(?:\/[^/?#]+\/prompt)?\/?(?:[?#]|$)/;
+const SESSION_LONG_RUNNING_URL_RE = /\/session\/[^/?#]+\/(?:command|summarize)(?:[?#]|$)/;
+const SESSION_PROMPT_ASYNC_URL_RE = /\/session\/[^/?#]+\/prompt_async(?:[?#]|$)/;
+
+export class PromptAdmissionUnknownError extends Error {
+  readonly admission = "unknown";
+
+  constructor(options?: { cause?: unknown; messageID?: string }) {
+    super("Message acceptance is unknown. It may already be running; do not resend it while checking the conversation.", { cause: options?.cause });
+    this.name = "PromptAdmissionUnknownError";
+    this.messageID = options?.messageID;
+  }
+
+  readonly messageID?: string;
+}
+
+export function isPromptAdmissionUnknown(error: unknown): error is PromptAdmissionUnknownError {
+  return error instanceof PromptAdmissionUnknownError;
+}
+
+export function promptAdmissionFailure(error: PromptAdmissionUnknownError): unknown {
+  let cause: unknown = error.cause;
+  while (isPromptAdmissionUnknown(cause)) cause = cause.cause;
+  return cause;
+}
+
+async function readSettledFailure(response: Response): Promise<unknown> {
+  const text = await response.text().catch(() => "");
+  try {
+    return text ? JSON.parse(text) : undefined;
+  } catch {
+    return text;
+  }
+}
+
+let lastMessageStamp = 0;
+
+export function createPromptMessageID(): string {
+  lastMessageStamp = Math.max(Date.now() * 0x1000, lastMessageStamp + 1);
+  return `msg_${lastMessageStamp.toString(16).padStart(12, "0").slice(-12)}${crypto.randomUUID().replaceAll("-", "").slice(0, 14)}`;
+}
 
 function getRequestUrl(input: RequestInfo | URL): string {
   if (typeof input === "string") return input;
@@ -73,10 +95,16 @@ function getRequestUrl(input: RequestInfo | URL): string {
   return String(input);
 }
 
-function resolveRequestTimeoutMs(input: RequestInfo | URL, fallbackMs: number): number {
+function resolveRequestTimeoutMs(input: RequestInfo | URL, fallbackMs: number, method: string): number {
   const url = getRequestUrl(input);
+  if (method.toUpperCase() === "POST" && V2_SESSION_WRITE_URL_RE.test(url)) {
+    return Math.max(fallbackMs, V2_SESSION_WRITE_TIMEOUT_MS);
+  }
   if (SESSION_LONG_RUNNING_URL_RE.test(url)) {
     return 0;
+  }
+  if (SESSION_PROMPT_ASYNC_URL_RE.test(url)) {
+    return Math.max(fallbackMs, PROMPT_ASYNC_REQUEST_TIMEOUT_MS);
   }
   if (/\/provider\/oauth\//.test(url) || /\/mcp\/auth\/callback\b/.test(url)) {
     return Math.max(fallbackMs, OAUTH_OPENCODE_REQUEST_TIMEOUT_MS);
@@ -99,7 +127,7 @@ async function postSessionRequest<T>(
   baseUrl: string,
   path: string,
   body: Record<string, unknown>,
-  options?: { headers?: Record<string, string>; directory?: string; throwOnError?: boolean },
+  options?: { headers?: Record<string, string>; directory?: string; throwOnError?: boolean; signal?: AbortSignal },
 ): Promise<FieldsResult<T>> {
   const headers = new Headers(options?.headers);
   headers.set("Content-Type", "application/json");
@@ -112,6 +140,7 @@ async function postSessionRequest<T>(
     method: "POST",
     headers,
     body: JSON.stringify(body),
+    signal: options?.signal,
   });
 
   const request = new Request(`${baseUrl}${path}`, {
@@ -121,7 +150,13 @@ async function postSessionRequest<T>(
   });
 
   if (response.ok) {
-    const data = response.status === 204 ? ({} as T) : ((await response.json()) as T);
+    let data: T;
+    try {
+      data = response.status === 204 ? ({} as T) : ((await response.json()) as T);
+    } catch (cause) {
+      if (SESSION_PROMPT_ASYNC_URL_RE.test(path)) throw new PromptAdmissionUnknownError({ cause });
+      throw cause;
+    }
     return { data, request, response };
   }
 
@@ -130,7 +165,6 @@ async function postSessionRequest<T>(
   try {
     error = text ? JSON.parse(text) : text;
   } catch {
-    // ignore
   }
   if (options?.throwOnError) throw error;
   return { error, request, response };
@@ -154,99 +188,56 @@ function resolveOpenworkWorkspaceMount(baseUrl: string): { baseUrl: string; work
   }
 }
 
-function createSyntheticResult<T>(
-  url: string,
-  method: string,
-  input:
-    | { ok: true; data: T; status?: number }
-    | { ok: false; error: unknown; status?: number },
-): FieldsResult<T> {
-  const request = new Request(url, { method });
-  const response = new Response(input.ok ? JSON.stringify(input.data) : null, {
-    status: input.status ?? (input.ok ? 200 : 500),
-    headers: { "Content-Type": "application/json" },
-  });
-  if (input.ok) {
-    return { data: input.data, request, response };
-  }
-  return { error: input.error, request, response };
-}
-
-async function wrapOpenworkRead<T>(
-  url: string,
-  read: () => Promise<T>,
-  options?: { throwOnError?: boolean },
-): Promise<FieldsResult<T>> {
-  try {
-    return createSyntheticResult(url, "GET", { ok: true, data: await read() });
-  } catch (error) {
-    if (options?.throwOnError) throw error;
-    return createSyntheticResult(url, "GET", {
-      ok: false,
-      error,
-      status: error instanceof OpenworkServerError ? error.status : 500,
-    });
-  }
-}
-
-function shouldFallbackToLegacySessionRead(error: unknown): boolean {
-  if (!(error instanceof OpenworkServerError)) return false;
-  return error.status === 404 || error.status === 405 || error.status === 501;
-}
-
-async function wrapOpenworkReadWithFallback<T>(
-  url: string,
-  read: () => Promise<T>,
-  fallback: () => Promise<FieldsResult<T>>,
-  options?: { throwOnError?: boolean },
-): Promise<FieldsResult<T>> {
-  try {
-    return createSyntheticResult(url, "GET", { ok: true, data: await read() });
-  } catch (error) {
-    if (!shouldFallbackToLegacySessionRead(error)) {
-      if (options?.throwOnError) throw error;
-      return createSyntheticResult(url, "GET", {
-        ok: false,
-        error,
-        status: error instanceof OpenworkServerError ? error.status : 500,
-      });
-    }
-    return fallback();
-  }
-}
-
 async function fetchWithTimeout(
   fetchImpl: typeof globalThis.fetch,
   input: RequestInfo | URL,
   init: RequestInit | undefined,
   timeoutMs: number,
+  cancelPermissionReply = false,
 ) {
-  const effectiveTimeoutMs = resolveRequestTimeoutMs(input, timeoutMs);
+  const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+  const effectiveTimeoutMs = cancelPermissionReply ? timeoutMs : resolveRequestTimeoutMs(input, timeoutMs, method);
   if (!Number.isFinite(effectiveTimeoutMs) || effectiveTimeoutMs <= 0) {
     return fetchImpl(input, init);
   }
 
+  const cancellable = cancelPermissionReply || ["GET", "PATCH"].includes((init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase());
+  const callerSignal = cancellable
+    ? init?.signal === undefined ? (input instanceof Request ? input.signal : undefined) : init.signal
+    : undefined;
+  callerSignal?.throwIfAborted();
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const signal = controller?.signal;
-  const initWithSignal = signal && !init?.signal ? { ...(init ?? {}), signal } : init;
+  const signal = cancellable && callerSignal && controller
+    ? AbortSignal.any([callerSignal, controller.signal])
+    : controller?.signal;
+  const initWithSignal = signal && (cancellable || !init?.signal) ? { ...(init ?? {}), signal } : init;
 
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
       try {
-        controller?.abort();
+        controller?.abort(cancellable ? new Error("Request timed out.") : undefined);
       } catch {
-        // ignore
       }
       reject(new Error("Request timed out."));
     }, effectiveTimeoutMs);
   });
 
   try {
-    return await Promise.race([fetchImpl(input, initWithSignal), timeoutPromise]);
+    const response = await Promise.race([fetchImpl(input, initWithSignal), timeoutPromise]);
+    if (SESSION_PROMPT_ASYNC_URL_RE.test(getRequestUrl(input)) && (response.status >= 500 || response.status === 408)) {
+      throw new PromptAdmissionUnknownError({ cause: await readSettledFailure(response) });
+    }
+    return response;
   } catch (error) {
-    const name = (error && typeof error === "object" && "name" in error ? (error as any).name : "") as string;
-    if (name === "AbortError") {
+    if (cancellable) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+    if (SESSION_PROMPT_ASYNC_URL_RE.test(getRequestUrl(input))) {
+      throw isPromptAdmissionUnknown(error) ? error : new PromptAdmissionUnknownError({ cause: error });
+    }
+    if (error && typeof error === "object" && "name" in error && error.name === "AbortError") {
       throw new Error("Request timed out.");
     }
     throw error;
@@ -272,24 +263,12 @@ const resolveAuthHeader = (auth?: OpencodeAuth) => {
   return encoded ? `Basic ${encoded}` : null;
 };
 
-/**
- * URLs whose response body we must stream chunk-by-chunk (SSE, long-running
- * message streams, event subscriptions). The Tauri HTTP plugin's
- * `fetch_read_body` IPC call blocks until the entire body is delivered, so
- * pointing it at an infinite stream freezes the webview's main thread for
- * minutes. For these endpoints we always use the webview's native fetch —
- * CORS is already wide open on the openwork/opencode stack, so there's no
- * reason to route them through the plugin.
- */
 const STREAM_URL_RE = /\/(event|stream)(\b|\/|$|\?)/;
 
 function requestIsStreaming(input: RequestInfo | URL, init?: RequestInit): boolean {
   const url = getRequestUrl(input);
   if (STREAM_URL_RE.test(url)) return true;
-  const accept =
-    input instanceof Request
-      ? input.headers.get("accept") ?? input.headers.get("Accept")
-      : new Headers(init?.headers).get("accept") ?? new Headers(init?.headers).get("Accept");
+  const accept = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get("accept");
   return typeof accept === "string" && accept.toLowerCase().includes("text/event-stream");
 }
 
@@ -298,7 +277,7 @@ function nativeFetchRef(): typeof globalThis.fetch {
   return globalThis.fetch as typeof globalThis.fetch;
 }
 
-const createDesktopFetch = (auth?: OpencodeAuth) => {
+export const createDesktopFetch = (auth?: OpencodeAuth, finiteFetch: typeof globalThis.fetch = desktopFetch) => {
   const authHeader = resolveAuthHeader(auth);
   const addAuth = (headers: Headers) => {
     if (!authHeader || headers.has("Authorization")) return;
@@ -306,21 +285,20 @@ const createDesktopFetch = (auth?: OpencodeAuth) => {
   };
 
   return (input: RequestInfo | URL, init?: RequestInit) => {
-    // Streams must go through the webview's native fetch to avoid the
-    // Tauri HTTP plugin's `fetch_read_body` hang on never-closing bodies.
     const shouldStream = requestIsStreaming(input, init);
+    const permissionReply = isPermissionReplyRequest(input, init);
     const underlyingFetch = shouldStream
       ? nativeFetchRef()
-      : desktopFetch;
-    // Streams should never be timed out at the transport layer; the caller
-    // aborts via AbortSignal when the subscription unmounts.
+      : permissionReply && finiteFetch === desktopFetch ? desktopFetchViaMain : finiteFetch;
     const timeoutMs = shouldStream ? 0 : DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS;
 
+    if (permissionReply && !(input instanceof Request)) input = new Request(input, init);
     if (input instanceof Request) {
-      const headers = new Headers(input.headers);
+      const requestInit = permissionReply || isPermissionReplyRequest(input) || ["GET", "PATCH"].includes((init?.method ?? input.method).toUpperCase()) ? init : undefined;
+      const headers = new Headers(requestInit?.headers ?? input.headers);
       addAuth(headers);
-      const request = new Request(input, { headers });
-      return fetchWithTimeout(underlyingFetch, request, undefined, timeoutMs);
+      const request = new Request(input, { ...requestInit, headers });
+      return fetchWithTimeout(underlyingFetch, request, { signal: requestInit?.signal }, timeoutMs, permissionReply);
     }
 
     const headers = new Headers(init?.headers);
@@ -333,6 +311,7 @@ const createDesktopFetch = (auth?: OpencodeAuth) => {
         headers,
       },
       timeoutMs,
+      permissionReply,
     );
   };
 };
@@ -341,6 +320,7 @@ export function unwrap<T>(result: FieldsResult<T>): NonNullable<T> {
   if (result.data !== undefined) {
     return result.data as NonNullable<T>;
   }
+  if (isPromptAdmissionUnknown(result.error)) throw result.error;
   const message =
     result.error instanceof Error
       ? result.error.message
@@ -350,7 +330,7 @@ export function unwrap<T>(result: FieldsResult<T>): NonNullable<T> {
   throw new Error(message || "Unknown error");
 }
 
-export function createClient(baseUrl: string, directory?: string, auth?: OpencodeAuth) {
+export function createClient(baseUrl: string, directory?: string, auth?: OpencodeAuth, options?: { desktopTransport: "main" }) {
   const headers: Record<string, string> = {};
   if (!isDesktopRuntime()) {
     const authHeader = resolveAuthHeader(auth);
@@ -360,7 +340,7 @@ export function createClient(baseUrl: string, directory?: string, auth?: Opencod
   }
 
   const fetchImpl = isDesktopRuntime()
-    ? createDesktopFetch(auth)
+    ? createDesktopFetch(auth, options?.desktopTransport === "main" ? desktopFetchViaMain : desktopFetch)
     : (input: RequestInfo | URL, init?: RequestInit) => {
         const timeoutMs = requestIsStreaming(input, init) ? 0 : DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS;
         return fetchWithTimeout(globalThis.fetch, input, init, timeoutMs);
@@ -374,98 +354,26 @@ export function createClient(baseUrl: string, directory?: string, auth?: Opencod
 
   const session = client.session as typeof client.session;
   const openworkMount = auth?.mode === "openwork" ? resolveOpenworkWorkspaceMount(baseUrl) : null;
-  const openworkSessionClient =
-    openworkMount && auth?.token
-      ? createOpenworkServerClient({ baseUrl: openworkMount.baseUrl, token: auth.token })
-      : null;
-  // TODO(2026-04-12): remove the old-server compatibility path here once all
-  // OpenWork servers expose the workspace-scoped session read APIs.
   const sessionOverrides = session as any as {
-    list: (parameters?: SessionListParameters, options?: { throwOnError?: boolean }) => Promise<FieldsResult<Session[]>>;
-    get: (parameters: SessionLookupParameters, options?: { throwOnError?: boolean }) => Promise<FieldsResult<Session>>;
-    messages: (parameters: SessionMessagesParameters, options?: { throwOnError?: boolean }) => Promise<FieldsResult<Array<{ info: Message; parts: Part[] }>>>;
-    todo: (parameters: SessionLookupParameters, options?: { throwOnError?: boolean }) => Promise<FieldsResult<Todo[]>>;
     promptAsync: (parameters: PromptAsyncParameters, options?: { throwOnError?: boolean }) => Promise<FieldsResult<{}>>;
     command: (parameters: CommandParameters, options?: { throwOnError?: boolean }) => Promise<FieldsResult<{}>>;
   };
 
-  const listOriginal = sessionOverrides.list.bind(session);
-  sessionOverrides.list = (parameters?: SessionListParameters, options?: { throwOnError?: boolean }) => {
-    if (!openworkMount || !openworkSessionClient) {
-      return listOriginal(parameters, options);
-    }
-    const query = new URLSearchParams();
-    if (typeof parameters?.roots === "boolean") query.set("roots", String(parameters.roots));
-    if (typeof parameters?.start === "number") query.set("start", String(parameters.start));
-    if (parameters?.search?.trim()) query.set("search", parameters.search.trim());
-    if (typeof parameters?.limit === "number") query.set("limit", String(parameters.limit));
-    const url = `${openworkMount.baseUrl}/workspace/${encodeURIComponent(openworkMount.workspaceId)}/sessions${query.size ? `?${query.toString()}` : ""}`;
-    return wrapOpenworkReadWithFallback(
-      url,
-      async () => (await openworkSessionClient.listSessions(openworkMount.workspaceId, parameters)).items,
-      () => listOriginal(parameters, options),
-      options,
-    );
-  };
-
-  const getOriginal = sessionOverrides.get.bind(session);
-  sessionOverrides.get = (parameters: SessionLookupParameters, options?: { throwOnError?: boolean }) => {
-    if (!openworkMount || !openworkSessionClient) {
-      return getOriginal(parameters, options);
-    }
-    const url = `${openworkMount.baseUrl}/workspace/${encodeURIComponent(openworkMount.workspaceId)}/sessions/${encodeURIComponent(parameters.sessionID)}`;
-    return wrapOpenworkReadWithFallback(
-      url,
-      async () => (await openworkSessionClient.getSession(openworkMount.workspaceId, parameters.sessionID)).item,
-      () => getOriginal(parameters, options),
-      options,
-    );
-  };
-
-  const messagesOriginal = sessionOverrides.messages.bind(session);
-  sessionOverrides.messages = (parameters: SessionMessagesParameters, options?: { throwOnError?: boolean }) => {
-    if (!openworkMount || !openworkSessionClient) {
-      return messagesOriginal(parameters, options);
-    }
-    const query = new URLSearchParams();
-    if (typeof parameters.limit === "number") query.set("limit", String(parameters.limit));
-    const url = `${openworkMount.baseUrl}/workspace/${encodeURIComponent(openworkMount.workspaceId)}/sessions/${encodeURIComponent(parameters.sessionID)}/messages${query.size ? `?${query.toString()}` : ""}`;
-    return wrapOpenworkReadWithFallback(
-      url,
-      async () =>
-        (await openworkSessionClient.getSessionMessages(openworkMount.workspaceId, parameters.sessionID, {
-          limit: parameters.limit,
-        })).items,
-      () => messagesOriginal(parameters, options),
-      options,
-    );
-  };
-
-  const todoOriginal = sessionOverrides.todo.bind(session);
-  sessionOverrides.todo = (parameters: SessionLookupParameters, options?: { throwOnError?: boolean }) => {
-    if (!openworkMount || !openworkSessionClient) {
-      return todoOriginal(parameters, options);
-    }
-    const url = `${openworkMount.baseUrl}/workspace/${encodeURIComponent(openworkMount.workspaceId)}/sessions/${encodeURIComponent(parameters.sessionID)}/snapshot`;
-    return wrapOpenworkReadWithFallback(
-      url,
-      async () => (await openworkSessionClient.getSessionSnapshot(openworkMount.workspaceId, parameters.sessionID)).item.todos,
-      () => todoOriginal(parameters, options),
-      options,
-    );
-  };
-
-  const promptAsyncOriginal = sessionOverrides.promptAsync.bind(session);
-  sessionOverrides.promptAsync = (parameters: PromptAsyncParameters, options?: { throwOnError?: boolean }) => {
-    if (!openworkMount && !("reasoning_effort" in parameters)) {
-      return promptAsyncOriginal(parameters, options);
-    }
+  sessionOverrides.promptAsync = async (parameters: PromptAsyncParameters, options?: { throwOnError?: boolean }) => {
     const { sessionID, directory: requestDirectory, ...body } = parameters;
-    return postSessionRequest(fetchImpl, baseUrl, `/session/${encodeURIComponent(sessionID)}/prompt_async`, body, {
-      headers: Object.keys(headers).length ? headers : undefined,
-      directory: requestDirectory ?? directory,
-      throwOnError: options?.throwOnError,
-    });
+    try {
+      return await withAdmissionDeadline(PROMPT_ASYNC_REQUEST_TIMEOUT_MS, (signal) => postSessionRequest(fetchImpl, baseUrl, `/session/${encodeURIComponent(sessionID)}/prompt_async`, body, {
+        headers: Object.keys(headers).length ? headers : undefined,
+        directory: requestDirectory ?? directory,
+        throwOnError: options?.throwOnError,
+        signal,
+      }), () => new PromptAdmissionUnknownError({ messageID: parameters.messageID }));
+    } catch (error) {
+      if (isPromptAdmissionUnknown(error)) {
+        throw new PromptAdmissionUnknownError({ cause: error, messageID: parameters.messageID });
+      }
+      throw error;
+    }
   };
 
   const commandOriginal = sessionOverrides.command.bind(session);
@@ -482,6 +390,44 @@ export function createClient(baseUrl: string, directory?: string, auth?: Opencod
   };
 
   return client;
+}
+
+async function withAdmissionDeadline<T>(timeoutMs: number, operation: (signal: AbortSignal) => Promise<T>, timeoutError: () => Error): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(timeoutError());
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([operation(controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function hasAcceptedPromptMessage(client: ReturnType<typeof createClient>, sessionID: string, messageID: string): Promise<boolean> {
+  const result = await withAdmissionDeadline(DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS,
+    (signal) => client.session.message({ sessionID, messageID }, { signal }),
+    () => new Error("Acceptance check timed out. The message is still held."));
+  const message = result.data?.info;
+  return message?.id === messageID && message.sessionID === sessionID && message.role === "user";
+}
+
+export type PromptAdmission = "accepted" | "absent" | "unknown";
+
+export async function readPromptAdmission(client: ReturnType<typeof createClient>, sessionID: string, messageID: string): Promise<PromptAdmission> {
+  if (await hasAcceptedPromptMessage(client, sessionID, messageID)) return "accepted";
+  const [messages, statuses] = await Promise.all([
+    client.session.messages({ sessionID }),
+    client.session.status(),
+  ]);
+  if (!Array.isArray(messages.data) || !statuses.data) return "unknown";
+  const status = statuses.data[sessionID];
+  if (status && status.type !== "idle") return "unknown";
+  return messages.data.some(({ info }) => info.id === messageID) ? "unknown" : "absent";
 }
 
 export async function waitForHealthy(

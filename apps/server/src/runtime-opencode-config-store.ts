@@ -1,11 +1,21 @@
+import { desktopConfigSchema, type DesktopConfig } from "@openwork/types/den/desktop-policies-runtime";
 import { existsSync } from "node:fs";
-import { runtimeDbPath } from "./runtime-db.js";
+import { pathToFileURL } from "node:url";
+import { importNodeSqlite, runtimeDbPath } from "./runtime-db.js";
 import type { ServerConfig } from "./types.js";
-import { createWorkspaceKvStore, isRecord } from "./workspace-kv-store.js";
+import {
+  createWorkspaceKvStore,
+  isRecord,
+  SAFE_UPDATED_AT_SQL,
+  UNSAFE_UPDATED_AT_RAW_SQL,
+  warnUnsafeUpdatedAt,
+} from "./workspace-kv-store.js";
 
 export { runtimeDbPath, runtimeStorageDir } from "./runtime-db.js";
 
 export type RuntimeOpencodeConfig = {
+  managedPolicy?: DesktopConfig;
+  managedPrompt?: string;
   default_agent?: string;
   plugin?: string[];
   disabled_providers?: string[];
@@ -17,6 +27,8 @@ export type RuntimeOpencodeConfig = {
 };
 
 export const ENGINE_GLOBAL_RUNTIME_CONFIG_ID = "__openwork_engine_global__";
+
+const OPENWORK_CLOUD_MCP_RESERVED_NAME = "openwork-cloud";
 
 export function isEngineGlobalRuntimeConfigId(workspaceId: string): boolean {
   return workspaceId === ENGINE_GLOBAL_RUNTIME_CONFIG_ID;
@@ -33,8 +45,11 @@ function normalizeRuntimeOpencodeConfig(value: unknown): RuntimeOpencodeConfig {
   const permission = isRecord(value.permission) ? value.permission : undefined;
   const externalDirectory = permission && isRecord(permission.external_directory) ? permission.external_directory : undefined;
   const provider = isRecord(value.provider) ? value.provider : undefined;
+  const managedPrompt = typeof value.managedPrompt === "string" && value.managedPrompt.trim() ? value.managedPrompt : undefined;
   return {
     ...(defaultAgent ? { default_agent: defaultAgent } : {}),
+    ...(value.managedPolicy !== undefined ? { managedPolicy: desktopConfigSchema.parse(value.managedPolicy) } : {}),
+    ...(managedPrompt ? { managedPrompt } : {}),
     ...(plugin ? { plugin } : {}),
     ...(disabledProviders ? { disabled_providers: disabledProviders } : {}),
     ...(mcp ? { mcp } : {}),
@@ -58,15 +73,10 @@ const runtimeOpencodeConfigStore = createWorkspaceKvStore<RuntimeOpencodeConfig>
   serialize: (value) => JSON.stringify(value),
 });
 
-export type RuntimeOpencodeConfigWriteListener = (config: ServerConfig, workspaceId: string) => void;
+export type RuntimeOpencodeConfigWriteListener = (config: ServerConfig, workspaceId: string, snapshot: RuntimeOpencodeConfig) => void;
 
 const writeListeners = new Set<RuntimeOpencodeConfigWriteListener>();
 
-/**
- * Observe runtime config writes. Used to keep derived state (e.g. the
- * engine-visible runtime config file) in sync with the DB. Returns an
- * unsubscribe function. Listeners must not throw.
- */
 export function onRuntimeOpencodeConfigWrite(listener: RuntimeOpencodeConfigWriteListener): () => void {
   writeListeners.add(listener);
   return () => writeListeners.delete(listener);
@@ -95,7 +105,6 @@ export function runtimeProviderMap(config: RuntimeOpencodeConfig): Record<string
   return provider;
 }
 
-/** Narrow server-owned read port for consumers that need one runtime MCP endpoint. */
 export async function readRuntimeMcpConfig(
   config: ServerConfig,
   workspaceId: string,
@@ -104,28 +113,33 @@ export async function readRuntimeMcpConfig(
   return runtimeMcpMap(await readRuntimeOpencodeConfig(config, workspaceId))[name] ?? null;
 }
 
+export async function readGlobalRuntimeMcpConfig(
+  config: ServerConfig,
+  name: string,
+): Promise<Record<string, unknown> | null> {
+  return await readRuntimeMcpConfig(config, ENGINE_GLOBAL_RUNTIME_CONFIG_ID, name);
+}
+
 export function runtimeExternalDirectory(config: RuntimeOpencodeConfig): Record<string, unknown> {
   const permission = isRecord(config.permission) ? config.permission : null;
   const externalDirectory = permission && isRecord(permission.external_directory) ? permission.external_directory : null;
   return externalDirectory ?? {};
 }
 
-/**
- * Per-provider merge for runtime config patches: record values upsert the
- * provider, explicit `null` deletes it (so clients can remove runtime-managed
- * providers, e.g. cloud imports, without racing a read-modify-write of the
- * whole map). Returns undefined when the resulting map is empty.
- */
 export function mergeRuntimeProviderUpdate(
   current: unknown,
   update: Record<string, unknown>,
+  mergeModelsFor: ReadonlySet<string> = new Set(),
 ): Record<string, unknown> | undefined {
   const next: Record<string, unknown> = { ...(isRecord(current) ? current : {}) };
   for (const [providerId, value] of Object.entries(update)) {
     if (value === null) {
       delete next[providerId];
     } else if (isRecord(value)) {
-      next[providerId] = value;
+      const existing = next[providerId];
+      next[providerId] = mergeModelsFor.has(providerId) && isRecord(existing) && isRecord(existing.models)
+        ? { ...value, models: { ...existing.models, ...(isRecord(value.models) ? value.models : {}) } }
+        : value;
     }
   }
   return Object.keys(next).length ? next : undefined;
@@ -135,13 +149,114 @@ export async function readRuntimeOpencodeConfig(config: ServerConfig, workspaceI
   return await runtimeOpencodeConfigStore.get(config, workspaceId) ?? {};
 }
 
+const runtimeMcpRevisions = new WeakMap<ServerConfig, Map<string, Map<string, number>>>();
+
+export function readRuntimeMcpConfigRevisions(config: ServerConfig, workspaceId: string, name: string): Array<number | null> {
+  const revisions = runtimeMcpRevisions.get(config);
+  return [ENGINE_GLOBAL_RUNTIME_CONFIG_ID, workspaceId].map(id => revisions?.get(id)?.get(name) ?? null);
+}
+
 export async function readGlobalRuntimeOpencodeConfig(config: ServerConfig): Promise<RuntimeOpencodeConfig> {
   return await readRuntimeOpencodeConfig(config, ENGINE_GLOBAL_RUNTIME_CONFIG_ID);
 }
 
+export type RuntimeOpencodeConfigRow = {
+  workspaceId: string;
+  value: RuntimeOpencodeConfig;
+  updatedAt: number;
+};
+
+function runtimeOpencodeConfigRow(value: unknown): RuntimeOpencodeConfigRow | null {
+  if (
+    !isRecord(value)
+    || typeof value.workspaceId !== "string"
+    || typeof value.configJson !== "string"
+    || typeof value.updatedAt !== "number"
+  ) return null;
+  return {
+    workspaceId: value.workspaceId,
+    value: parseRuntimeOpencodeConfig(value.configJson),
+    updatedAt: value.updatedAt,
+  };
+}
+
+const SQLITE_READONLY_RECOVERY = 264;
+const SQLITE_READONLY_ROLLBACK = 776;
+
+function needsWritableSqliteRecovery(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  if (error.code === "ERR_SQLITE_ERROR") {
+    return error.errcode === SQLITE_READONLY_RECOVERY || error.errcode === SQLITE_READONLY_ROLLBACK;
+  }
+  return error.code === "SQLITE_READONLY_RECOVERY" || error.code === "SQLITE_READONLY_ROLLBACK";
+}
+
+function existingWritableSqliteUri(path: string): string {
+  const url = pathToFileURL(path);
+  const uncPath = url.hostname ? `//${url.hostname}` : "";
+  return `file://${uncPath}${url.pathname}?mode=rw`;
+}
+
+async function queryRuntimeOpencodeConfigRows(path: string, sql: string, readOnly: boolean): Promise<unknown[]> {
+  if (typeof process.versions.bun === "string") {
+    const { Database } = await import("bun:sqlite");
+    const sqlite = new Database(path, readOnly ? { readonly: true, create: false } : { readwrite: true, create: false });
+    try {
+      return sqlite.query(sql).all();
+    } finally {
+      sqlite.close();
+    }
+  }
+  const { DatabaseSync } = await importNodeSqlite();
+  const sqlite = new DatabaseSync(readOnly ? path : existingWritableSqliteUri(path), { readOnly });
+  try {
+    return sqlite.prepare(sql).all();
+  } finally {
+    sqlite.close();
+  }
+}
+
+export async function listRuntimeOpencodeConfigRows(config: ServerConfig): Promise<RuntimeOpencodeConfigRow[]> {
+  const path = runtimeDbPath(config);
+  if (!existsSync(path)) return [];
+  const sql = `
+    SELECT
+      workspace_id AS workspaceId,
+      config_json AS configJson,
+      ${SAFE_UPDATED_AT_SQL} AS updatedAt,
+      ${UNSAFE_UPDATED_AT_RAW_SQL} AS unsafeUpdatedAt
+    FROM runtime_opencode_configs
+  `;
+  let rows: unknown[];
+  try {
+    try {
+      rows = await queryRuntimeOpencodeConfigRows(path, sql, true);
+    } catch (error) {
+      if (config.readOnly || !needsWritableSqliteRecovery(error)) throw error;
+      rows = await queryRuntimeOpencodeConfigRows(path, sql, false);
+    }
+  } catch (error) {
+    if (classifyReadonlySqliteFailure(error) === "table-missing") return [];
+    throw error;
+  }
+  return rows.flatMap((row) => {
+    if (isRecord(row)) {
+      warnUnsafeUpdatedAt(
+        "runtime_opencode_configs",
+        typeof row.workspaceId === "string" ? row.workspaceId : undefined,
+        row.unsafeUpdatedAt,
+      );
+    }
+    const parsed = runtimeOpencodeConfigRow(row);
+    return parsed ? [parsed] : [];
+  });
+}
+
+export type EditableRuntimeOpencodeConfig = Omit<RuntimeOpencodeConfig, "managedPolicy" | "managedPrompt">;
+
 export async function writeGlobalRuntimeOpencodeConfig(
   config: ServerConfig,
-  updater: (current: RuntimeOpencodeConfig) => RuntimeOpencodeConfig,
+  updater: (current: EditableRuntimeOpencodeConfig) => EditableRuntimeOpencodeConfig,
 ): Promise<{ config: RuntimeOpencodeConfig; changed: boolean }> {
   return await writeRuntimeOpencodeConfig(config, ENGINE_GLOBAL_RUNTIME_CONFIG_ID, updater);
 }
@@ -150,7 +265,7 @@ function uniqueStrings(items: string[]): string[] {
   return items.filter((item, index, list) => list.indexOf(item) === index);
 }
 
-function mergeRuntimeOpencodeConfigLayers(
+export function mergeRuntimeOpencodeConfigLayers(
   base: RuntimeOpencodeConfig,
   overlay: RuntimeOpencodeConfig,
 ): RuntimeOpencodeConfig {
@@ -166,6 +281,8 @@ function mergeRuntimeOpencodeConfigLayers(
     ...runtimeMcpMap(base),
     ...runtimeMcpMap(overlay),
   };
+  const globalCloudMcp = runtimeMcpMap(base)[OPENWORK_CLOUD_MCP_RESERVED_NAME];
+  if (globalCloudMcp) mcp[OPENWORK_CLOUD_MCP_RESERVED_NAME] = globalCloudMcp;
   const basePermission = isRecord(base.permission) ? base.permission : {};
   const overlayPermission = isRecord(overlay.permission) ? overlay.permission : {};
   const externalDirectory = {
@@ -183,6 +300,8 @@ function mergeRuntimeOpencodeConfigLayers(
   };
 
   return normalizeRuntimeOpencodeConfig({
+    ...(base.managedPolicy ? { managedPolicy: base.managedPolicy } : {}),
+    ...(base.managedPrompt ? { managedPrompt: base.managedPrompt } : {}),
     ...(base.default_agent || overlay.default_agent ? { default_agent: overlay.default_agent ?? base.default_agent } : {}),
     ...(plugin.length ? { plugin } : {}),
     ...(disabledProviders.length ? { disabled_providers: disabledProviders } : {}),
@@ -206,8 +325,73 @@ export async function readEffectiveRuntimeOpencodeConfig(
   return mergeRuntimeOpencodeConfigLayers(globalRuntime, workspaceRuntime);
 }
 
+export async function migrateWorkspaceRuntimeConfigToEngineGlobal(
+  config: ServerConfig,
+): Promise<{ changed: boolean }> {
+  const rows = await listRuntimeOpencodeConfigRows(config);
+  const workspaceRows = rows.filter((row) =>
+    !isEngineGlobalRuntimeConfigId(row.workspaceId)
+    && (
+      runtimePluginList(row.value).length > 0
+      || runtimeDisabledProviderList(row.value).length > 0
+      || Object.keys(runtimeExternalDirectory(row.value)).length > 0
+      || Object.keys(runtimeProviderMap(row.value)).length > 0
+    ),
+  );
+  if (workspaceRows.length === 0 || config.readOnly) return { changed: false };
+
+  const rowsByAge = [...workspaceRows].sort((left, right) => left.updatedAt - right.updatedAt);
+  let changed = false;
+  const globalResult = await writeGlobalRuntimeOpencodeConfig(config, (current) => {
+    const plugin = uniqueStrings([
+      ...runtimePluginList(current),
+      ...workspaceRows.flatMap((row) => runtimePluginList(row.value)),
+    ]);
+    const disabledProviders = uniqueStrings([
+      ...runtimeDisabledProviderList(current),
+      ...workspaceRows.flatMap((row) => runtimeDisabledProviderList(row.value)),
+    ]);
+    const externalDirectory = {
+      ...workspaceRows.reduce<Record<string, unknown>>(
+        (union, row) => ({ ...union, ...runtimeExternalDirectory(row.value) }),
+        {},
+      ),
+      ...runtimeExternalDirectory(current),
+    };
+    const provider = {
+      ...rowsByAge.reduce<Record<string, unknown>>(
+        (union, row) => ({ ...union, ...runtimeProviderMap(row.value) }),
+        {},
+      ),
+      ...runtimeProviderMap(current),
+    };
+    return {
+      ...current,
+      ...(plugin.length ? { plugin } : {}),
+      ...(disabledProviders.length ? { disabled_providers: disabledProviders } : {}),
+      ...(Object.keys(provider).length ? { provider } : {}),
+      ...(Object.keys(externalDirectory).length
+        ? { permission: { ...(isRecord(current.permission) ? current.permission : {}), external_directory: externalDirectory } }
+        : {}),
+    };
+  });
+  changed = globalResult.changed;
+  for (const row of workspaceRows) {
+    const result = await writeRuntimeOpencodeConfig(config, row.workspaceId, (current) => {
+      const { plugin: _plugin, disabled_providers: _disabledProviders, provider: _provider, permission, ...rest } = current;
+      const { external_directory: _externalDirectory, ...permissionRest } = isRecord(permission) ? permission : {};
+      return {
+        ...rest,
+        ...(Object.keys(permissionRest).length ? { permission: permissionRest } : {}),
+      };
+    });
+    changed = result.changed || changed;
+  }
+  return { changed };
+}
+
 export type RuntimeOpencodeConfigInspection = {
-  status: "available" | "database-missing" | "row-missing" | "table-missing" | "unreadable" | "invalid-row" | "remote-workspace";
+  status: "available" | "database-missing" | "row-missing" | "table-missing" | "unreadable" | "invalid-row";
   config: RuntimeOpencodeConfig;
 };
 
@@ -289,11 +473,6 @@ function classifyReadonlySqliteFailure(error: unknown): "table-missing" | "unrea
   return message.includes("no such table") ? "table-missing" : "unreadable";
 }
 
-/**
- * Inspect one runtime config row without creating the state directory, SQLite
- * file, or schema. Diagnostics use this path so a read on a fresh install is
- * genuinely side-effect free.
- */
 export async function inspectRuntimeOpencodeConfigState(
   config: ServerConfig,
   workspaceId: string,
@@ -331,7 +510,7 @@ export async function inspectRuntimeOpencodeConfigState(
     }
   }
 
-  const { DatabaseSync } = await import("node:sqlite");
+  const { DatabaseSync } = await importNodeSqlite();
   options?.signal?.throwIfAborted();
   try {
     const sqlite = new DatabaseSync(path, { readOnly: true });
@@ -365,22 +544,72 @@ export async function inspectRuntimeOpencodeConfig(
   return (await inspectRuntimeOpencodeConfigState(config, workspaceId, options)).config;
 }
 
-export async function writeRuntimeOpencodeConfig(
+const runtimeWrites = new WeakMap<ServerConfig, Promise<unknown>>();
+function updateRuntimeConfig(
   config: ServerConfig,
   workspaceId: string,
   updater: (current: RuntimeOpencodeConfig) => RuntimeOpencodeConfig,
 ): Promise<{ config: RuntimeOpencodeConfig; changed: boolean }> {
-  const row = await runtimeOpencodeConfigStore.getRow(config, workspaceId);
-  const current = row ? row.value : {};
-  const next = normalizeRuntimeOpencodeConfig(updater(current));
-  const now = Date.now();
-  const configJson = runtimeOpencodeConfigStore.serialize(next);
-  if (row?.valueJson === configJson) {
-    return { config: next, changed: false };
-  }
-  await runtimeOpencodeConfigStore.setSerialized(config, workspaceId, configJson, now);
-  for (const listener of writeListeners) listener(config, workspaceId);
-  return { config: next, changed: true };
+  const pending = runtimeWrites.get(config) ?? Promise.resolve();
+  const result = pending.catch(() => undefined).then(async () => {
+    const row = await runtimeOpencodeConfigStore.getRow(config, workspaceId);
+    const next = normalizeRuntimeOpencodeConfig(updater(row?.value ?? {}));
+    const configJson = runtimeOpencodeConfigStore.serialize(next);
+    if (row?.valueJson === configJson) return { config: next, changed: false };
+    const updatedAt = Math.max(Date.now(), (row?.updatedAt ?? 0) + 1);
+    await runtimeOpencodeConfigStore.setSerialized(config, workspaceId, configJson, updatedAt);
+    const previousMcp = runtimeMcpMap(parseRuntimeOpencodeConfig(row?.valueJson ?? "{}"));
+    const nextMcp = runtimeMcpMap(next);
+    const changedMcpNames = [...new Set([...Object.keys(previousMcp), ...Object.keys(nextMcp)])]
+      .filter(name => JSON.stringify(previousMcp[name]) !== JSON.stringify(nextMcp[name]));
+    if (changedMcpNames.length) {
+      let workspaces = runtimeMcpRevisions.get(config);
+      if (!workspaces) {
+        workspaces = new Map();
+        runtimeMcpRevisions.set(config, workspaces);
+      }
+      let revisions = workspaces.get(workspaceId);
+      if (!revisions) {
+        revisions = new Map();
+        workspaces.set(workspaceId, revisions);
+      }
+      for (const name of changedMcpNames) revisions.set(name, updatedAt);
+    }
+    for (const listener of writeListeners) listener(config, workspaceId, next);
+    return { config: next, changed: true };
+  });
+  runtimeWrites.set(config, result);
+  return result;
+}
+
+export function writeRuntimeOpencodeConfig(
+  config: ServerConfig,
+  workspaceId: string,
+  updater: (current: EditableRuntimeOpencodeConfig) => EditableRuntimeOpencodeConfig,
+): Promise<{ config: RuntimeOpencodeConfig; changed: boolean }> {
+  return updateRuntimeConfig(config, workspaceId, (current) => {
+    const { managedPolicy, managedPrompt, ...editable } = current;
+    return { ...updater(editable), managedPolicy, managedPrompt };
+  });
+}
+
+export function writeManagedPrompt(config: ServerConfig, prompt: string) {
+  return updateRuntimeConfig(config, ENGINE_GLOBAL_RUNTIME_CONFIG_ID, (current) => {
+    const { managedPrompt: _previous, ...rest } = current;
+    return prompt.trim() ? { ...rest, managedPrompt: prompt } : rest;
+  });
+}
+
+export function clearManagedDesktopPolicy(config: ServerConfig) {
+  return updateRuntimeConfig(config, ENGINE_GLOBAL_RUNTIME_CONFIG_ID, (current) => {
+    const { managedPolicy: _cleared, ...rest } = current;
+    return rest;
+  });
+}
+
+export function writeManagedDesktopPolicy(config: ServerConfig, policy: DesktopConfig) {
+  const validated = desktopConfigSchema.parse(policy);
+  return updateRuntimeConfig(config, ENGINE_GLOBAL_RUNTIME_CONFIG_ID, (current) => ({ ...current, managedPolicy: validated }));
 }
 
 export function mergeOpencodeConfigs(

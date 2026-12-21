@@ -1,3 +1,4 @@
+import type { BrandIconState } from "../../../app/lib/desktop-types";
 import type { DenBootstrapConfig, DenDesktopConfig } from "../../../app/lib/den";
 
 const BRANDING_KEYS = [
@@ -55,4 +56,15 @@ export function bootstrapBrandingNeedsSync(
 ): boolean {
   const next = bootstrapBrandingFromDesktopConfig(config);
   return BOOTSTRAP_BRANDING_KEYS.some((key) => (bootstrap[key] ?? null) !== next[key]);
+}
+
+export function brandIconReconcileAction(
+  config: Pick<DenDesktopConfig, "brandIconUrl">,
+  state: Pick<BrandIconState, "applied"> | null,
+): { apply: string | null } | null {
+  if (!state) return null;
+  const configuredIconUrl = typeof config.brandIconUrl === "string" ? config.brandIconUrl : null;
+  if (configuredIconUrl !== null && !state.applied) return { apply: configuredIconUrl };
+  if (configuredIconUrl === null && state.applied) return { apply: null };
+  return null;
 }

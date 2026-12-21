@@ -3,6 +3,7 @@ import { SsoProviderTable } from "@openwork-ee/den-db/schema"
 import type { MiddlewareHandler } from "hono"
 import { z } from "zod"
 import { db } from "./db.js"
+import { getSsoAcsUrl } from "./sso.js"
 import { validateSamlResponsePolicy } from "./sso-saml-response-policy.js"
 
 const samlProviderConfigSchema = z.object({
@@ -44,11 +45,11 @@ export const samlResponsePolicyMiddleware: MiddlewareHandler = async (c, next) =
     return c.json({ error: "invalid_saml_configuration" }, 400)
   }
 
+  const expectedAcsUrls = [...new Set([config.callbackUrl, getSsoAcsUrl(providerId)])]
   const result = validateSamlResponsePolicy({
     samlResponse,
     expectedAudience: config.audience,
-    expectedRecipient: config.callbackUrl,
-    expectedDestination: config.callbackUrl,
+    expectedAcsUrls,
   })
   if (!result.ok) {
     return c.json({ error: result.code, message: result.message }, 400)

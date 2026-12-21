@@ -1,53 +1,62 @@
 /** @jsxImportSource react */
+import { useNewTaskDraftState } from "../sync/draft-store";
+import { newSessionDraftOwnerKey, newSessionDraftSlot } from "../chat/new-session-destination";
+import { persistableComposerDraftText, useComposerStateStore } from "../surface/composer-state-store";
 import * as React from "react";
+import { useLocation, useNavigate } from "react-router";
+import { usePendingConversationStore, withPendingGroupAssignments, type PendingConversation } from "../chat/pending-conversation-store";
+import { workspaceSessionRoute } from "../../../shell/workspace-routes";
+import { createSessionPrefetchIntent, useSessionPrefetchIntent } from "../surface/session-history";
+import { hasPendingComposerAutoSend, subscribeComposerAutoSend } from "../surface/composer-auto-send";
+import { getQueuedDrainState, subscribeQueuedDrain } from "../surface/queued-drain-machine";
 import {
   AlertCircle,
+  AlertTriangle,
   Archive,
   ArchiveRestore,
-  ArrowLeft,
-  ArrowRight,
+  Blocks,
+  Folder,
+  Clock3,
   ChevronRight,
-  Columns2,
   FolderPlus,
+  LayoutGrid,
+  Layers,
+  ListFilter,
   MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
   Plus,
-  Puzzle,
-  Search,
-  Share2,
-  Trash2,
-  RefreshCw,
-  RotateCcw,
-  Settings,
-  FolderOpen,
   Tag,
+  Trash2,
+  RotateCcw,
+  FolderOpen,
   X,
 } from "lucide-react";
-import { LazyMotion, Reorder, domMax, m, useDragControls } from "motion/react";
+import { LazyMotion, MotionContext, Reorder, domMax, m, useDragControls } from "motion/react";
 
 import { getDisplaySessionTitle } from "../../../../app/lib/session-title";
 import type { WorkspaceInfo } from "../../../../app/lib/desktop";
-import { OpenWorkDenHelpLink } from "../../workspace/openwork-den-help-link";
+import { SidebarActions, SidebarBrand, SidebarNewSession, SidebarTitlebar, type ConversationHistoryControls } from "./sidebar-chrome";
+import { useUiStateStore } from "../../../shell/ui-state-store";
 import type {
   WorkspaceConnectionState,
   WorkspaceSessionGroup,
 } from "../../../../app/types";
 import {
-  isRemoteConnectionErrorMessage,
   getWorkspaceTaskLoadErrorDisplay,
-  isRemoteConnectionWorkspace,
-  isMacPlatform,
   isWindowsPlatform,
 } from "../../../../app/utils";
 import { t } from "../../../../i18n";
-import { useBrandLogoUrl } from "../../cloud/brand-theme";
+import { useSessionExtensions } from "@/react-app/kernel/session-extensions";
+import { useBrandAppName, useBrandLogoUrl } from "../../cloud/brand-theme";
+import { canCreateWorkspaces } from "../../../../app/lib/workspace-creation-policy";
 
 import {
   Sidebar,
   SidebarGroup,
   SidebarHeader,
+  useSidebar,
   SidebarGroupContent,
   SidebarMenu,
   SidebarMenuButton,
@@ -63,20 +72,20 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
+import { ActionContextMenu } from "@/components/ui/action-context-menu";
+import { SessionActionsDropdown, SessionStatusIndicator, SESSION_ROW_BUTTON_CLASS, OUTCOME_DOT_UNREAD, OUTCOME_DOT_NEEDS_ACTION, isSessionActivityStatus } from "./session-row-controls";
+import type { MenuAction } from "@/components/ui/action-menu-model";
+import { COMPACT_MENU_CONTENT_CLASS } from "./compact-menu-style";
+import { buildOwnedSideChatMenuActions, buildSelectedSessionsMenuActions, buildSessionMenuActions, chatGroupMenu } from "./session-menu-actions";
+import { sessionSelectionKey, useSessionSelectionStore, visibleSessionRowOrder, type SessionSelectionRef } from "./session-selection-store";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -102,7 +111,12 @@ import {
 } from "@/components/ui/select";
 
 import { SidebarContext, useSidebarContext } from "./app-sidebar-provider";
+import type { ChatProjects, RecentChatOptions } from "./chat-projects";
+import type { GroupEntry } from "./chat-groups";
+import { ChatGroupsSection, newChatGroup } from "./chat-groups-section";
+import { RemoteTaskSidebarRows } from "./remote-task-sidebar-rows";
 import { AccountStatusMenu, type AccountStatusMenuProps } from "./account-status-menu";
+import { ActivationCard } from "../../cloud/activation/activation-card";
 import { usePlatform } from "../../../kernel/platform";
 import {
   sessionNumberAriaKeyShortcut,
@@ -114,442 +128,419 @@ import {
 import type { SidebarContextValue } from "./app-sidebar-provider";
 import {
   MAX_SESSIONS_PREVIEW,
-  buildSessionTreeState,
+  buildGlobalArchivedSessions,
+  buildGlobalPinnedSessions,
   flattenSessionRows,
   formatSessionRelativeTime,
   getRootSessions,
+  groupSessionRows,
   isActiveWorkSessionStatus,
+  isNewUnreadSessionResult,
   isNeedsAttentionSessionStatus,
   isSessionArchived,
   partitionArchivedSessions,
   workspaceKindLabel,
   workspaceLabel,
 } from "./utils";
-import type { FlattenedSessionRow, SessionListItem, SessionTreeState } from "./utils";
+import type { FlattenedSessionRow, GlobalArchivedSessionEntry, GlobalPinnedSessionEntry, SessionListItem } from "./utils";
 import {
+  DEFAULT_FEED_GROUP_BY,
+  DEFAULT_FEED_SORT_BY,
+  FEED_GROUP_BY_OPTIONS,
+  FEED_SORT_BY_OPTIONS,
   useSessionManagementStore,
   usePinnedSessionIds,
-  useUnreadSessionIds,
   useSessionOrder,
   useWorkspaceGroups,
+  type FeedGroupBy,
+  type FeedSortBy,
   type SessionGroupDefinition,
+  type SidebarView,
 } from "./session-management-store";
+import { sessionLastActivityAt, useActivityNow } from "./session-activity";
+import { buildSessionFeed, feedKeyBetween, flattenVisibleFeedRows, type FeedEntry, type FeedSection, type SessionFeed } from "./session-feed";
 import { cn } from "@/lib/utils";
-import { getSessionActivityStatusLabel, type SessionActivityStatus } from "../status/session-activity-store";
+import { getSessionActivityStatusLabel, useSessionActivityStore, type SessionWaitingKind } from "../status/session-activity-store";
 import { SessionDotMatrixLoader } from "./session-dot-matrix-loader";
 import {
   SIDEBAR_ROW_LANE,
+  SIDEBAR_HEADER_ICON_BUTTON,
   SIDEBAR_SECTION_LABEL,
   SIDEBAR_SECTION_LANE,
+  SidebarDisclosureChevron,
   SidebarGlyphSlot,
   sidebarRowPaddingInlineStart,
 } from "./sidebar-lanes";
 import { WorkspaceAvatarPicker } from "./workspace-avatar-picker";
-import { useWorkbenchStore } from "../chat/workbench-store";
+import { isSameWorkbenchSession, useWorkbenchStore, workbenchSessionKey, type WorkbenchSessionTab } from "../chat/workbench-store";
+import { shouldHideAttachedSideChat } from "./side-chat-status";
+import { hideParentSideChat, returnToParentEligibility, returnToParentMenuProps, sideChatStatus, type ParentSideChatIndex } from "./parent-side-chats";
 import { SidebarDestination } from "./sidebar-destination";
 import { SessionTitle } from "./session-title";
+import { VirtualFeedRows } from "./virtual-feed-rows";
+import { isKeyboardFocus } from "./session-title-marquee";
+import { getSessionOrder } from "./session-order";
+import { SESSION_DRAG_TYPE, SessionDragScope, SessionReorderList, useDraggedSession, useSessionReorderTarget, type SessionReorderMove } from "./session-reorder";
 
-/** Paper Desktop: unread #2FBE54, needs-action #E8933A (14px artboard → ~8px app). */
-const OUTCOME_DOT_UNREAD = "#2FBE54";
-const OUTCOME_DOT_NEEDS_ACTION = "#E8933A";
+const SESSION_ROW_METADATA_CLASS = "min-w-[1.25rem] text-right text-[11px] tabular-nums text-muted-foreground/80";
 
-interface SessionLoadingIndicatorProps {
-  status?: string;
-  isActiveWork: boolean;
-}
+const SidebarReorderContext = React.createContext<{
+  isReordering: boolean;
+  setIsReordering: (value: boolean) => void;
+} | null>(null);
 
-/** Glyph-lane activity only — never used for unread / completion. */
-function SessionLoadingIndicator({ status, isActiveWork }: SessionLoadingIndicatorProps) {
-  if (!isActiveWork) return <SidebarGlyphSlot />;
-
-  const title = isSessionActivityStatus(status) && status !== "idle"
-    ? getSessionActivityStatusLabel(status)
-    : t("workspace_list.session_streaming");
+export function SidebarReorderScope({ children }: { children: React.ReactNode }) {
+  const [isReordering, setIsReordering] = React.useState(false);
 
   return (
-    <SidebarGlyphSlot>
-      <SessionDotMatrixLoader label={title} />
-    </SidebarGlyphSlot>
+    <SidebarReorderContext.Provider value={{ isReordering, setIsReordering }}>
+      <SessionDragScope>
+        <LazyMotion features={domMax}>{children}</LazyMotion>
+      </SessionDragScope>
+    </SidebarReorderContext.Provider>
   );
 }
 
-interface SessionOutcomeIndicatorProps {
-  className?: string;
-  status?: string;
-  isActiveWork: boolean;
-  isUnread: boolean;
+function SidebarLayoutAnimationGate() {
+  const reorder = React.useContext(SidebarReorderContext);
+  const { visualElement } = React.useContext(MotionContext);
+  if (!reorder) throw new Error("SidebarLayoutAnimationGate requires SidebarReorderScope");
+
+  React.useLayoutEffect(() => {
+    const projection: unknown = visualElement?.projection;
+    if (typeof projection !== "object" || projection === null) return;
+    Object.assign(projection, { isAnimationBlocked: !reorder.isReordering });
+  }, [visualElement, reorder.isReordering]);
+
+  return null;
 }
 
-/** Right-edge outcome: orange = needs you, green = unread result, none = read/idle. */
-function SessionOutcomeIndicator({ className, status, isActiveWork, isUnread }: SessionOutcomeIndicatorProps) {
-  if (isActiveWork) return null;
+function SidebarReorderItem(props: React.ComponentProps<typeof Reorder.Item>) {
+  const reorder = React.useContext(SidebarReorderContext);
+  const ownsGesture = React.useRef(false);
+  if (!reorder) throw new Error("SidebarReorderItem requires SidebarReorderScope");
 
-  if (isNeedsAttentionSessionStatus(status)) {
-    const title = isSessionActivityStatus(status)
-      ? getSessionActivityStatusLabel(status)
-      : t("workspace_list.session_needs_attention");
-    return (
-      <span
-        data-session-attention-indicator
-        className={cn("size-2 shrink-0 rounded-full", className)}
-        style={{ backgroundColor: OUTCOME_DOT_NEEDS_ACTION }}
-        title={title}
-        aria-label={title}
-      />
-    );
-  }
-
-  if (!isUnread) return null;
+  React.useEffect(() => () => {
+    if (ownsGesture.current) reorder.setIsReordering(false);
+  }, [reorder.setIsReordering]);
 
   return (
-    <span
-      data-session-attention-indicator
-      className={cn("size-2 shrink-0 rounded-full", className)}
-      style={{ backgroundColor: OUTCOME_DOT_UNREAD }}
-      title={t("workspace_list.session_unread")}
-      aria-label={t("workspace_list.session_unread")}
+    <Reorder.Item
+      {...props}
+      layout="position"
+      dragElastic={0}
+      onDragStart={() => {
+        ownsGesture.current = true;
+        reorder.setIsReordering(true);
+      }}
+      onDragEnd={() => {
+        ownsGesture.current = false;
+        reorder.setIsReordering(false);
+      }}
+      transformTemplate={(_latest, generated) => generated.replace(/ ?scale[XY]?\([^)]*\)/g, "")}
     />
   );
 }
 
+const sidebarAdmissionObservations = new WeakMap<object, { runStartedAt: number; observed: boolean }>();
+
+function useSessionStarting(workspaceId: string, sessionId: string | undefined, status: string | undefined) {
+  const subscribe = React.useCallback((listener: () => void) => {
+    if (!sessionId) return () => {};
+    const unsubscribeDrain = subscribeQueuedDrain(sessionId, listener);
+    const unsubscribeAutoSend = subscribeComposerAutoSend(sessionId, listener);
+    return () => {
+      unsubscribeDrain();
+      unsubscribeAutoSend();
+    };
+  }, [sessionId]);
+  const getSnapshot = React.useCallback(() => {
+    if (!sessionId) return false;
+    const admission = getQueuedDrainState(sessionId);
+    if (admission.phase.kind === "sending" || admission.phase.kind === "awaiting_observation") return admission;
+    return admission.phase.kind === "ready" && hasPendingComposerAutoSend(sessionId);
+  }, [sessionId]);
+  const pending = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const runStartedAt = useSessionActivityStore((state) => sessionId
+    ? state.recordsByWorkspaceId[workspaceId]?.[sessionId]?.runStartedAt ?? 0
+    : 0);
+  const admission = typeof pending === "boolean" ? undefined : pending;
+  const token = admission?.attemptsByItemId;
+  const previous = token ? sidebarAdmissionObservations.get(token) : undefined;
+  const observed = previous?.observed === true || isActiveWorkSessionStatus(status)
+    || (admission?.phase.kind === "sending" && admission.phase.busySeen)
+    || (runStartedAt > 0 && (previous
+      ? runStartedAt > previous.runStartedAt
+      : admission?.phase.kind === "awaiting_observation" && runStartedAt >= admission.phase.admittedAt));
+
+  React.useLayoutEffect(() => {
+    if (!token) return;
+    sidebarAdmissionObservations.set(token, {
+      runStartedAt: previous?.runStartedAt ?? runStartedAt,
+      observed: observed || sidebarAdmissionObservations.get(token)?.observed === true,
+    });
+  }, [token, previous?.runStartedAt, runStartedAt, observed]);
+
+  return Boolean(pending) && !observed && (status === undefined || status === "idle");
+}
+
+function ShowMoreSessionsButton({
+  label,
+  onClick,
+}: {
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <SidebarMenuSubItem>
+      <SidebarMenuSubButton
+        className="h-8 text-[13px] text-muted-foreground"
+        style={{ paddingInlineStart: sidebarRowPaddingInlineStart(0) }}
+        onClick={onClick}
+      >
+        <SidebarGlyphSlot />
+        <span className="truncate">{label}</span>
+      </SidebarMenuSubButton>
+    </SidebarMenuSubItem>
+  );
+}
+
 function useCanManageSession() {
-  // Pin and group actions come from the Zustand store (always available).
-  // Rename/delete/archive depend on wired callbacks but the menu should
-  // always render so pin/group remain accessible.
   return true;
 }
 
-type SessionActionsProps = {
-  className: string;
+type SessionRowMenuProps = {
+  className?: string;
   sessionId: string;
   workspaceId: string;
+  sessionTitle?: string;
+  workspaceTitle?: string;
   isPinned: boolean;
   isArchived: boolean;
 };
 
-type SessionMenuContentProps = {
-  variant: "dropdown" | "context";
+type SessionMenuActionsOptions = {
   sessionId: string;
   workspaceId: string;
+  sessionTitle?: string;
+  workspaceTitle?: string;
   isPinned: boolean;
   isArchived: boolean;
 };
 
-function SessionMenuContent({ variant, sessionId, workspaceId, isPinned, isArchived }: SessionMenuContentProps) {
+function useSessionMenuActions({
+  sessionId,
+  workspaceId,
+  sessionTitle,
+  workspaceTitle,
+  isPinned,
+  isArchived,
+}: SessionMenuActionsOptions): MenuAction[] {
   const ctx = useSidebarContext();
   const { groups, assignments } = useWorkspaceGroups(workspaceId);
   const store = useSessionManagementStore;
   const assignedGroupId = assignments[sessionId] ?? null;
+  const selectedActions = useSelectedSessionsMenuActions({ workspaceId, sessionId }, groups);
 
-  // Sidebar rows are the vertical tabs: any non-active session in the current
-  // workspace can be opened side-by-side with the active one.
-  const splitSessionId = useWorkbenchStore((state) => state.splitSessionId);
-  const isInSplit = Boolean(splitSessionId)
-    && (splitSessionId === sessionId || sessionId === ctx.selectedSessionId);
-  const canOpenInSplit = !isInSplit
-    && workspaceId === ctx.selectedWorkspaceId
-    && Boolean(ctx.selectedSessionId)
-    && sessionId !== ctx.selectedSessionId;
+  const primary = useWorkbenchStore((state) => state.primary);
+  const secondary = useWorkbenchStore((state) => state.secondary);
+  const sessionRef = { workspaceId, sessionId };
+  const isPrimary = isSameWorkbenchSession(sessionRef, primary);
+  const sidePane = ctx.sideChatDisclosure?.openPanes.get(workbenchSessionKey(sessionRef))
+    ?? (isSameWorkbenchSession(sessionRef, secondary) ? secondary : null);
+  const paneToClose = isPrimary ? secondary : sidePane;
+  const canOpenInSplit = Boolean(primary) && !isPrimary && !sidePane;
   const openInSplitView = () => {
+    const tab = {
+      workspaceId,
+      workspaceTitle: workspaceTitle?.trim() || workspaceId,
+      sessionId,
+      title: sessionTitle,
+    };
     const workbench = useWorkbenchStore.getState();
-    workbench.openTab({ workspaceId, sessionId });
-    workbench.setSplit(sessionId);
+    if (workbench.primary) workbench.openSideChatForOwner(workbench.primary, tab);
   };
-  const closeSplitView = () => useWorkbenchStore.getState().setSplit(null);
+  const closeSplitView = () => {
+    if (ctx.onCloseSidePane && paneToClose) ctx.onCloseSidePane(paneToClose);
+    else useWorkbenchStore.getState().setSplit(null);
+  };
 
-  if (variant === "dropdown") {
-    return (
-      <>
-        <DropdownMenuItem onClick={() => store.getState().togglePin(sessionId)}>
-          {isPinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-          {isPinned ? t("session_management.unpin_session") : t("session_management.pin_session")}
-        </DropdownMenuItem>
-        {canOpenInSplit ? (
-          <DropdownMenuItem data-session-menu-open-split onClick={openInSplitView}>
-            <Columns2 className="size-4" />
-            {t("session_management.open_in_split_view")}
-          </DropdownMenuItem>
-        ) : null}
-        {isInSplit ? (
-          <DropdownMenuItem data-session-menu-close-split onClick={closeSplitView}>
-            <Columns2 className="size-4" />
-            {t("session_management.close_split_view")}
-          </DropdownMenuItem>
-        ) : null}
-        {ctx.onOpenRenameSession ? (
-          <DropdownMenuItem onClick={() => ctx.onOpenRenameSession?.(sessionId)}>
-            <Pencil className="size-4" />
-            {t("workspace_list.rename_session")}
-          </DropdownMenuItem>
-        ) : null}
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger>
-            <Tag className="size-4" />
-            {t("session_management.move_to_group")}
-          </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="w-52">
-            {groups.length === 0 ? (
-              <DropdownMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
-                <span className="min-w-0 flex-1 ow-fade-truncate text-muted-foreground">
-                  {t("session_management.no_groups_yet")}
-                </span>
-                <span className="ml-auto flex size-5 shrink-0 items-center justify-center rounded-full bg-foreground/10 text-foreground">
-                  <Plus className="size-3.5" />
-                </span>
-              </DropdownMenuItem>
-            ) : (
-              <>
-                <DropdownMenuItem
-                  onClick={() => store.getState().assignGroup(workspaceId, sessionId, null)}
-                  disabled={!assignedGroupId}
-                >
-                  {t("session_management.no_group")}
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                {groups.map((group) => (
-                  <DropdownMenuItem
-                    key={group.id}
-                    onClick={() => store.getState().assignGroup(workspaceId, sessionId, group.id)}
-                    disabled={assignedGroupId === group.id}
-                  >
-                    {group.label}
-                  </DropdownMenuItem>
-                ))}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
-                  <FolderPlus className="size-4" />
-                  {t("session_management.new_group")}
-                </DropdownMenuItem>
-              </>
-            )}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-        {ctx.onArchiveSession ? (
-          <DropdownMenuItem onClick={() => ctx.onArchiveSession?.(sessionId, !isArchived)}>
-            {isArchived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
-            {isArchived ? t("session_management.unarchive_session") : t("session_management.archive_session")}
-          </DropdownMenuItem>
-        ) : null}
-        {ctx.onOpenDeleteSession ? (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onClick={() => ctx.onOpenDeleteSession?.(sessionId)}>
-              <Trash2 className="size-4" />
-              {t("workspace_list.delete_session")}
-            </DropdownMenuItem>
-          </>
-        ) : null}
-      </>
-    );
-  }
-
-  return (
-    <>
-      <ContextMenuItem onClick={() => store.getState().togglePin(sessionId)}>
-        {isPinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-        {isPinned ? t("session_management.unpin_session") : t("session_management.pin_session")}
-      </ContextMenuItem>
-      {canOpenInSplit ? (
-        <ContextMenuItem data-session-menu-open-split onClick={openInSplitView}>
-          <Columns2 className="size-4" />
-          {t("session_management.open_in_split_view")}
-        </ContextMenuItem>
-      ) : null}
-      {isInSplit ? (
-        <ContextMenuItem data-session-menu-close-split onClick={closeSplitView}>
-          <Columns2 className="size-4" />
-          {t("session_management.close_split_view")}
-        </ContextMenuItem>
-      ) : null}
-      {ctx.onOpenRenameSession ? (
-        <ContextMenuItem onClick={() => ctx.onOpenRenameSession?.(sessionId)}>
-          <Pencil className="size-4" />
-          {t("workspace_list.rename_session")}
-        </ContextMenuItem>
-      ) : null}
-      <ContextMenuSub>
-        <ContextMenuSubTrigger>
-          <Tag className="mr-2 size-4" />
-          {t("session_management.move_to_group")}
-        </ContextMenuSubTrigger>
-        <ContextMenuSubContent>
-          {groups.length === 0 ? (
-            <ContextMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
-              <span className="min-w-0 flex-1 ow-fade-truncate text-muted-foreground">
-                {t("session_management.no_groups_yet")}
-              </span>
-              <span className="ml-auto flex size-5 shrink-0 items-center justify-center rounded-full bg-foreground/10 text-foreground">
-                <Plus className="size-3.5" />
-              </span>
-            </ContextMenuItem>
-          ) : (
-            <>
-              <ContextMenuItem
-                onClick={() => store.getState().assignGroup(workspaceId, sessionId, null)}
-                disabled={!assignedGroupId}
-              >
-                {t("session_management.no_group")}
-              </ContextMenuItem>
-              <ContextMenuSeparator />
-              {groups.map((group) => (
-                <ContextMenuItem
-                  key={group.id}
-                  onClick={() => store.getState().assignGroup(workspaceId, sessionId, group.id)}
-                  disabled={assignedGroupId === group.id}
-                >
-                  {group.label}
-                </ContextMenuItem>
-              ))}
-              <ContextMenuSeparator />
-              <ContextMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
-                <FolderPlus className="size-4" />
-                {t("session_management.new_group")}
-              </ContextMenuItem>
-            </>
-          )}
-        </ContextMenuSubContent>
-      </ContextMenuSub>
-      {ctx.onArchiveSession ? (
-        <ContextMenuItem onClick={() => ctx.onArchiveSession?.(sessionId, !isArchived)}>
-          {isArchived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
-          {isArchived ? t("session_management.unarchive_session") : t("session_management.archive_session")}
-        </ContextMenuItem>
-      ) : null}
-      {ctx.onOpenDeleteSession ? (
-        <>
-          <ContextMenuSeparator />
-          <ContextMenuItem variant="destructive" onClick={() => ctx.onOpenDeleteSession?.(sessionId)}>
-            <Trash2 className="size-4" />
-            {t("workspace_list.delete_session")}
-          </ContextMenuItem>
-        </>
-      ) : null}
-    </>
-  );
+  if (selectedActions) return selectedActions;
+  const returnEligibility = ctx.parentSideChats && !isArchived
+    ? ctx.returnToParentEligibilityFor?.(workspaceId, sessionId) ?? null : null;
+  return buildSessionMenuActions({
+    ...chatGroupMenu(ctx.chatGroups, [sessionRef]),
+    isPinned, isArchived,
+    groups, assignedGroupId,
+    onTogglePin: () => {
+      if (!isPinned) ctx.onPromoteSideChat?.(workspaceId, sessionId, { showUndo: false });
+      store.getState().togglePin(sessionId);
+    },
+    startSideChatDisabledReason: ctx.sideChatCreateDisabledReason,
+    onStartSideChat: ctx.parentSideChats && isPrimary && !isArchived
+      ? () => ctx.onCreateSplitTaskInWorkspace(workspaceId) : undefined,
+    onAssignGroup: (groupId) => {
+      if (groupId) ctx.onPromoteSideChat?.(workspaceId, sessionId, { showUndo: false });
+      store.getState().assignGroup(workspaceId, sessionId, groupId);
+    },
+    onCreateGroup: ctx.onOpenCreateGroupModal ? () => ctx.onOpenCreateGroupModal?.(workspaceId) : undefined,
+    onOpenSplit: canOpenInSplit ? openInSplitView : undefined,
+    onCloseSplit: paneToClose ? closeSplitView : undefined,
+    ...returnToParentMenuProps(returnEligibility, ctx.onReturnSideChatToParent ? () => ctx.onReturnSideChatToParent?.(workspaceId, sessionId) : undefined),
+    onRename: ctx.onOpenRenameSession ? () => ctx.onOpenRenameSession?.(sessionId, workspaceId) : undefined,
+    onArchive: ctx.onArchiveSession && !ctx.archiveDisabledReason ? () => ctx.onArchiveSession?.(sessionId, !isArchived, workspaceId) : undefined,
+    onDelete: ctx.onOpenDeleteSession ? () => ctx.onOpenDeleteSession?.(sessionId, workspaceId) : undefined,
+  });
 }
 
-function SessionActions({ className, sessionId, workspaceId, isPinned, isArchived }: SessionActionsProps) {
-  if (!useCanManageSession()) return null;
-
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger className="size-6 text-muted-foreground"
-        render={
-          <Button variant="ghost" size="icon-sm" className={cn("size-6", className)}>
-            <MoreHorizontal className="size-4" />
-          </Button>
-        }
-      />
-      <DropdownMenuContent align="end" side="bottom" sideOffset={4} alignOffset={-4} className="w-56">
-        <SessionMenuContent
-          variant="dropdown"
-          sessionId={sessionId}
-          workspaceId={workspaceId}
-          isPinned={isPinned}
-          isArchived={isArchived}
-        />
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
+function useRowSelection(row: SessionSelectionRef): SessionSelectionRef[] | null {
+  const selected = useSessionSelectionStore((state) => state.selected);
+  if (selected.length < 2) return null;
+  const key = sessionSelectionKey(row);
+  return selected.some((ref) => sessionSelectionKey(ref) === key) ? selected : null;
 }
 
-type SessionHoverQuickActionsProps = {
-  className?: string;
-  sessionId: string;
-  isPinned: boolean;
-  isArchived: boolean;
-  relativeTime: string | null;
-};
-
-/** Pin → Archive → relative time — same trailing slot as status dots (Paper hover). */
-function SessionHoverQuickActions({
-  className,
-  sessionId,
-  isPinned,
-  isArchived,
-  relativeTime,
-}: SessionHoverQuickActionsProps) {
+function useSelectedSessionsMenuActions(row: SessionSelectionRef, workspaceGroups: readonly { id: string; label: string }[]): MenuAction[] | null {
   const ctx = useSidebarContext();
-  const store = useSessionManagementStore;
+  const selection = useRowSelection(row);
+  const pinnedIds = useSessionManagementStore((state) => state.pinnedIds);
+  if (!selection) return null;
+  const clear = () => useSessionSelectionStore.getState().clear();
+  const archived = selection.filter((ref) => ctx.isSessionArchived(ref.workspaceId, ref.sessionId));
+  const pinned = selection.filter((ref) => pinnedIds.includes(ref.sessionId));
+  const sameWorkspace = selection.every((ref) => ref.workspaceId === row.workspaceId);
+  const onArchiveSessions = ctx.onArchiveSessions;
+  return buildSelectedSessionsMenuActions({
+    ...chatGroupMenu(ctx.chatGroups, selection),
+    count: selection.length,
+    archivedCount: archived.length,
+    pinnedCount: pinned.length,
+    onArchive: onArchiveSessions && !ctx.archiveDisabledReason ? (archive) => {
+      const changing = selection.filter((ref) => ctx.isSessionArchived(ref.workspaceId, ref.sessionId) !== archive);
+      clear();
+      onArchiveSessions(changing, archive);
+    } : undefined,
+    onPin: (pin) => {
+      const store = useSessionManagementStore.getState();
+      for (const ref of selection) {
+        if (store.pinnedIds.includes(ref.sessionId) === pin) continue;
+        if (pin) ctx.onPromoteSideChat?.(ref.workspaceId, ref.sessionId);
+        store.togglePin(ref.sessionId);
+      }
+      clear();
+    },
+    group: sameWorkspace ? {
+      groups: workspaceGroups,
+      onAssignGroup: (groupId) => {
+        const store = useSessionManagementStore.getState();
+        for (const ref of selection) {
+          if (groupId) ctx.onPromoteSideChat?.(ref.workspaceId, ref.sessionId);
+          store.assignGroup(ref.workspaceId, ref.sessionId, groupId);
+        }
+        clear();
+      },
+    } : undefined,
+    onClear: clear,
+  });
+}
 
+function SessionSelectionBar() {
+  const ctx = useSidebarContext();
+  const selected = useSessionSelectionStore((state) => state.selected);
+  if (selected.length < 2) return null;
+  const count = selected.length;
+  const clear = () => useSessionSelectionStore.getState().clear();
+  const unarchived = selected.filter((ref) => !ctx.isSessionArchived(ref.workspaceId, ref.sessionId));
+  const archive = unarchived.length > 0;
+  const changing = archive ? unarchived : selected;
+  const onArchiveSessions = ctx.onArchiveSessions;
+  const canArchive = Boolean(onArchiveSessions) && !ctx.archiveDisabledReason;
+  const archiveLabel = archive
+    ? t("session_management.archive_sessions", { count: changing.length })
+    : t("session_management.unarchive_sessions", { count: changing.length });
   return (
     <div
-      data-session-hover-actions
-      className={cn(
-        "absolute right-2 top-1/2 z-10 flex -translate-y-1/2 items-center gap-0.5 opacity-0 pointer-events-none transition-opacity group-hover/menu-sub-item:opacity-100 group-hover/menu-sub-item:pointer-events-auto group-has-data-popup-open/menu-sub-item:opacity-100 group-has-data-popup-open/menu-sub-item:pointer-events-auto",
-        className,
-      )}
+      data-session-selection-bar
+      role="toolbar"
+      aria-label={t("session_management.sessions_selected", { count })}
+      className={cn("flex h-9 shrink-0 items-center gap-1 border-t border-sidebar-border/60", SIDEBAR_SECTION_LANE)}
     >
-      <Button
-        variant="ghost"
-        size="icon"
-        className="size-5 text-muted-foreground hover:bg-transparent hover:text-foreground"
-        aria-label={isPinned ? t("session_management.unpin_session") : t("session_management.pin_session")}
-        onClick={(event) => {
-          event.stopPropagation();
-          store.getState().togglePin(sessionId);
-        }}
-      >
-        {isPinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-      </Button>
-      {ctx.onArchiveSession ? (
+      <span className="min-w-0 flex-1 truncate text-xs text-sidebar-foreground/70" aria-live="polite">
+        {t("session_management.sessions_selected", { count })}
+      </span>
+      {ctx.chatGroups && unarchived.length === count && <Button type="button" size="icon" variant="ghost"
+        className="size-7" aria-label={t("chat_groups.add")} title={t("chat_groups.add")}
+        onClick={() => ctx.chatGroups?.select(selected)}><Tag className="size-3.5" /></Button>}
+      {canArchive ? (
         <Button
+          type="button"
           variant="ghost"
-          size="icon"
-          className="size-5 text-muted-foreground hover:bg-transparent hover:text-foreground"
-          aria-label={isArchived ? t("session_management.unarchive_session") : t("session_management.archive_session")}
-          onClick={(event) => {
-            event.stopPropagation();
-            ctx.onArchiveSession?.(sessionId, !isArchived);
+          size="sm"
+          data-session-selection-bar-archive
+          className="h-7 gap-1.5 px-2 text-xs"
+          onClick={() => {
+            clear();
+            onArchiveSessions?.(changing, archive);
           }}
         >
-          {isArchived ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}
+          {archive ? <Archive className="size-3.5" /> : <ArchiveRestore className="size-3.5" />}
+          {archiveLabel}
         </Button>
       ) : null}
-      {relativeTime ? (
-        <span className="min-w-[1.25rem] text-right text-[11px] tabular-nums text-muted-foreground/80">
-          {relativeTime}
-        </span>
-      ) : null}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        data-session-selection-bar-clear
+        className="size-7"
+        aria-label={t("session_management.clear_selection")}
+        title={t("session_management.clear_selection")}
+        onClick={clear}
+      >
+        <X className="size-3.5" />
+      </Button>
     </div>
   );
+}
+
+function SessionRowMenu({ className, sessionId, workspaceId, sessionTitle, workspaceTitle, isPinned, isArchived }: SessionRowMenuProps) {
+  const actions = useSessionMenuActions({ sessionId, workspaceId, sessionTitle, workspaceTitle, isPinned, isArchived });
+  return <SessionActionsDropdown actions={actions} sessionId={sessionId} className={className} />;
 }
 
 type SessionContextMenuProps = {
   children: React.ReactElement;
   sessionId: string;
   workspaceId: string;
+  sessionTitle?: string;
+  workspaceTitle?: string;
   isPinned: boolean;
   isArchived: boolean;
 };
 
-function SessionContextMenu({ children, sessionId, workspaceId, isPinned, isArchived }: SessionContextMenuProps) {
+function SessionContextMenu({
+  children,
+  sessionId,
+  workspaceId,
+  sessionTitle,
+  workspaceTitle,
+  isPinned,
+  isArchived,
+}: SessionContextMenuProps) {
+  const actions = useSessionMenuActions({ sessionId, workspaceId, sessionTitle, workspaceTitle, isPinned, isArchived });
   if (!useCanManageSession()) return children;
 
   return (
-    <ContextMenu>
-      <ContextMenuTrigger render={children} />
-      <ContextMenuContent className="w-56">
-        <SessionMenuContent
-          variant="context"
-          sessionId={sessionId}
-          workspaceId={workspaceId}
-          isPinned={isPinned}
-          isArchived={isArchived}
-        />
-      </ContextMenuContent>
-    </ContextMenu>
+    <ActionContextMenu actions={actions} render={children} contentClassName="w-56" />
   );
 }
 
 type WorkspaceActionsMenuProps = {
   workspace: WorkspaceInfo;
-  isConnectionActionBusy: boolean;
-  canRecover: boolean;
   className: string;
 };
 
-function WorkspaceActionsMenu({ workspace, isConnectionActionBusy, canRecover, className }: WorkspaceActionsMenuProps) {
+function WorkspaceActionsMenu({ workspace, className }: WorkspaceActionsMenuProps) {
   const ctx = useSidebarContext();
   const platform = usePlatform();
 
@@ -575,47 +566,16 @@ function WorkspaceActionsMenu({ workspace, isConnectionActionBusy, canRecover, c
           <Pencil className="size-4" />
           {t("workspace_list.edit_name")}
         </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => ctx.onShareWorkspace(workspace.id)}>
-          <Share2 className="size-4" />
-          {t("workspace_list.share")}
-        </DropdownMenuItem>
         {workspace.workspaceType === "local" && platform.capabilities.revealInFileManager ? (
           <DropdownMenuItem onClick={() => ctx.onRevealWorkspace(workspace.id)}>
             <FolderOpen className="size-4" />
             {isWindowsPlatform() ? t("workspace_list.reveal_explorer") : t("workspace_list.reveal_finder")}
           </DropdownMenuItem>
         ) : null}
-        {workspace.workspaceType === "remote" ? (
-          <>
-            {canRecover ? (
-              <DropdownMenuItem
-                onClick={() => void Promise.resolve(ctx.onRecoverWorkspace(workspace.id))}
-                disabled={isConnectionActionBusy}
-              >
-                <RefreshCw className="size-4" />
-                {t("workspace_list.recover")}
-              </DropdownMenuItem>
-            ) : null}
-            <DropdownMenuItem
-              onClick={() => void Promise.resolve(ctx.onTestWorkspaceConnection(workspace.id))}
-              disabled={isConnectionActionBusy}
-            >
-              <RefreshCw className="size-4" />
-              {t("workspace_list.test_connection")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onClick={() => ctx.onEditWorkspaceConnection(workspace.id)}
-              disabled={isConnectionActionBusy}
-            >
-              <Settings className="size-4" />
-              {t("workspace_list.edit_connection")}
-            </DropdownMenuItem>
-          </>
-        ) : null}
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspace.id)}>
           <FolderPlus className="size-4" />
-          {t("session_management.new_group")}
+          {ctx.projects ? t("chat_groups.new_folder") : t("session_management.new_group")}
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem
@@ -623,265 +583,88 @@ function WorkspaceActionsMenu({ workspace, isConnectionActionBusy, canRecover, c
           onClick={() => ctx.onForgetWorkspace(workspace.id)}
         >
           <Trash2 className="size-4" />
-          {t("workspace_list.remove_workspace")}
+          {ctx.projects ? t("projects.disconnect") : t("workspace_list.remove_workspace")}
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
 }
 
-function RemoteConnectionIssueCard(props: {
-  message: string;
-  tone: "error" | "offline";
-  canRecover: boolean;
-  busy: boolean;
-  onRecover: () => void;
-  onTest: () => void;
-  onEdit: () => void;
-}) {
-  const isOffline = props.tone === "offline";
-
-  return (
-    <SidebarMenuSubItem>
-      <div
-        className={cn(
-          "w-full rounded-[15px] border border-red-7/35 bg-red-1/40 px-3 py-3 text-left",
-          isOffline && "border-amber-7/35 bg-amber-2/45",
-        )}
-      >
-        <div className="flex items-start gap-2.5">
-          <div
-            className={cn(
-              "mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-red-3/60 text-red-11",
-              isOffline && "bg-amber-3/60 text-amber-11",
-            )}
-          >
-            <AlertCircle size={14} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-[12px] font-medium text-dls-text">
-              {t("workspace_list.remote_worker_unavailable")}
-            </div>
-            <div className="mt-1 text-[11px] leading-5 text-gray-10">
-              {t("workspace_list.remote_worker_unavailable_hint")}
-            </div>
-            <div
-              className={cn(
-                "mt-2 rounded-lg border border-red-7/25 bg-red-1/40 px-2 py-1.5 text-[11px] leading-4 text-red-11 whitespace-pre-wrap wrap-anywhere",
-                isOffline && "border-amber-7/25 bg-amber-1/40 text-amber-11",
-              )}
-              title={props.message}
-            >
-              {props.message}
-            </div>
-            <OpenWorkDenHelpLink />
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {props.canRecover ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1.5 rounded-lg px-2 text-[11px]"
-                  onClick={props.onRecover}
-                  disabled={props.busy}
-                >
-                  <RotateCcw size={12} />
-                  {t("workspace_list.recover")}
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 gap-1.5 rounded-lg px-2 text-[11px]"
-                onClick={props.onTest}
-                disabled={props.busy}
-              >
-                <RefreshCw size={12} />
-                {t("workspace_list.test_connection")}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 gap-1.5 rounded-lg px-2 text-[11px]"
-                onClick={props.onEdit}
-                disabled={props.busy}
-              >
-                <Settings size={12} />
-                {t("common.edit")}
-              </Button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </SidebarMenuSubItem>
-  );
-}
-
-type SidebarSplitPillProps = {
-  workspaceSessionGroups: WorkspaceSessionGroup[];
-  selectedWorkspaceId: string;
-  selectedSessionId: string | null;
-  onOpenSession: (workspaceId: string, sessionId: string) => void;
-};
-
-/**
- * Arc-style joined pill: while a split view is active the pair renders as a
- * single unit at the top of the vertical tab list (the sidebar). Clicking a
- * segment focuses its pane; closing a segment dissolves the split.
- */
-function SidebarSplitPill({ workspaceSessionGroups, selectedWorkspaceId, selectedSessionId, onOpenSession }: SidebarSplitPillProps) {
-  const workbenchWorkspaceId = useWorkbenchStore((state) => state.workspaceId);
-  const splitSessionId = useWorkbenchStore((state) => state.splitSessionId);
-  const focusedPane = useWorkbenchStore((state) => state.focusedPane);
-
-  if (
-    !splitSessionId
-    || !selectedSessionId
-    || workbenchWorkspaceId !== selectedWorkspaceId
-    || splitSessionId === selectedSessionId
-  ) {
-    return null;
-  }
-
-  const titleFor = (sessionId: string) => {
-    for (const group of workspaceSessionGroups) {
-      const match = group.sessions.find((session) => session.id === sessionId);
-      if (match) return getDisplaySessionTitle(match.title);
-    }
-    return t("session.default_title");
-  };
-
-  const segments = [
-    { sessionId: selectedSessionId, pane: "primary" as const },
-    { sessionId: splitSessionId, pane: "secondary" as const },
-  ];
-
-  return (
-    <div className="px-2 pb-1">
-      <div className="mb-1 flex items-center gap-1 px-1 text-[12px] font-medium uppercase tracking-wide text-sidebar-foreground/50">
-        <Columns2 className="size-3" />
-        {t("session_management.split_view")}
-      </div>
-      <div
-        data-session-tab-split-pill
-        className="flex items-stretch divide-x divide-sidebar-border overflow-hidden rounded-[11px] border border-sidebar-border"
-      >
-        {segments.map(({ sessionId, pane }) => {
-          const title = titleFor(sessionId);
-          const focused = focusedPane === pane;
-          return (
-            <div
-              key={pane}
-              data-session-tab-id={sessionId}
-              className={cn(
-                "flex min-w-0 flex-1 items-center gap-1 px-2 py-1.5 text-xs transition-colors",
-                focused
-                  ? "bg-black/[0.07] text-sidebar-foreground dark:bg-white/[0.12]"
-                  : "text-sidebar-foreground/70 hover:bg-black/[0.05] dark:hover:bg-white/[0.09]",
-              )}
-            >
-              <button
-                type="button"
-                className="min-w-0 flex-1 ow-fade-truncate text-left"
-                title={title}
-                onClick={() => useWorkbenchStore.getState().focusPane(pane)}
-              >
-                {title}
-              </button>
-              <button
-                type="button"
-                className="shrink-0 rounded p-0.5 text-sidebar-foreground/50 hover:text-sidebar-foreground"
-                title={t("session_management.close_split_view")}
-                aria-label={t("session_management.close_split_view")}
-                onClick={() => {
-                  if (pane === "primary") {
-                    // Closing the primary segment promotes the split session
-                    // to primary, which dissolves the split.
-                    onOpenSession(selectedWorkspaceId, splitSessionId);
-                  } else {
-                    useWorkbenchStore.getState().setSplit(null);
-                  }
-                }}
-              >
-                <X className="size-3.5" />
-              </button>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 export type AppSidebarProps = {
+  groupedRuns?: ReadonlyMap<string, ReadonlySet<string>>;
+  hiddenRuns?: ReadonlyMap<string, ReadonlySet<string>>;
+  projects?: ChatProjects;
+  onNewChat?: () => void;
+  onConnectFolder?: () => void;
+  parentSideChatIndex?: ParentSideChatIndex;
+  hiddenSessionIds?: ReadonlySet<string>;
+  openSideChatPanes?: ReadonlyMap<string, WorkbenchSessionTab>;
+  sideChatStatusById?: SidebarContextValue["sideChatStatusById"];
+  onOpenSideChat?: NonNullable<SidebarContextValue["sideChatDisclosure"]>["onOpen"];
+  onOpenSideChatAsMain?: NonNullable<SidebarContextValue["sideChatDisclosure"]>["onOpenAsMain"];
+  onPromoteSideChat?: (workspaceId: string, sessionId: string, options?: { showUndo?: boolean }) => void;
+  onReturnSideChatToParent?: (workspaceId: string, sessionId: string) => void;
+  onCloseSidePane?: SidebarContextValue["onCloseSidePane"];
+  draftScope?: string | null;
   sessionNumberShortcuts: SessionNumberShortcutsState;
   workspaceSessionGroups: WorkspaceSessionGroup[];
-  showInitialLoading?: boolean;
   selectedWorkspaceId: string;
   developerMode: boolean;
   selectedSessionId: string | null;
   showSessionActions?: boolean;
   sessionStatusById?: Record<string, string>;
+  sideChatErrorParentIds?: ReadonlySet<string>;
+  sideChatCreateDisabledReason?: string;
+  sessionAttentionLabelById?: Record<string, string>;
+  sessionAttentionSourceById?: Record<string, "child" | "descendant">;
+  sessionAttentionKindById?: Record<string, SessionWaitingKind>;
   connectingWorkspaceId: string | null;
   workspaceConnectionStateById: Record<string, WorkspaceConnectionState>;
   newTaskDisabled: boolean;
   onSelectWorkspace: (workspaceId: string) => Promise<boolean> | boolean | void;
   onOpenSession: (workspaceId: string, sessionId: string) => void;
-  onPrefetchSession?: (workspaceId: string, sessionId: string) => void;
+  onPrefetchSession?: (workspaceId: string, sessionId: string) => void | (() => void);
   onCreateTaskInWorkspace: (workspaceId: string, groupId?: string) => void;
-  onOpenRenameSession?: (sessionId: string) => void;
-  onOpenDeleteSession?: (sessionId: string) => void;
-  onArchiveSession?: (sessionId: string, archived: boolean) => void;
+  onCreateSplitTaskInWorkspace: (workspaceId: string) => void;
+  onOpenRenameSession?: (sessionId: string, workspaceId: string) => void;
+  onOpenDeleteSession?: (sessionId: string, workspaceId: string) => void;
+  onArchiveSession?: (sessionId: string, archived: boolean, workspaceId: string) => void;
+  onArchiveSessions?: (sessions: SessionSelectionRef[], archived: boolean) => void;
+  archiveDisabledReason?: string;
   onOpenCreateGroupModal?: (workspaceId: string) => void;
   onOpenRenameWorkspace: (workspaceId: string) => void;
-  onShareWorkspace: (workspaceId: string) => void;
   onRevealWorkspace: (workspaceId: string) => void;
-  onRecoverWorkspace: (workspaceId: string) => Promise<boolean> | boolean | void;
-  onTestWorkspaceConnection: (workspaceId: string) => Promise<boolean> | boolean | void;
-  onEditWorkspaceConnection: (workspaceId: string) => void;
   onForgetWorkspace: (workspaceId: string) => void;
   onOpenCreateWorkspace: () => void;
-  /** Opens the cross-session message search dialog (Cmd/Ctrl+Shift+F). */
+  automationsActive?: boolean;
+  automationsNeedAttention?: boolean;
+  automationNotice?: string;
+  onOpenAutomations?: () => void;
+  dashboardActive?: boolean;
+  dashboardLabel?: string;
+  onOpenDashboard?: () => void;
   onOpenSessionSearch?: () => void;
-  /** Back/forward across recently viewed conversations, rendered at the top of the sidebar. */
-  conversationHistory?: {
-    canGoBack: boolean;
-    canGoForward: boolean;
-    onNavigate: (direction: "back" | "forward") => void;
-  };
+  conversationHistory?: ConversationHistoryControls;
   onReorderWorkspaces?: (workspaceIds: string[]) => void;
   onStartResize?: React.PointerEventHandler<HTMLButtonElement>;
   onOpenAccountSettings?: () => void;
   onOpenExtensions: () => void;
+  mobileChatActions?: React.ReactNode;
   extensionsActive?: boolean;
-  /** Live app status, shown inside the footer account menu. */
   status: Omit<AccountStatusMenuProps, "onOpenAccountSettings">;
 };
 
-function useSessionTree(
-  sessions: WorkspaceSessionGroup["sessions"],
-  sessionStatusById: Record<string, string> | undefined,
-) {
-  return React.useMemo(
-    () => buildSessionTreeState(sessions, sessionStatusById),
-    [sessions, sessionStatusById],
-  );
-}
-
-function isSessionActivityStatus(status: string | undefined): status is SessionActivityStatus {
-  return status === "idle" || status === "thinking" || status === "responding" || status === "error" || status === "compacting" || status === "waiting";
-}
-
 export function AppSidebar(props: AppSidebarProps) {
-  const [expandedWorkspaceIds, setExpandedWorkspaceIds] = React.useState<Set<string>>(
-    () => new Set(),
+  const { open, isMobile } = useSidebar();
+  const extensions = useSessionExtensions();
+  const expandedWorkspaceIdList = useUiStateStore((state) => state.expandedWorkspaceIds);
+  const expandWorkspace = useUiStateStore((state) => state.expandWorkspace);
+  const toggleWorkspaceExpanded = useUiStateStore((state) => state.toggleWorkspaceExpanded);
+  const expandedWorkspaceIds = React.useMemo(
+    () => new Set(expandedWorkspaceIdList),
+    [expandedWorkspaceIdList],
   );
   const [previewCountByWorkspaceId, setPreviewCountByWorkspaceId] = React.useState<Record<string, number>>({});
-  const [expandedSessionIds, setExpandedSessionIds] = React.useState<Set<string>>(
-    () => new Set(),
-  );
   const previousSessionStatusRef = React.useRef<Record<string, string>>({});
   const sessionNumberShortcutByTarget = React.useMemo(
     () => new Map(props.sessionNumberShortcuts.targets.map((target) => [
@@ -891,7 +674,6 @@ export function AppSidebar(props: AppSidebarProps) {
     [props.sessionNumberShortcuts.targets],
   );
 
-  // Green unread dots: agent finished while the user was on another session.
   React.useEffect(() => {
     const statuses = props.sessionStatusById ?? {};
     const previous = previousSessionStatusRef.current;
@@ -899,12 +681,9 @@ export function AppSidebar(props: AppSidebarProps) {
     const store = useSessionManagementStore.getState();
 
     for (const [sessionId, status] of Object.entries(statuses)) {
-      if (sessionId === selectedId) {
-        store.clearUnread(sessionId);
-        continue;
-      }
       const prior = previous[sessionId];
-      if (isActiveWorkSessionStatus(prior) && status === "idle") {
+      if (isActiveWorkSessionStatus(status) !== isActiveWorkSessionStatus(prior)) store.noteActivity(sessionId);
+      if (isNewUnreadSessionResult(prior, status, sessionId === selectedId)) {
         store.markUnread(sessionId);
       }
     }
@@ -912,45 +691,6 @@ export function AppSidebar(props: AppSidebarProps) {
     if (selectedId) store.clearUnread(selectedId);
     previousSessionStatusRef.current = statuses;
   }, [props.selectedSessionId, props.sessionStatusById]);
-
-  const expandWorkspace = React.useCallback((workspaceId: string) => {
-    const id = workspaceId.trim();
-    if (!id) return;
-    setExpandedWorkspaceIds((previous) => {
-      if (previous.has(id)) return previous;
-      const next = new Set(previous);
-      next.add(id);
-      return next;
-    });
-  }, []);
-
-  const toggleWorkspaceExpanded = React.useCallback((workspaceId: string) => {
-    const id = workspaceId.trim();
-    if (!id) return;
-    setExpandedWorkspaceIds((previous) => {
-      const next = new Set(previous);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
-  }, []);
-
-  const toggleSessionExpanded = React.useCallback((sessionId: string) => {
-    const id = sessionId.trim();
-    if (!id) return;
-    setExpandedSessionIds((previous) => {
-      const next = new Set(previous);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
-  }, []);
 
   React.useEffect(() => {
     const id = props.selectedWorkspaceId.trim();
@@ -969,40 +709,82 @@ export function AppSidebar(props: AppSidebarProps) {
     }));
   };
 
-  React.useEffect(() => {
-    const workspaceId = props.selectedWorkspaceId.trim();
-    if (!workspaceId) return;
+  const pinnedIds = useSessionManagementStore((state) => state.pinnedIds);
 
-    const group = props.workspaceSessionGroups.find(
-      (entry) => entry.workspace.id === workspaceId,
-    );
-    if (!group?.sessions.length) return;
+  const { parentSideChatIndex, hiddenSessionIds, hiddenRuns, openSideChatPanes, onOpenSideChat, onOpenSideChatAsMain } = props;
+  const parentSideChatKeys = parentSideChatIndex?.keys;
+  const [sideChatExpansion, setSideChatExpansion] = React.useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const childrenOf = React.useCallback((workspaceId: string, parentId: string) => {
+    const children = parentSideChatIndex?.byWorkspace.get(workspaceId)?.childrenOf(parentId) ?? [];
+    const runs = hiddenRuns?.get(workspaceId);
+    return hiddenSessionIds?.size || runs?.size ? children.filter(child => !hiddenSessionIds?.has(child.id) && !runs?.has(child.id)) : children;
+  }, [hiddenRuns, hiddenSessionIds, parentSideChatIndex]);
+  const selectedChildOf = (workspaceId: string, parentId: string) => props.selectedWorkspaceId === workspaceId
+    ? childrenOf(workspaceId, parentId).find(child => child.id === props.selectedSessionId)?.id : undefined;
+  const isExpandedByDefault = (workspaceId: string, parentId: string) =>
+    Boolean(selectedChildOf(workspaceId, parentId))
+      || (props.selectedWorkspaceId === workspaceId && props.selectedSessionId === parentId
+        && (childrenOf(workspaceId, parentId).some(child => openSideChatPanes?.has(workbenchSessionKey({ workspaceId, sessionId: child.id })))
+          || Array.from(openSideChatPanes?.values() ?? []).some(pane => isSameWorkbenchSession(pane.draftDestination?.parent, { workspaceId, sessionId: parentId }))));
+  const expansionKey = (workspaceId: string, parentId: string) => JSON.stringify([workspaceId, parentId, selectedChildOf(workspaceId, parentId) ?? null]);
+  const isSideChatExpanded = (workspaceId: string, parentId: string) =>
+    sideChatExpansion.get(expansionKey(workspaceId, parentId)) ?? isExpandedByDefault(workspaceId, parentId);
+  const returnToParentEligibilityFor = React.useCallback((workspaceId: string, sessionId: string) => {
+    const owned = parentSideChatIndex?.byWorkspace.get(workspaceId);
+    if (!owned) return null;
+    const sessions = props.workspaceSessionGroups.find((group) => group.workspace.id === workspaceId)?.sessions ?? [];
+    return returnToParentEligibility(sessions, sessionId, owned);
+  }, [parentSideChatIndex, props.workspaceSessionGroups]);
+  const sideChatDisclosure: SidebarContextValue["sideChatDisclosure"] = parentSideChatIndex && openSideChatPanes && onOpenSideChat && onOpenSideChatAsMain ? {
+    childrenOf,
+    isExpanded: isSideChatExpanded,
+    toggle: (workspaceId, parentId) => {
+      const key = expansionKey(workspaceId, parentId);
+      const expandedByDefault = isExpandedByDefault(workspaceId, parentId);
+      setSideChatExpansion((current) => new Map(current).set(key, !(current.get(key) ?? expandedByDefault)));
+    },
+    openPanes: openSideChatPanes,
+    onOpen: onOpenSideChat,
+    onOpenAsMain: onOpenSideChatAsMain,
+  } : undefined;
 
-    const selectedId = props.selectedSessionId?.trim() ?? "";
-    const selectedIndex = selectedId
-      ? group.sessions.findIndex((session) => session.id === selectedId)
-      : -1;
-    const start = selectedIndex >= 0 ? Math.max(0, selectedIndex - 2) : 0;
-    const end = selectedIndex >= 0
-      ? Math.min(group.sessions.length, selectedIndex + 3)
-      : Math.min(group.sessions.length, 4);
+  const visibleWorkspaceGroups = React.useMemo(() => {
+    const keys = parentSideChatKeys;
+    if (!keys?.size) return props.workspaceSessionGroups;
+    return props.workspaceSessionGroups.map((group) => ({ ...group, sessions: group.sessions.filter((session) =>
+      !hideParentSideChat(keys, group.workspace.id, session.id)) }));
+  }, [parentSideChatKeys, props.workspaceSessionGroups]);
 
-    group.sessions.slice(start, end).forEach((session) => {
-      props.onPrefetchSession?.(workspaceId, session.id);
-    });
-  }, [
-    props.onPrefetchSession,
-    props.selectedSessionId,
-    props.selectedWorkspaceId,
-    props.workspaceSessionGroups,
-  ]);
+  const archivedSessionKeys = React.useMemo(() => new Set(props.workspaceSessionGroups.flatMap((group) =>
+    group.sessions.filter(isSessionArchived).map((session) => sessionSelectionKey({ workspaceId: group.workspace.id, sessionId: session.id })))),
+  [props.workspaceSessionGroups]);
+  const isSelectedSessionArchived = React.useCallback(
+    (workspaceId: string, sessionId: string) => archivedSessionKeys.has(sessionSelectionKey({ workspaceId, sessionId })),
+    [archivedSessionKeys],
+  );
 
+  const prefetchIntent = React.useMemo(createSessionPrefetchIntent, []);
   const contextValue: SidebarContextValue = {
+    prefetchIntent,
+    projects: props.projects?.active,
+    chatGroups: props.projects?.chatGroups,
+    draftScope: props.draftScope,
+    parentSideChats: parentSideChatIndex !== undefined,
+    sideChatDisclosure,
+    sideChatStatusById: props.sideChatStatusById,
+    onPromoteSideChat: props.onPromoteSideChat,
+    onReturnSideChatToParent: props.onReturnSideChatToParent,
+    returnToParentEligibilityFor,
+    onCloseSidePane: props.onCloseSidePane,
     selectedWorkspaceId: props.selectedWorkspaceId,
     selectedSessionId: props.selectedSessionId,
     developerMode: props.developerMode,
     showSessionActions: props.showSessionActions,
     sessionStatusById: props.sessionStatusById,
+    sideChatCreateDisabledReason: props.sideChatCreateDisabledReason,
+    sessionAttentionLabelById: props.sessionAttentionLabelById,
+    sessionAttentionSourceById: props.sessionAttentionSourceById,
+    sessionAttentionKindById: props.sessionAttentionKindById,
     newTaskDisabled: props.newTaskDisabled,
     connectingWorkspaceId: props.connectingWorkspaceId,
     workspaceConnectionStateById: props.workspaceConnectionStateById,
@@ -1010,50 +792,50 @@ export function AppSidebar(props: AppSidebarProps) {
     onOpenSession: props.onOpenSession,
     onPrefetchSession: props.onPrefetchSession,
     onCreateTaskInWorkspace: props.onCreateTaskInWorkspace,
+    onCreateSplitTaskInWorkspace: props.onCreateSplitTaskInWorkspace,
     onOpenRenameSession: props.onOpenRenameSession,
     onOpenDeleteSession: props.onOpenDeleteSession,
     onArchiveSession: props.onArchiveSession,
+    onArchiveSessions: props.onArchiveSessions,
+    isSessionArchived: isSelectedSessionArchived,
+    archiveDisabledReason: props.archiveDisabledReason,
     onOpenCreateGroupModal: props.onOpenCreateGroupModal,
     onOpenRenameWorkspace: props.onOpenRenameWorkspace,
-    onShareWorkspace: props.onShareWorkspace,
     onRevealWorkspace: props.onRevealWorkspace,
-    onRecoverWorkspace: props.onRecoverWorkspace,
-    onTestWorkspaceConnection: props.onTestWorkspaceConnection,
-    onEditWorkspaceConnection: props.onEditWorkspaceConnection,
     onForgetWorkspace: props.onForgetWorkspace,
     expandWorkspace,
     toggleWorkspaceExpanded,
-    toggleSessionExpanded,
     expandedWorkspaceIds,
-    expandedSessionIds,
     sessionNumberShortcutOs: props.sessionNumberShortcuts.os,
     sessionNumberShortcutByTarget,
   };
 
   const brandLogoUrl = useBrandLogoUrl();
-  const pinnedIds = useSessionManagementStore((state) => state.pinnedIds);
-  const pinnedSessions = React.useMemo(() => {
-    const sessionsById = new Map<string, GlobalPinnedSessionEntry>();
-    for (const group of props.workspaceSessionGroups) {
-      const roots = getRootSessions(partitionArchivedSessions(group.sessions).active);
-      for (const session of roots) {
-        sessionsById.set(session.id, { group, sessionId: session.id });
-      }
-    }
-    return pinnedIds.flatMap((sessionId) => {
-      const entry = sessionsById.get(sessionId);
-      return entry ? [entry] : [];
-    });
-  }, [pinnedIds, props.workspaceSessionGroups]);
-  const archivedSessions = React.useMemo(() => {
-    const entries: GlobalArchivedSessionEntry[] = [];
-    for (const group of props.workspaceSessionGroups) {
-      for (const session of partitionArchivedSessions(group.sessions).archived) {
-        entries.push({ group, session });
-      }
-    }
-    return entries;
-  }, [props.workspaceSessionGroups]);
+  const brandAppName = useBrandAppName();
+  const pinnedSessions = React.useMemo(
+    () => buildGlobalPinnedSessions(visibleWorkspaceGroups, pinnedIds),
+    [pinnedIds, visibleWorkspaceGroups],
+  );
+  const archivedSessions = React.useMemo(
+    () => buildGlobalArchivedSessions(props.workspaceSessionGroups),
+    [props.workspaceSessionGroups],
+  );
+  const sidebarView = useSessionManagementStore((state) => state.sidebarView);
+  const projects = props.projects;
+  const newChatLabel = projects?.active ? t("projects.new_chat") : t("session.new_task");
+  const newChatDisabled = projects?.active ? !projects.homeId : props.newTaskDisabled;
+  const feed = useSessionFeed(props.workspaceSessionGroups, {
+    enabled: projects?.active || sidebarView === "feed",
+    recent: projects?.active,
+    recentSort: projects?.recent?.sortBy,
+    groupedRuns: props.groupedRuns,
+    hiddenRuns: projects?.active ? hiddenRuns : undefined,
+    statusById: props.sessionStatusById,
+    selectedSessionId: props.selectedSessionId,
+    parentSideChatKeys,
+    sideChatErrorParentIds: props.sideChatErrorParentIds,
+  });
+  const feedView = feed !== null && !projects?.active;
 
   return (
     <SidebarContext.Provider value={contextValue}>
@@ -1061,132 +843,153 @@ export function AppSidebar(props: AppSidebarProps) {
         collapsible="offcanvas"
         className="border-e-0 group-data-[side=left]:border-e-0 mac:**:data-[sidebar=sidebar]:bg-transparent"
       >
-        <div className="hidden h-12 mac:block mac:titlebar-drag"/>
+        <SidebarTitlebar history={props.conversationHistory} />
+        <div className="flex shrink-0 items-center pr-2 titlebar-drag">
         {brandLogoUrl ? (
           <div
             data-testid="brand-logo"
-            className="flex h-14 shrink-0 items-center px-3 pb-3 pt-2 mac:pt-0"
+            className="flex h-14 min-w-0 flex-1 items-center px-3 pb-3 pt-2 mac:pt-0"
           >
             <img
               src={brandLogoUrl}
               alt="Organization logo"
-              className="max-h-9 w-auto max-w-[140px] object-contain object-left"
+              className="max-h-9 w-auto max-w-[min(140px,100%)] object-contain object-left"
             />
           </div>
-        ) : null}
-        {props.conversationHistory ? (
-          <div
-            className="flex shrink-0 items-center justify-end gap-0.5 px-2 pb-1 mac:absolute mac:right-1.5 mac:top-[7px] mac:z-50 mac:p-0 mac:titlebar-no-drag"
-            role="group"
-            aria-label="Conversation history controls"
-          >
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="rounded-lg text-sidebar-foreground/60 transition-colors hover:text-sidebar-foreground disabled:opacity-40"
-              aria-label="Back in conversation history"
-              title="Back in conversation history"
-              data-conversation-history-control="back"
-              disabled={!props.conversationHistory.canGoBack}
-              onClick={() => props.conversationHistory?.onNavigate("back")}
-            >
-              <ArrowLeft size={14} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="rounded-lg text-sidebar-foreground/60 transition-colors hover:text-sidebar-foreground disabled:opacity-40"
-              aria-label="Forward in conversation history"
-              title="Forward in conversation history"
-              data-conversation-history-control="forward"
-              disabled={!props.conversationHistory.canGoForward}
-              onClick={() => props.conversationHistory?.onNavigate("forward")}
-            >
-              <ArrowRight size={14} />
-            </Button>
-          </div>
-        ) : null}
-        <SidebarHeader className="pb-0 pe-0">
+        ) : (
+          <SidebarBrand name={brandAppName} />
+        )}
+        {open || isMobile ? <SidebarActions onOpenSessionSearch={props.onOpenSessionSearch} /> : null}
+        </div>
+        <SidebarHeader className="mb-0 mt-2">
           <SidebarMenu>
-            {props.onOpenSessionSearch ? (
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  onClick={props.onOpenSessionSearch}
-                  aria-keyshortcuts={isMacPlatform() ? "Meta+Shift+F" : "Control+Shift+F"}
-                  className="text-sidebar-foreground/70"
-                >
-                  <Search className="size-4" />
-                  <span className="flex-1 truncate">{t("workspace_list.search_sessions")}</span>
-                  <kbd className="ml-auto font-sans text-[11px] tracking-wide text-sidebar-foreground/50">
-                    {isMacPlatform() ? "⌘⇧F" : "Ctrl+Shift+F"}
-                  </kbd>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
+            <SidebarNewSession label={newChatLabel} disabled={newChatDisabled} onCreate={() => projects?.active ? props.onNewChat?.() : props.onCreateTaskInWorkspace(props.selectedWorkspaceId)} />
+            {props.onOpenDashboard ? (
+              <SidebarDestination
+                active={props.dashboardActive === true}
+                icon={Blocks}
+                label={props.dashboardLabel ?? "Dashboard"}
+                onSelect={props.onOpenDashboard}
+              />
+            ) : null}
+            {props.onOpenAutomations ? (
+              <SidebarDestination
+                active={props.automationsActive === true}
+                icon={Clock3}
+                label="Automations"
+                description={props.automationNotice}
+                labelContent={(
+                  <span className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="truncate">Automations</span>
+                    {props.automationNotice ? (
+                      <span
+                        aria-hidden="true"
+                        data-automations-attention-indicator
+                        className="ml-auto size-1.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: OUTCOME_DOT_NEEDS_ACTION }}
+                      />
+                    ) : props.automationsNeedAttention ? (
+                      <AlertTriangle
+                        data-automations-attention-indicator
+                        className="ml-auto size-3.5 shrink-0 text-warning"
+                        aria-label="An Automation needs attention"
+                      />
+                    ) : null}
+                  </span>
+                )}
+                onSelect={props.onOpenAutomations}
+              />
             ) : null}
             <SidebarDestination
               active={props.extensionsActive === true}
-              icon={Puzzle}
+              icon={LayoutGrid}
               label={t("settings.tab_extensions")}
               onSelect={props.onOpenExtensions}
             />
+            {props.mobileChatActions}
           </SidebarMenu>
         </SidebarHeader>
-        <SidebarSplitPill
-          workspaceSessionGroups={props.workspaceSessionGroups}
-          selectedWorkspaceId={props.selectedWorkspaceId}
-          selectedSessionId={props.selectedSessionId}
-          onOpenSession={props.onOpenSession}
-        />
-        <LazyMotion features={domMax}>
+        <SidebarReorderScope>
           <m.div
             layoutScroll
+            onScrollCapture={prefetchIntent.scroll}
+            onWheelCapture={prefetchIntent.scroll}
+            onDragStartCapture={() => prefetchIntent.cancel()}
             data-slot="sidebar-content"
             data-sidebar="content"
             data-session-number-modifier-held={props.sessionNumberShortcuts.modifierHeld ? "true" : undefined}
-            className="no-scrollbar flex min-h-0 flex-1 flex-col gap-px overflow-auto [--radius:var(--radius-xl)] group-data-[collapsible=icon]:overflow-hidden"
+            className="no-scrollbar flex min-h-0 flex-1 flex-col gap-0 overflow-x-hidden overflow-y-auto [overflow-anchor:none] [--radius:var(--radius-md)] group-data-[collapsible=icon]:overflow-hidden"
           >
+            <SidebarLayoutAnimationGate />
             {pinnedSessions.length > 0 ? (
               <GlobalPinnedSessions entries={pinnedSessions} />
             ) : null}
-            <div className={cn("group/workspaces-header flex items-center pb-1 pr-2 pt-1", SIDEBAR_SECTION_LANE)}>
-              <span className={SIDEBAR_SECTION_LABEL}>
-                {t("workspace_list.title")}
-              </span>
-              <button
-                type="button"
-                className="ml-auto flex size-5 items-center justify-center rounded text-muted-foreground/60 transition-colors hover:bg-sidebar-accent hover:text-foreground"
-                onClick={props.onOpenCreateWorkspace}
-                aria-label={t("workspace_list.add_workspace")}
-                title={t("workspace_list.add_workspace")}
-              >
-                <Plus className="size-3.5" />
-              </button>
-            </div>
-            <Reorder.Group
+            <extensions.SidebarSection />
+            {projects?.active ? <ProjectsList key={projects.chatGroups?.scope} groups={props.workspaceSessionGroups} projects={projects} sideChats={parentSideChatIndex} create={props.onOpenCreateWorkspace} connect={props.onConnectFolder} /> : (
+            <div className={cn("group/workspaces-header flex h-6 shrink-0 items-center mt-4", SIDEBAR_SECTION_LANE)}>
+              <SidebarViewSwitch
+                view={feedView ? "feed" : "workspaces"}
+                onChange={(view) => useSessionManagementStore.getState().setSidebarView(view)}
+              />
+              {feedView ? (
+                <div className="ml-auto flex items-center gap-0.5">
+                  <FeedOrderMenu />
+                  <button
+                    type="button"
+                    data-sidebar-feed-new-task
+                    className={SIDEBAR_HEADER_ICON_BUTTON}
+                    disabled={props.newTaskDisabled}
+                    onClick={() => props.onCreateTaskInWorkspace(props.selectedWorkspaceId)}
+                    aria-label={t("session.new_task")}
+                    title={t("session.new_task")}
+                  >
+                    <Plus className="size-3.5" />
+                  </button>
+                </div>
+              ) : canCreateWorkspaces() ? (
+                <button
+                  type="button"
+                  className={cn("ml-auto", SIDEBAR_HEADER_ICON_BUTTON)}
+                  onClick={props.onOpenCreateWorkspace}
+                  aria-label={t("workspace_list.add_workspace")}
+                  title={t("workspace_list.add_workspace")}
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              ) : null}
+            </div>)}
+            {feed ? <SessionFeedList feed={feed} /> : <Reorder.Group
               as="div"
               axis="y"
               values={props.workspaceSessionGroups.map((group) => group.workspace.id)}
               onReorder={(workspaceIds) => props.onReorderWorkspaces?.(workspaceIds)}
-              className="flex flex-col gap-px"
+              className="flex flex-col gap-0.5"
             >
-              {props.workspaceSessionGroups.map((group, index) => (
+              {visibleWorkspaceGroups.map((group, index) => (
                 <WorkspaceReorderItem
                   key={group.workspace.id}
                   group={group}
                   className={cn(index === 0 && "mac:pt-0")}
-                  showInitialLoading={props.showInitialLoading}
                   previewCount={previewCount(group.workspace.id)}
                   showMoreSessions={showMoreSessions}
                 />
               ))}
-            </Reorder.Group>
-            {archivedSessions.length > 0 ? (
+            </Reorder.Group>}
+            {!feedView && archivedSessions.length > 0 ? (
               <GlobalArchivedSessions entries={archivedSessions} />
             ) : null}
           </m.div>
-        </LazyMotion>
+          {projects?.offer && <ProjectsOffer projects={projects} />}
+          {feed && feedView ? <FeedShelfDock feed={feed} archived={archivedSessions} groups={props.workspaceSessionGroups} /> : null}
+          <SessionSelectionBar />
+        </SidebarReorderScope>
 
         <SidebarFooter className="border-t border-sidebar-border/60 p-1.5 pe-0">
+          <ActivationCard
+            onOpenExtensions={props.onOpenExtensions}
+            onOpenArtifacts={props.onOpenDashboard}
+            onOpenAutomations={props.onOpenAutomations}
+          />
           <AccountStatusMenu {...props.status} onOpenAccountSettings={props.onOpenAccountSettings} />
         </SidebarFooter>
 
@@ -1204,31 +1007,154 @@ export function AppSidebar(props: AppSidebarProps) {
   );
 }
 
-type GlobalPinnedSessionEntry = {
-  group: WorkspaceSessionGroup;
-  sessionId: string;
-};
+function ProjectsOffer({ projects }: { projects: ChatProjects }) {
+  const [preview, setPreview] = React.useState(false);
+  return (
+    <div className="mx-3 my-2 rounded-xl border border-sidebar-border p-3 text-xs">
+      <p className="font-medium">{t("projects.try")}</p>
+      <p className="mt-1 leading-4 text-muted-foreground">{t("projects.description")}</p>
+      <div className="mt-2 flex flex-wrap gap-1">
+        <Button size="xs" className="px-2" onClick={() => setPreview(true)}>{t("projects.preview")}</Button>
+        <Button size="xs" className="px-1" variant="ghost" onClick={() => void projects.switchLayout(false)}>{t("projects.later")}</Button>
+      </div>
+      <Dialog open={preview} onOpenChange={setPreview}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader><DialogTitle>{t("projects.confirm")}</DialogTitle></DialogHeader>
+          <div className="grid gap-3 text-sm text-muted-foreground">
+            <p>{t("projects.keep")}</p>
+            <p>{t("projects.location")}</p>
+            <p>{t("projects.rollback")}</p>
+          </div>
+          <DialogFooter>
+            <DialogClose render={<Button variant="ghost" disabled={projects.busy} />}>{t("projects.keep_classic")}</DialogClose>
+            <Button disabled={projects.busy} onClick={() => void projects.switchLayout(true)}>{t("projects.switch")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function ProjectsList({ groups, projects, sideChats, create, connect }: {
+  groups: WorkspaceSessionGroup[];
+  projects: ChatProjects;
+  sideChats?: ParentSideChatIndex;
+  create: () => void;
+  connect?: () => void;
+}) {
+  const states = useSessionManagementStore(state => state.groupsByWorkspace);
+  const [editor, setEditor] = React.useState<GroupEntry | null>(null);
+  const [search, setSearch] = React.useState(false);
+  const [query, setQuery] = React.useState("");
+  const home = groups.find(group => group.workspace.id === projects.homeId);
+  const folders = groups.filter(group => group.workspace.id !== projects.homeId);
+  const chatGroups = home ? states[home.workspace.id]?.groups ?? [] : [];
+  const matches = (name: string) => !search || name.toLowerCase().includes(query.trim().toLowerCase());
+  const items = home ? chatGroups.filter(group => matches(group.label)).map(group => (
+    <ProjectItem key={group.id} workspace={home.workspace} group={group} />
+  )) : [];
+  return <>
+    <SidebarGroup data-projects className="pb-0 pt-4">
+      {(folders.length > 0 || connect) && <Collapsible className="group/folders mb-3">
+        <div className="flex h-7 items-center pe-2 ps-3">
+          <CollapsibleTrigger className={cn(SIDEBAR_SECTION_LABEL, "flex items-center gap-1 hover:text-foreground")}>
+            {t("projects.by_folder")}
+            <ChevronRight className="size-3.5 transition-transform group-data-open/folders:rotate-90" />
+          </CollapsibleTrigger>
+          {connect && <button type="button" className={cn("ms-auto", SIDEBAR_HEADER_ICON_BUTTON)} onClick={connect}
+            aria-label={t("projects.folder")} title={t("projects.folder")}><Plus className="size-3.5" /></button>}
+        </div>
+        <CollapsibleContent>
+          <SidebarMenu>
+            {folders.map(({ workspace }) => <ProjectItem key={workspace.id} workspace={workspace} />)}
+            {!folders.length && connect && <SidebarMenuItem>
+              <SidebarMenuButton onClick={connect} className="ps-3 text-muted-foreground"><Folder />{t("projects.folder")}</SidebarMenuButton>
+            </SidebarMenuItem>}
+          </SidebarMenu>
+        </CollapsibleContent>
+      </Collapsible>}
+      {(!home || chatGroups.length > 0) && <div className="flex h-6 items-center pe-2 ps-3">
+        <button className={cn(SIDEBAR_SECTION_LABEL, "hover:text-foreground")} aria-expanded={search}
+          onClick={() => { setSearch(!search); setQuery(""); }}>{t("projects.title")}</button>
+        <button type="button" className={cn("ms-auto", SIDEBAR_HEADER_ICON_BUTTON)} onClick={create}
+          disabled={!home} aria-label={t("projects.new_project")} title={t("projects.new_project")}><Plus className="size-3.5" /></button>
+      </div>}
+      {search && chatGroups.length > 0 && <Input autoFocus className="my-1 h-8" value={query} onChange={event => setQuery(event.target.value)}
+        onKeyDown={event => { if (event.key === "Escape") setSearch(false); }}
+        placeholder={t("projects.find")} aria-label={t("projects.find")} />}
+      <SidebarMenu>
+        {items}
+        {!chatGroups.length && home && <SidebarMenuItem>
+          <SidebarMenuButton onClick={create} className="ps-3 text-sm text-muted-foreground"><Plus />{t("projects.new_project")}</SidebarMenuButton>
+        </SidebarMenuItem>}
+      </SidebarMenu>
+      {search && chatGroups.length > 0 && !items.length && <p role="status" className="px-3 py-1 text-xs text-muted-foreground">{t("session.palette_no_matches")}</p>}
+      {!home && <p role="status" className="px-3 py-1 text-xs text-muted-foreground">{t("projects.missing_home")}</p>}
+      {projects.chatGroups && <ChatGroupsSection controls={projects.chatGroups} inventory={groups} states={states} sideChats={sideChats}
+        editor={editor} setEditor={setEditor} />}
+      <div className="mt-4 flex h-6 items-center justify-between pe-2 ps-3">
+        <h2 className={SIDEBAR_SECTION_LABEL}>{t("projects.recent")}</h2>
+        {projects.recent && projects.chatGroups && <RecentChatMenu options={projects.recent} create={() => setEditor(newChatGroup())} />}
+      </div>
+      <SidebarMenuSub className="pb-0.5 empty:hidden">
+        {groups.map(({ workspace }) => <React.Fragment key={workspace.id}>
+          <NewSessionDraftRow workspaceId={workspace.id} />
+          {states[workspace.id]?.groups.map(group => <NewSessionDraftRow key={group.id} workspaceId={workspace.id} group={group} />)}
+        </React.Fragment>)}
+      </SidebarMenuSub>
+    </SidebarGroup>
+  </>;
+}
+
+function ProjectItem({ workspace, group }: { workspace: WorkspaceSessionGroup["workspace"]; group?: SessionGroupDefinition }) {
+  const ctx = useSidebarContext();
+  const state = useSessionManagementStore(store => store.groupsByWorkspace[workspace.id]);
+  const location = useLocation();
+  const label = group?.label ?? workspaceLabel(workspace);
+  const draft = useNewSessionDraft(workspace.id, group?.id);
+  const selected = ctx.selectedWorkspaceId === workspace.id && !ctx.selectedSessionId
+    && (new URLSearchParams(location.search).get("draftGroup") || undefined) === group?.id;
+  return <SidebarMenuItem className={cn("group/separator flex items-center rounded-md pe-2 hover:bg-black/5 focus-within:bg-black/5 has-data-popup-open:bg-black/5 dark:hover:bg-white/10 dark:focus-within:bg-white/10 dark:has-data-popup-open:bg-white/10", selected && "bg-black/5 dark:bg-white/10")}>
+    <SidebarMenuButton className="min-w-0 flex-1 ps-3 text-[13px] bg-transparent!" isActive={selected}
+      title={group ? label : workspace.path} onClick={() => ctx.onCreateTaskInWorkspace(workspace.id, group?.id)}>
+      {group ? <Layers className="size-4 text-muted-foreground" /> : <Folder className="size-4 text-muted-foreground" />}
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {draft.hasDraft && <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/60" aria-label={t("workspace_list.new_task_draft")} title={t("workspace_list.new_task_draft")} />}
+    </SidebarMenuButton>
+    {group ? <SessionGroupActions workspaceId={workspace.id} group={group} groups={state?.groups ?? []}
+      count={Object.values(state?.assignments ?? {}).filter(id => id === group.id).length} />
+      : <WorkspaceActionsMenu workspace={workspace} className="bg-transparent! text-muted-foreground opacity-0 group-hover/separator:opacity-100 group-focus-within/separator:opacity-100 data-popup-open:opacity-100 pointer-coarse:opacity-100" />}
+  </SidebarMenuItem>;
+}
 
 function GlobalPinnedSessions({ entries }: { entries: GlobalPinnedSessionEntry[] }) {
+  const { projects } = useSidebarContext();
+  const pinnedIds = useSessionManagementStore(state => state.pinnedIds);
   return (
-    <SidebarGroup data-global-pinned-sessions className="pb-1 pe-0 pt-2">
+    <SidebarGroup data-global-pinned-sessions className="pb-0 pt-4">
       <SidebarGroupContent>
-        <div className={cn("flex items-center gap-2 pb-1 pr-3", SIDEBAR_ROW_LANE)}>
-          <SidebarGlyphSlot>
-            <Pin className="size-3 text-muted-foreground" />
-          </SidebarGlyphSlot>
+        <div className={cn("flex h-6 items-center pe-2", projects ? "ps-3" : "ps-2.5")}>
           <span className={SIDEBAR_SECTION_LABEL}>{t("session_management.pinned")}</span>
         </div>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuSub className="gap-1">
-              {entries.map((entry) => (
-                <GlobalPinnedSessionTree
-                  key={`${entry.group.workspace.id}:${entry.sessionId}`}
-                  group={entry.group}
-                  sessionId={entry.sessionId}
-                />
-              ))}
+            <SidebarMenuSub>
+              <SessionReorderList
+                sessionIds={entries.map(entry => entry.session.id)}
+                orderIds={pinnedIds}
+                onReorder={ids => useSessionManagementStore.getState().reorderPins(ids)}
+              >
+                {entries.map((entry) => (
+                  <SessionMenuItem
+                    key={`${entry.group.workspace.id}:${entry.session.id}`}
+                    session={entry.session}
+                    workspaceId={entry.group.workspace.id}
+                    isPinned
+                    draggable
+                    workspaceName={workspaceLabel(entry.group.workspace)}
+                  />
+                ))}
+              </SessionReorderList>
             </SidebarMenuSub>
           </SidebarMenuItem>
         </SidebarMenu>
@@ -1237,31 +1163,443 @@ function GlobalPinnedSessions({ entries }: { entries: GlobalPinnedSessionEntry[]
   );
 }
 
-type GlobalArchivedSessionEntry = {
-  group: WorkspaceSessionGroup;
-  session: SessionListItem;
+const SIDEBAR_VIEWS: SidebarView[] = ["workspaces", "feed"];
+
+
+function SidebarViewSwitch({ view, onChange }: { view: SidebarView; onChange: (view: SidebarView) => void }) {
+  return (
+    <div role="tablist" aria-label={t("workspace_list.sidebar_view")} className="-ms-1.5 flex items-center gap-0.5">
+      {SIDEBAR_VIEWS.map((option) => (
+        <button
+          key={option}
+          type="button"
+          role="tab"
+          aria-selected={view === option}
+          data-sidebar-view={option}
+          className={cn(
+            "rounded-md px-1.5 py-0.5 text-[11px] transition-colors",
+            view === option
+              ? "bg-sidebar-accent font-medium text-sidebar-foreground"
+              : "font-light text-muted-foreground hover:text-sidebar-foreground",
+          )}
+          onClick={() => onChange(option)}
+        >
+          {option === "feed" ? t("workspace_list.feed") : t("workspace_list.title")}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const FEED_SECTION_LABEL: Record<Exclude<FeedSection, "all">, () => string> = {
+  scheduled: () => t("recent.scheduled"),
+  today: () => t("workspace_list.feed_today"),
+  yesterday: () => t("workspace_list.feed_yesterday"),
+  earlier: () => t("workspace_list.feed_earlier"),
+  active: () => t("workspace_list.feed_active"),
+  inactive: () => t("workspace_list.feed_inactive"),
 };
+
+const FEED_GROUP_BY_LABEL: Record<FeedGroupBy, () => string> = {
+  day: () => t("workspace_list.feed_group_day"),
+  activity: () => t("workspace_list.feed_group_activity"),
+  none: () => t("workspace_list.feed_group_none"),
+};
+
+const FEED_SORT_BY_LABEL: Record<FeedSortBy, () => string> = {
+  activity: () => t("workspace_list.feed_sort_activity"),
+  created: () => t("workspace_list.feed_sort_created"),
+};
+
+function RecentChatMenu({ options, create }: { options: NonNullable<ChatProjects["recent"]>; create: () => void }) {
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  const choice = <T extends string,>(label: string, value: T, labels: Record<T, string>, change: (next: T) => void) => (
+    <DropdownMenuGroup>
+      <DropdownMenuLabel className="px-2 py-1 font-medium">{label}</DropdownMenuLabel>
+      <DropdownMenuRadioGroup value={value} onValueChange={change} aria-label={label}>
+        {Object.entries<string>(labels).map(([key, text]) => (
+          <DropdownMenuRadioItem key={key} value={key} closeOnClick className="min-h-8 rounded-lg py-1 ps-2 text-sm font-normal">
+            {text}
+          </DropdownMenuRadioItem>
+        ))}
+      </DropdownMenuRadioGroup>
+    </DropdownMenuGroup>
+  );
+  return <DropdownMenu modal={false} onOpenChange={(open, details) => {
+    if (!open && details.reason === "escape-key") trigger.current?.focus({ preventScroll: true });
+  }}>
+    <DropdownMenuTrigger ref={trigger} render={<button type="button" className={SIDEBAR_HEADER_ICON_BUTTON} data-recent-chat-options
+      aria-label={t("recent.options")} title={t("recent.options")}><ListFilter className="size-3.5" /></button>} />
+    <DropdownMenuContent side="inline-end" align="start" sideOffset={24}
+      className={cn(COMPACT_MENU_CONTENT_CLASS, "w-max max-w-(--available-width)")}>
+      <DropdownMenuItem className="text-foreground!" onClick={create}><Plus />{t("chat_groups.new")}</DropdownMenuItem>
+      <DropdownMenuSeparator />
+      {choice(t("workspace_list.feed_sort_by"), options.sortBy, {
+        activity: t("recent.activity"), created: t("recent.created"), name: t("recent.name"),
+      }, sortBy => options.update({ sortBy }))}
+      <DropdownMenuSeparator />
+      {choice(t("recent.scheduled"), options.scheduled, {
+        shown: t("recent.shown"), grouped: t("recent.grouped"), hidden: t("recent.hidden"),
+      }, scheduled => options.update({ scheduled }))}
+    </DropdownMenuContent>
+  </DropdownMenu>;
+}
+
+function FeedOrderMenu() {
+  const groupBy = useSessionManagementStore((state) => state.feedGroupBy);
+  const sortBy = useSessionManagementStore((state) => state.feedSortBy);
+  const isDefault = groupBy === DEFAULT_FEED_GROUP_BY && sortBy === DEFAULT_FEED_SORT_BY;
+  const choice = (label: string, value: string) => (
+    <>
+      <span className="flex-1">{label}</span>
+      <span className="font-normal text-muted-foreground">{value}</span>
+    </>
+  );
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <button
+            type="button"
+            data-sidebar-feed-order
+            className={cn(SIDEBAR_HEADER_ICON_BUTTON, !isDefault && "text-foreground")}
+            aria-label={t("workspace_list.feed_group_and_sort")}
+            title={t("workspace_list.feed_group_and_sort")}
+          >
+            <ListFilter className="size-3.5" />
+          </button>
+        }
+      />
+      <DropdownMenuContent align="end" side="bottom" sideOffset={4} className="w-56">
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>{choice(t("workspace_list.feed_group_by"), FEED_GROUP_BY_LABEL[groupBy]())}</DropdownMenuSubTrigger>
+          <DropdownMenuSubContent>
+            <DropdownMenuRadioGroup
+              value={groupBy}
+              onValueChange={(value: FeedGroupBy) => useSessionManagementStore.getState().setFeedGroupBy(value)}
+            >
+              {FEED_GROUP_BY_OPTIONS.map((option) => (
+                <DropdownMenuRadioItem key={option} value={option} data-feed-group-by={option}>
+                  {FEED_GROUP_BY_LABEL[option]()}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>{choice(t("workspace_list.feed_sort_by"), FEED_SORT_BY_LABEL[sortBy]())}</DropdownMenuSubTrigger>
+          <DropdownMenuSubContent>
+            <DropdownMenuRadioGroup
+              value={sortBy}
+              onValueChange={(value: FeedSortBy) => useSessionManagementStore.getState().setFeedSortBy(value)}
+            >
+              {FEED_SORT_BY_OPTIONS.map((option) => (
+                <DropdownMenuRadioItem key={option} value={option} data-feed-sort-by={option}>
+                  {FEED_SORT_BY_LABEL[option]()}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          disabled={isDefault}
+          onClick={() => {
+            const store = useSessionManagementStore.getState();
+            store.setFeedGroupBy(DEFAULT_FEED_GROUP_BY);
+            store.setFeedSortBy(DEFAULT_FEED_SORT_BY);
+          }}
+        >
+          {t("workspace_list.feed_order_reset")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function useSessionFeed(groups: WorkspaceSessionGroup[], { enabled, recent, recentSort, groupedRuns, hiddenRuns, statusById, selectedSessionId, parentSideChatKeys, sideChatErrorParentIds }: {
+  recent?: boolean;
+  recentSort?: RecentChatOptions["sortBy"];
+  groupedRuns?: ReadonlyMap<string, ReadonlySet<string>>;
+  hiddenRuns?: ReadonlyMap<string, ReadonlySet<string>>;
+  sideChatErrorParentIds?: ReadonlySet<string>;
+  parentSideChatKeys?: ReadonlySet<string>;
+  enabled: boolean;
+  statusById: Record<string, string> | undefined;
+  selectedSessionId: string | null;
+}): SessionFeed | null {
+  const sideChats = useWorkbenchStore((state) => state.sideChats);
+  const attachedSideChatKeys = React.useMemo(() => new Set(Object.values(sideChats).flat().map(workbenchSessionKey)), [sideChats]);
+  const pinnedIdList = useSessionManagementStore((state) => state.pinnedIds);
+  const unreadIdList = useSessionManagementStore((state) => state.unreadIds);
+  const workedAtById = useSessionManagementStore((state) => state.workedAtById);
+  const placementById = useSessionManagementStore((state) => state.feedPlacementById);
+  const groupsByWorkspace = useSessionManagementStore((state) => state.groupsByWorkspace);
+  const feedFolders = useSessionManagementStore((state) => state.feedFolders);
+  const groupBy = useSessionManagementStore((state) => state.feedGroupBy);
+  const sortBy = useSessionManagementStore((state) => state.feedSortBy);
+  const now = useActivityNow();
+  return React.useMemo(() => !enabled ? null : buildSessionFeed(groups, {
+    feedFolders: recent ? [] : feedFolders,
+    groupsByWorkspace,
+    groupBy: recent ? "none" : groupBy,
+    sortBy: recent ? recentSort ?? "activity" : sortBy,
+    groupedRuns,
+    hiddenRuns,
+    pinnedIds: new Set(pinnedIdList),
+    attachedSideChatKeys,
+    parentSideChatKeys,
+    sideChatErrorParentIds,
+    selectedSessionId,
+    unreadIds: new Set(unreadIdList),
+    workedAtById,
+    placementById: recent ? {} : placementById,
+    statusById,
+    now,
+  }), [attachedSideChatKeys, enabled, recent, recentSort, groupedRuns, hiddenRuns, feedFolders, groupBy, groups, groupsByWorkspace, now, parentSideChatKeys, pinnedIdList, placementById, selectedSessionId, sideChatErrorParentIds, sortBy, statusById, unreadIdList, workedAtById]);
+}
+
+function useFeedSubtitle() {
+  const { projects } = useSidebarContext();
+  const groupsByWorkspace = useSessionManagementStore((state) => state.groupsByWorkspace);
+  return React.useCallback(({ group, session }: FeedEntry) => {
+    const workspace = workspaceLabel(group.workspace);
+    const state = groupsByWorkspace[group.workspace.id];
+    const groupId = state?.assignments[session.id];
+    if (projects) return "";
+    const groupLabel = groupId ? state?.groups.find((candidate) => candidate.id === groupId)?.label : undefined;
+    return groupLabel ? `${workspace} · ${groupLabel}` : workspace;
+  }, [groupsByWorkspace, projects]);
+}
+
+function FeedSessionRow({ entry, subtitleFor, draggable = false, virtualized = false }: {
+  entry: FeedEntry;
+  subtitleFor: (entry: FeedEntry) => string;
+  draggable?: boolean;
+  virtualized?: boolean;
+}) {
+  return (
+    <SessionMenuItem
+      session={entry.session}
+      workspaceId={entry.group.workspace.id}
+      workspaceName={workspaceLabel(entry.group.workspace)}
+      feedRow={{ title: entry.rowTitle, subtitle: subtitleFor(entry), virtualized }}
+      draggable={draggable}
+    />
+  );
+}
+
+function SessionFeedList({ feed }: { feed: SessionFeed }) {
+  const { sideChatDisclosure, projects } = useSidebarContext();
+  const subtitleFor = useFeedSubtitle();
+  const visibleSections = React.useMemo(() => feed.sections.map(({ section, entries }) => ({
+    section,
+    rows: flattenVisibleFeedRows(entries, sideChatDisclosure ? (workspaceId, parentId) =>
+      sideChatDisclosure.isExpanded(workspaceId, parentId) ? sideChatDisclosure.childrenOf(workspaceId, parentId) : [] : undefined),
+  })), [feed.sections, sideChatDisclosure]);
+  const orderIds = React.useMemo(
+    () => feed.sections.flatMap(({ entries }) => entries.map((entry) => entry.session.id)),
+    [feed.sections],
+  );
+  const onReorder = React.useCallback((_ids: string[], move: SessionReorderMove) => {
+    const section = feed.sections.find(({ entries }) => entries.some((entry) => entry.session.id === move.targetId));
+    if (!section) return;
+    const ids = section.entries.map((entry) => entry.session.id).filter((id) => id !== move.sourceId);
+    const index = ids.indexOf(move.targetId) + (move.after ? 1 : 0);
+    const keyOf = (id: string | undefined) => id === undefined ? undefined : feed.sortKeyById.get(id);
+    useSessionManagementStore.getState().placeInFeed(move.sourceId, feedKeyBetween(keyOf(ids[index - 1]), keyOf(ids[index])));
+  }, [feed.sections, feed.sortKeyById]);
+
+  const section = (key: string, label: string | null, rows: ReturnType<typeof flattenVisibleFeedRows>) => {
+    const list = (
+      <VirtualFeedRows key={projects ? "recent" : "feed"} rows={rows} measureRows={projects}>
+        {(row) => row.kind === "session" ? (
+          <FeedSessionRow entry={row.entry} subtitleFor={subtitleFor} draggable={!projects && feed.reorderable} virtualized />
+        ) : (
+          <SideChatSubRow session={row.session} workspaceId={row.parent.group.workspace.id} parentId={row.parent.session.id}
+            workspaceName={workspaceLabel(row.parent.group.workspace)} />
+        )}
+      </VirtualFeedRows>
+    );
+    if (key === "scheduled") return (
+      <SidebarGroup key={key} data-sidebar-feed-section={key} className="pb-0 pt-2">
+        <Collapsible defaultOpen className="group/scheduled">
+          <CollapsibleTrigger className={cn(SIDEBAR_SECTION_LABEL, "flex h-6 items-center gap-1 ps-3 hover:text-foreground")}>
+            {label}
+            <ChevronRight className="size-3.5 transition-transform group-data-open/scheduled:rotate-90" />
+          </CollapsibleTrigger>
+          <CollapsibleContent><SidebarMenu><SidebarMenuItem>{list}</SidebarMenuItem></SidebarMenu></CollapsibleContent>
+        </Collapsible>
+      </SidebarGroup>
+    );
+    return (
+      <SidebarGroup key={key} data-sidebar-feed-section={key} className={projects ? "py-0" : "pb-0 pt-2"}>
+        <SidebarGroupContent>
+          {label ? (
+            <div className="flex h-6 items-center gap-1.5 pe-2 ps-3">
+              <span className={SIDEBAR_SECTION_LABEL}>{label}</span>
+            </div>
+          ) : null}
+          <SidebarMenu>
+            <SidebarMenuItem>
+              {!projects && feed.reorderable ? (
+                <SessionReorderList sessionIds={orderIds} orderIds={orderIds} onReorder={onReorder}>
+                  {list}
+                </SessionReorderList>
+              ) : list}
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarGroupContent>
+      </SidebarGroup>
+    );
+  };
+
+  return (
+    <div data-sidebar-feed className="flex flex-col pb-2">
+      {visibleSections.map(({ section: key, rows }) => section(key, key === "all" ? null : FEED_SECTION_LABEL[key](), rows))}
+      {feed.sections.length === 0 ? (
+        <p className="px-5 py-3 text-xs text-muted-foreground">{projects ? t("projects.empty") : t("workspace_list.feed_empty")}</p>
+      ) : null}
+    </div>
+  );
+}
+
+function FeedShelfDock({ feed, archived, groups }: {
+  feed: SessionFeed;
+  archived: GlobalArchivedSessionEntry[];
+  groups: WorkspaceSessionGroup[];
+}) {
+  const subtitleFor = useFeedSubtitle();
+  const [openShelf, setOpenShelf] = React.useState<string | null>(null);
+  if (feed.folders.length === 0 && archived.length === 0) return null;
+  const workspaceNames = new Map(groups.map((group) => [group.workspace.id, workspaceLabel(group.workspace)]));
+  const shelfProps = (shelf: string) => ({
+    shelf,
+    subtitleFor,
+    expanded: openShelf === shelf,
+    onExpandedChange: (open: boolean) => setOpenShelf(open ? shelf : null),
+  });
+
+  return (
+    <div data-feed-shelves className="flex shrink-0 flex-col gap-1 border-t border-sidebar-border/60 py-2">
+      {feed.folders.map((folder) => (
+        <GroupDropZone key={`${folder.workspaceId}:${folder.groupId}`} groupId={folder.groupId} workspaceId={folder.workspaceId}>
+          <FeedShelf
+            {...shelfProps(`folder:${folder.workspaceId}:${folder.groupId}`)}
+            icon={<Folder className="size-3.5 text-muted-foreground" />}
+            label={folder.label}
+            detail={workspaceNames.get(folder.workspaceId)}
+            attention={folder.attention}
+            entries={folder.entries}
+            action={(
+              <button
+                type="button"
+                className="hidden size-5 items-center justify-center rounded text-muted-foreground hover:bg-sidebar-accent hover:text-foreground group-hover/separator:flex"
+                aria-label={t("session_management.unpin_from_feed")}
+                title={t("session_management.unpin_from_feed")}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  useSessionManagementStore.getState().toggleFeedFolder(folder.workspaceId, folder.groupId);
+                }}
+              >
+                <PinOff className="size-3.5" />
+              </button>
+            )}
+          />
+        </GroupDropZone>
+      ))}
+      {archived.length > 0 ? (
+        <FeedShelf
+          {...shelfProps("archived")}
+          icon={<Archive className="size-3.5 text-muted-foreground" />}
+          label={t("session_management.archived_label")}
+          entries={archived}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function FeedShelf({ shelf, icon, label, detail, attention = null, action, entries, subtitleFor, expanded, onExpandedChange }: {
+  shelf: string;
+  icon: React.ReactNode;
+  label: string;
+  detail?: string;
+  attention?: "needs-you" | "unread" | null;
+  action?: React.ReactNode;
+  entries: FeedEntry[];
+  subtitleFor: (entry: FeedEntry) => string;
+  expanded: boolean;
+  onExpandedChange: (open: boolean) => void;
+}) {
+  return (
+    <SidebarGroup data-feed-shelf={shelf} className="py-0">
+      <SidebarGroupContent>
+        <Collapsible open={expanded} onOpenChange={onExpandedChange} className="group/shelf">
+          <CollapsibleTrigger
+            render={
+              <button
+                type="button"
+                className={cn("group/separator flex h-6 w-full cursor-pointer items-center gap-2 pe-2 rounded-md transition-colors hover:bg-sidebar-accent/50", SIDEBAR_ROW_LANE)}
+              >
+                <SidebarGlyphSlot>{icon}</SidebarGlyphSlot>
+                <span className={cn("min-w-0 truncate", SIDEBAR_SECTION_LABEL)}>{label}</span>
+                {detail ? <span className="min-w-0 shrink truncate text-[11px] text-muted-foreground/60">{detail}</span> : null}
+                <span className="text-[11px] tabular-nums text-muted-foreground/70">{entries.length}</span>
+                {attention ? (
+                  <span
+                    className="size-1.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: attention === "needs-you" ? OUTCOME_DOT_NEEDS_ACTION : OUTCOME_DOT_UNREAD }}
+                    aria-label={attention === "needs-you" ? t("workspace_list.session_needs_attention") : t("workspace_list.session_unread")}
+                  />
+                ) : null}
+                <span className="ml-auto flex items-center">
+                  {action}
+                  <ChevronRight className="size-3.5 text-muted-foreground transition-transform duration-200 group-data-open/shelf:rotate-90" />
+                </span>
+              </button>
+            }
+          />
+          <CollapsibleContent>
+            <div data-feed-shelf-rows className="no-scrollbar max-h-37 overflow-x-hidden overflow-y-auto overscroll-contain">
+              <SidebarMenu>
+                <SidebarMenuItem>
+                  <SidebarMenuSub>
+                    {entries.map((entry) => (
+                      <FeedSessionRow key={`${entry.group.workspace.id}:${entry.session.id}`} entry={entry} subtitleFor={subtitleFor} />
+                    ))}
+                  </SidebarMenuSub>
+                </SidebarMenuItem>
+              </SidebarMenu>
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
+      </SidebarGroupContent>
+    </SidebarGroup>
+  );
+}
 
 function GlobalArchivedSessions({ entries }: { entries: GlobalArchivedSessionEntry[] }) {
   const [expanded, setExpanded] = React.useState(false);
 
   return (
-    <SidebarGroup data-global-archived-sessions className="pb-1 pe-0 pt-1">
+    <SidebarGroup data-global-archived-sessions className="mt-4 pb-1 pt-0">
       <SidebarGroupContent>
         <Collapsible open={expanded} onOpenChange={setExpanded} className="group/archived">
           <CollapsibleTrigger
             render={
               <button
                 type="button"
-                className={cn("group/separator flex w-full cursor-pointer items-center gap-2 pe-2 pb-1 pt-2.5 rounded transition-colors hover:bg-sidebar-accent/50", SIDEBAR_ROW_LANE)}
+                className={cn("group/separator flex h-6 w-full cursor-pointer items-center gap-2 pe-2 rounded-md transition-colors hover:bg-sidebar-accent/50", SIDEBAR_ROW_LANE)}
               >
                 <SidebarGlyphSlot>
-                  <Archive className="size-3 text-muted-foreground" />
+                  <Archive className="size-3.5 text-muted-foreground" />
                 </SidebarGlyphSlot>
                 <span className={SIDEBAR_SECTION_LABEL}>
                   {t("session_management.archived_label")}
                 </span>
-                <span className="text-[10px] tabular-nums text-muted-foreground/70">{entries.length}</span>
+                <span className="text-[11px] tabular-nums text-muted-foreground/70">{entries.length}</span>
                 <ChevronRight className="ml-auto size-3.5 text-muted-foreground transition-transform duration-200 group-data-open/archived:rotate-90" />
               </button>
             }
@@ -1269,7 +1607,7 @@ function GlobalArchivedSessions({ entries }: { entries: GlobalArchivedSessionEnt
           <CollapsibleContent>
             <SidebarMenu>
               <SidebarMenuItem>
-                <SidebarMenuSub className="gap-1">
+                <SidebarMenuSub>
                   {entries.map((entry) => (
                     <GlobalArchivedSessionItem
                       key={`${entry.group.workspace.id}:${entry.session.id}`}
@@ -1288,73 +1626,21 @@ function GlobalArchivedSessions({ entries }: { entries: GlobalArchivedSessionEnt
 }
 
 function GlobalArchivedSessionItem({ group, session }: GlobalArchivedSessionEntry) {
-  const ctx = useSidebarContext();
   const pinnedIds = usePinnedSessionIds();
-  const tree = useSessionTree(group.sessions, ctx.sessionStatusById);
-  const forcedExpandedSessionIds = React.useMemo(
-    () => new Set(
-      ctx.selectedSessionId
-        ? tree.ancestorIdsBySessionId.get(ctx.selectedSessionId) ?? []
-        : [],
-    ),
-    [ctx.selectedSessionId, tree.ancestorIdsBySessionId],
-  );
 
   return (
     <SessionMenuItem
       session={session}
-      depth={0}
-      tree={tree}
       workspaceId={group.workspace.id}
-      forcedExpandedSessionIds={forcedExpandedSessionIds}
       isPinned={pinnedIds.has(session.id)}
       workspaceName={workspaceLabel(group.workspace)}
     />
   );
 }
 
-function GlobalPinnedSessionTree({ group, sessionId }: GlobalPinnedSessionEntry) {
-  const ctx = useSidebarContext();
-  const pinnedIds = usePinnedSessionIds();
-  const tree = useSessionTree(group.sessions, ctx.sessionStatusById);
-  const forcedExpandedSessionIds = React.useMemo(
-    () => new Set(
-      ctx.selectedSessionId
-        ? tree.ancestorIdsBySessionId.get(ctx.selectedSessionId) ?? []
-        : [],
-    ),
-    [ctx.selectedSessionId, tree.ancestorIdsBySessionId],
-  );
-  const rootIds = React.useMemo(() => new Set([sessionId]), [sessionId]);
-  const rows = flattenSessionRows(
-    group.sessions,
-    1,
-    tree,
-    ctx.expandedSessionIds,
-    forcedExpandedSessionIds,
-    pinnedIds,
-    [],
-    { include: rootIds },
-  );
-
-  return rows.map((row) => (
-    <SessionMenuItem
-      key={row.session.id}
-      session={row.session}
-      depth={row.depth}
-      tree={tree}
-      workspaceId={group.workspace.id}
-      forcedExpandedSessionIds={forcedExpandedSessionIds}
-      isPinned={pinnedIds.has(row.session.id)}
-      workspaceName={row.depth === 0 ? workspaceLabel(group.workspace) : undefined}
-    />
-  ));
-}
-
 type WorkspaceReorderItemProps = {
   className: string;
   group: WorkspaceSessionGroup;
-  showInitialLoading?: boolean;
   previewCount: number;
   showMoreSessions: (workspaceId: string, totalRoots: number) => void;
 };
@@ -1362,46 +1648,38 @@ type WorkspaceReorderItemProps = {
 function WorkspaceReorderItem({
   className,
   group,
-  showInitialLoading,
   previewCount,
   showMoreSessions,
 }: WorkspaceReorderItemProps) {
   const dragControls = useDragControls();
 
   return (
-    <Reorder.Item
+    <SidebarReorderItem
       as="div"
       value={group.workspace.id}
       id={group.workspace.id}
-      layout="position"
-      dragElastic={0}
+      data-sidebar-workspace-id={group.workspace.id}
       dragListener={false}
       dragControls={dragControls}
-      transformTemplate={(_latest, generated) =>
-        // Keep Motion's translate-based reorder movement, but drop projection scale
-        // so expanded workspace contents don't stretch during collapse/expand.
-        generated.replace(/ ?scale[XY]?\([^)]*\)/g, "")
-      }
       className="relative"
     >
       <WorkspaceSidebarGroup
         className={className}
         group={group}
-        showInitialLoading={showInitialLoading}
         previewCount={previewCount}
         showMoreSessions={showMoreSessions}
         onWorkspaceTitlePointerDown={(event) => dragControls.start(event)}
       />
-    </Reorder.Item>
+    </SidebarReorderItem>
   );
 }
 
-type WorkspaceHeaderProps = React.ComponentProps<typeof SidebarMenuButton> & {
+type WorkspaceHeaderProps = {
   workspace: WorkspaceInfo;
   statusLabel: string;
   isError: boolean;
   isLoading: boolean;
-  onTitlePointerDown: React.PointerEventHandler<HTMLDivElement>;
+  onTitlePointerDown: React.PointerEventHandler<HTMLButtonElement>;
 };
 
 function WorkspaceHeader({
@@ -1410,11 +1688,12 @@ function WorkspaceHeader({
   isError,
   isLoading,
   onTitlePointerDown,
-  onClick,
-  ...props
 }: WorkspaceHeaderProps) {
   const ctx = useSidebarContext();
   const label = workspaceLabel(workspace);
+  const [isTitleHovered, setIsTitleHovered] = React.useState(false);
+  const [isTitleFocused, setIsTitleFocused] = React.useState(false);
+  const titleIntent = isTitleFocused ? "focus" : isTitleHovered ? "hover" : null;
 
   const handleSelectWorkspace = () => {
     void Promise.resolve(ctx.onSelectWorkspace(workspace.id));
@@ -1422,15 +1701,11 @@ function WorkspaceHeader({
 
   return (
     <SidebarMenuButton
-      {...props}
+      render={<div />}
       className={cn(
         "gap-2 group-hover/workspace-header:bg-sidebar-accent group-hover/workspace-header:text-sidebar-accent-foreground mac:group-hover/workspace-header:bg-black/5 dark:mac:group-hover/workspace-header:bg-white/10",
         statusLabel && "h-10",
       )}
-      onClick={(event) => {
-        onClick?.(event);
-        handleSelectWorkspace();
-      }}
     >
       <SidebarGlyphSlot>
         {isLoading ? (
@@ -1439,17 +1714,30 @@ function WorkspaceHeader({
           <WorkspaceAvatarPicker workspaceId={workspace.id} label={label} />
         )}
       </SidebarGlyphSlot>
-      <div
-        className="min-w-0 flex-1 cursor-grab touch-none transition-[padding] duration-75 active:cursor-grabbing group-hover/workspace-header:pr-14 group-has-[[data-workspace-actions]:focus-within]/workspace-header:pr-14 group-has-data-popup-open/workspace-header:pr-10 group-hover/workspace-header:group-has-data-popup-open/workspace-header:pr-14 pr-2"
+      <button
+        type="button"
+        data-sidebar-workspace-drag-handle
+        data-sidebar-workspace-title
+        className="min-w-0 flex h-full flex-1 cursor-grab touch-none flex-col items-stretch justify-center border-0 bg-transparent p-0 text-left text-inherit active:cursor-grabbing pr-8 group-hover/workspace-header:pr-20 group-has-[[data-workspace-actions]:focus-within]/workspace-header:pr-20 group-has-data-popup-open/workspace-header:pr-20"
+        aria-label={statusLabel ? `${label}, ${statusLabel}` : label}
         onPointerDown={onTitlePointerDown}
+        onPointerEnter={(event) => {
+          if (event.pointerType === "mouse") setIsTitleHovered(true);
+        }}
+        onPointerLeave={() => setIsTitleHovered(false)}
+        onFocus={(event) => setIsTitleFocused(isKeyboardFocus(event.currentTarget))}
+        onBlur={() => setIsTitleFocused(false)}
+        onClick={handleSelectWorkspace}
       >
-        <span className="block ow-fade-truncate">{label}</span>
+        <span className="flex min-w-0 items-center">
+          <SessionTitle intent={titleIntent} title={label} tooltip={label} />
+        </span>
         {statusLabel ? (
           <span className={cn("block text-xs", isError ? "text-destructive" : "text-muted-foreground")}>
             {statusLabel}
           </span>
         ) : null}
-      </div>
+      </button>
     </SidebarMenuButton>
   );
 }
@@ -1457,32 +1745,21 @@ function WorkspaceHeader({
 type WorkspaceSidebarGroupProps = {
   className: string;
   group: WorkspaceSessionGroup;
-  showInitialLoading?: boolean;
   previewCount: number;
   showMoreSessions: (workspaceId: string, totalRoots: number) => void;
-  onWorkspaceTitlePointerDown: React.PointerEventHandler<HTMLDivElement>;
+  onWorkspaceTitlePointerDown: React.PointerEventHandler<HTMLButtonElement>;
 };
 
 function WorkspaceSidebarGroup({
   className,
   group,
-  showInitialLoading,
   previewCount,
   showMoreSessions,
   onWorkspaceTitlePointerDown,
 }: WorkspaceSidebarGroupProps) {
   const ctx = useSidebarContext();
   const workspace = group.workspace;
-  const tree = useSessionTree(group.sessions, ctx.sessionStatusById);
-
-  const forcedExpandedSessionIds = React.useMemo(
-    () => new Set(
-      ctx.selectedSessionId
-        ? tree.ancestorIdsBySessionId.get(ctx.selectedSessionId) ?? []
-        : [],
-    ),
-    [ctx.selectedSessionId, tree.ancestorIdsBySessionId],
-  );
+  const workspaceDraft = useNewSessionDraft(workspace.id);
 
   const isConnecting = ctx.connectingWorkspaceId === workspace.id;
   const connectionState: WorkspaceConnectionState = ctx.workspaceConnectionStateById[workspace.id] ?? {
@@ -1490,51 +1767,44 @@ function WorkspaceSidebarGroup({
     message: null,
   };
   const isConnectionActionBusy = isConnecting || connectionState.status === "connecting";
-  const isRemoteWorkspace = isRemoteConnectionWorkspace(workspace);
-  const canRecover = isRemoteWorkspace && connectionState.status === "error";
-  const taskLoadError = getWorkspaceTaskLoadErrorDisplay(workspace, group.error);
-  const connectionIssueMessage = connectionState.status === "error"
-    ? connectionState.message?.trim() || taskLoadError.message
-    : group.error?.trim() || taskLoadError.message;
-  const showRemoteConnectionIssue =
-    (isRemoteWorkspace || isRemoteConnectionErrorMessage(connectionIssueMessage)) &&
-    Boolean(connectionIssueMessage) &&
-    (connectionState.status === "error" || group.status === "error");
+  const taskLoadError = getWorkspaceTaskLoadErrorDisplay(group.error);
   const isExpanded = ctx.expandedWorkspaceIds.has(workspace.id);
   const isSelected = ctx.selectedWorkspaceId === workspace.id;
 
   const statusLabel = (() => {
-    if (showRemoteConnectionIssue) return t("workspace_list.unavailable");
     if (connectionState.status === "error") return connectionState.message?.trim() || taskLoadError.message;
     if (group.status === "error") return taskLoadError.label;
     if (isConnectionActionBusy) return t("workspace_list.connecting");
-    if (isRemoteWorkspace && connectionState.status === "connected") return connectionState.message?.trim() || t("workspace_list.connected");
     if (!ctx.developerMode) return "";
     if (isSelected) return t("workspace.selected");
-    return workspaceKindLabel(workspace);
+    return workspaceKindLabel();
   })();
 
-  const pinnedIds = usePinnedSessionIds();
+  const pinnedIdList = useSessionManagementStore((state) => state.pinnedIds);
+  const pinnedIds = React.useMemo(() => new Set(pinnedIdList), [pinnedIdList]);
+  const unreadIdList = useSessionManagementStore((state) => state.unreadIds);
+  const unreadIds = React.useMemo(() => new Set(unreadIdList), [unreadIdList]);
   const orderIds = useSessionOrder(workspace.id);
-  const { groups: wsGroups, assignments: wsAssignments } = useWorkspaceGroups(workspace.id);
+  const fullOrderIds = React.useMemo(() => getSessionOrder(getRootSessions(group.sessions), orderIds), [group.sessions, orderIds]);
+  const { groups: wsGroups, assignments } = useWorkspaceGroups(workspace.id);
+  const pendingConversations = usePendingConversationStore((state) => state.conversations);
+  const wsAssignments = React.useMemo(() => withPendingGroupAssignments(assignments, pendingConversations, ctx.draftScope, workspace.id),
+    [assignments, pendingConversations, ctx.draftScope, workspace.id]);
   const store = useSessionManagementStore;
 
   const { active: activeSessions } = React.useMemo(
     () => partitionArchivedSessions(group.sessions),
     [group.sessions],
   );
-  const sessionRows = flattenSessionRows(
+  const sessionRows = React.useMemo(() => flattenSessionRows(
     group.sessions,
     wsGroups.length > 0 ? Number.MAX_SAFE_INTEGER : previewCount,
-    tree,
-    ctx.expandedSessionIds,
-    forcedExpandedSessionIds,
     EMPTY_PINNED_IDS,
     orderIds,
     { exclude: pinnedIds },
-  );
+  ), [group.sessions, pinnedIds, orderIds, previewCount, wsGroups.length]);
   const visibleRootIds = React.useMemo(
-    () => sessionRows.flatMap((row) => (row.depth === 0 ? [row.session.id] : [])),
+    () => sessionRows.map((row) => row.session.id),
     [sessionRows],
   );
   const activeRootCount = React.useMemo(
@@ -1549,7 +1819,7 @@ function WorkspaceSidebarGroup({
     : t("workspace_list.show_more_fallback");
 
   return (
-    <SidebarGroup className={cn(className, "pe-0")}>
+    <SidebarGroup className={className}>
       <SidebarGroupContent>
         <SidebarMenu>
           <Collapsible
@@ -1563,35 +1833,36 @@ function WorkspaceSidebarGroup({
                 workspace={workspace}
                 statusLabel={statusLabel}
                 isError={group.status === "error"}
-                isLoading={group.status === "loading" || isConnecting}
+                isLoading={isConnecting}
                 onTitlePointerDown={onWorkspaceTitlePointerDown}
               />
-              <div data-workspace-actions className="group/workspace-actions absolute right-8 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
+              <div
+                data-workspace-actions
+                className="group/workspace-actions absolute right-8 top-1/2 z-10 flex -translate-y-1/2 items-center gap-0.5 opacity-0 pointer-events-none transition-opacity group-hover/workspace-header:opacity-100 group-hover/workspace-header:pointer-events-auto group-focus-within/workspace-actions:opacity-100 group-focus-within/workspace-actions:pointer-events-auto group-has-data-popup-open/workspace-header:opacity-100 group-has-data-popup-open/workspace-header:pointer-events-auto"
+              >
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="size-5 text-muted-foreground opacity-0 group-hover/workspace-header:opacity-100 group-focus-within/workspace-actions:opacity-100"
+                  data-workspace-new-task
+                  className="size-5 text-muted-foreground"
                   onClick={(e) => {
                     e.stopPropagation();
                     ctx.onCreateTaskInWorkspace(workspace.id);
                   }}
-                  disabled={ctx.newTaskDisabled}
-                  aria-label={t("session.new_task")}
+                  aria-label={`${t("session.new_task")} · ${workspaceLabel(workspace)}`}
                   title={t("session.new_task")}
                 >
                   <Plus className="size-4" />
                 </Button>
                 <WorkspaceActionsMenu
                   workspace={workspace}
-                  isConnectionActionBusy={isConnectionActionBusy}
-                  canRecover={canRecover}
-                  className="size-5 text-muted-foreground opacity-0 group-hover/workspace-header:opacity-100 group-focus-within/workspace-actions:opacity-100 data-popup-open:opacity-100"
+                  className="size-5 text-muted-foreground"
                 />
               </div>
               <Button
                 variant="ghost"
                 size="icon"
-                className="absolute right-2 top-1/2 size-5 -translate-y-1/2 text-muted-foreground flex items-center justify-center group/expand-collapse-button"
+                className="absolute right-2 top-1/2 z-10 size-5 -translate-y-1/2 text-muted-foreground flex items-center justify-center group/expand-collapse-button"
                 aria-label={isExpanded ? t("sidebar.collapse") : t("sidebar.expand")}
                 aria-expanded={isExpanded}
                 onClick={(e) => {
@@ -1604,33 +1875,8 @@ function WorkspaceSidebarGroup({
             </div>
 
             <CollapsibleContent className="pt-px">
-              <SidebarMenuSub className="gap-1">
-                {showRemoteConnectionIssue ? (
-                  <RemoteConnectionIssueCard
-                    message={connectionIssueMessage}
-                    tone={taskLoadError.tone}
-                    canRecover={canRecover}
-                    busy={isConnectionActionBusy}
-                    onRecover={() => {
-                      void Promise.resolve(ctx.onRecoverWorkspace(workspace.id));
-                    }}
-                    onTest={() => {
-                      void Promise.resolve(ctx.onTestWorkspaceConnection(workspace.id));
-                    }}
-                    onEdit={() => {
-                      ctx.onEditWorkspaceConnection(workspace.id);
-                    }}
-                  />
-                ) : showInitialLoading || (group.status === "loading" && group.sessions.length === 0) ? (
-                  <SidebarMenuSubItem>
-                    <SidebarMenuSubButton aria-disabled className={cn("text-muted-foreground text-xs truncate", SIDEBAR_ROW_LANE)}>
-                      <SidebarGlyphSlot>
-                        <SessionDotMatrixLoader label={t("workspace.loading_tasks")} />
-                      </SidebarGlyphSlot>
-                      <span className="truncate">{t("workspace.loading_tasks")}</span>
-                    </SidebarMenuSubButton>
-                  </SidebarMenuSubItem>
-                ) : activeSessions.length > 0 ? (
+              <SidebarMenuSub>
+                {group.status === "loading" && group.sessions.length === 0 ? null : activeSessions.length > 0 || ((wsGroups.length > 0 || workspaceDraft.hasDraft) && group.status !== "error") ? (
                   <>
                     {wsGroups.length > 0 ? (
                       <GroupedSessionList
@@ -1638,54 +1884,40 @@ function WorkspaceSidebarGroup({
                         groups={wsGroups}
                         assignments={wsAssignments}
                         pinnedIds={pinnedIds}
-                        tree={tree}
                         workspaceId={workspace.id}
-                        forcedExpandedSessionIds={forcedExpandedSessionIds}
                         store={store}
+                        orderIds={fullOrderIds}
                       />
                     ) : (
-                      <Reorder.Group
-                        as="div"
-                        axis="y"
-                        values={visibleRootIds}
-                        onReorder={(ids) => {
-                          const visible = new Set(ids);
-                          const allRootIds = getRootSessions(activeSessions).map((s) => s.id);
-                          const full = [...ids, ...allRootIds.filter((id) => !visible.has(id))];
-                          store.getState().reorderSessions(workspace.id, full);
-                        }}
-                        className="flex flex-col gap-1"
+                      <SessionReorderList
+                        sessionIds={visibleRootIds}
+                        orderIds={fullOrderIds}
+                        onReorder={(ids) => store.getState().reorderSessions(workspace.id, ids)}
                       >
+                        <NewSessionDraftRow workspaceId={workspace.id} />
                         {sessionRows.map((row) => (
                           <SessionMenuItem
                             key={row.session.id}
                             session={row.session}
-                            depth={row.depth}
-                            tree={tree}
                             workspaceId={workspace.id}
-                            forcedExpandedSessionIds={forcedExpandedSessionIds}
                             isPinned={pinnedIds.has(row.session.id)}
-                            draggable={row.depth === 0}
+                            draggable
                           />
                         ))}
-                      </Reorder.Group>
+                      </SessionReorderList>
                     )}
                     {wsGroups.length === 0 && activeRootCount > previewCount ? (
-                      <SidebarMenuSubItem>
-                        <SidebarMenuSubButton
-                          className="text-muted-foreground text-xs"
-                          onClick={() => showMoreSessions(workspace.id, activeRootCount)}
-                        >
-                          <span className="truncate">{showMoreLabel}</span>
-                        </SidebarMenuSubButton>
-                      </SidebarMenuSubItem>
+                      <ShowMoreSessionsButton
+                        label={showMoreLabel}
+                        onClick={() => showMoreSessions(workspace.id, activeRootCount)}
+                      />
                     ) : null}
                   </>
                 ) : group.status === "error" ? (
                   <SidebarMenuSubItem>
                     <SidebarMenuSubButton
                       aria-disabled
-                      className={cn("text-xs", taskLoadError.tone === "offline" ? "text-amber-600" : "text-destructive")}
+                      className="text-xs text-destructive"
                     >
                       <span className="truncate">{taskLoadError.message}</span>
                     </SidebarMenuSubButton>
@@ -1698,13 +1930,21 @@ function WorkspaceSidebarGroup({
                       aria-disabled={ctx.newTaskDisabled}
                     >
                       <span className="truncate">
-                        {isRemoteWorkspace && connectionState.status === "connected"
-                          ? connectionState.message?.trim() || t("workspace.connected_no_tasks")
-                          : t("workspace.no_tasks")}
+                        {t("workspace.no_tasks")}
                       </span>
                     </SidebarMenuSubButton>
                   </SidebarMenuSubItem>
                 )}
+                {(group.status === "loading" && group.sessions.length === 0) || (activeSessions.length === 0 && ((wsGroups.length === 0 && !workspaceDraft.hasDraft) || group.status === "error")) ? (
+                  wsGroups.length > 0 ? <GroupedSessionList
+                    sessionRows={[]}
+                    groups={wsGroups}
+                    assignments={wsAssignments}
+                    pinnedIds={pinnedIds}
+                    workspaceId={workspace.id}
+                    store={store}
+                  /> : <NewSessionDraftRow workspaceId={workspace.id} />
+                ) : null}
               </SidebarMenuSub>
             </CollapsibleContent>
           </Collapsible>
@@ -1714,7 +1954,66 @@ function WorkspaceSidebarGroup({
   );
 }
 
-const SESSION_DRAG_TYPE = "application/x-openwork-session-id";
+function useNewSessionDraft(workspaceId: string, groupId?: string) {
+  const ctx = useSidebarContext();
+  const destination = { workspaceId, groupId };
+  const persisted = useNewTaskDraftState(ctx.draftScope, workspaceId, newSessionDraftSlot(destination));
+  const key = newSessionDraftOwnerKey(ctx.draftScope, destination);
+  const composer = useComposerStateStore((state) => state.sessions[key]);
+  const conversations = usePendingConversationStore((state) => state.conversations);
+  const pending = Object.values(conversations).filter((entry) => entry.scope === ctx.draftScope && entry.destination.workspaceId === workspaceId
+    && entry.destination.groupId === groupId && !entry.destination.parent && !entry.sessionId);
+  const preview = persistableComposerDraftText(composer?.draft ?? persisted.snapshot?.text ?? "").trim();
+  const hasSourceDraft = Boolean(composer?.draft || composer?.attachments.length || persisted.snapshot?.text);
+  return { hasDraft: hasSourceDraft || pending.length > 0, hasSourceDraft, pending, preview };
+}
+
+export function NewSessionDraftRow({ workspaceId, group }: { workspaceId: string; group?: SessionGroupDefinition }) {
+  const draft = useNewSessionDraft(workspaceId, group?.id);
+  return <>
+    {draft.pending.map((entry) => <DraftSessionRow key={entry.id} workspaceId={workspaceId} groupId={group?.id}
+      title={persistableComposerDraftText(entry.submitted.draft).trim() || "New session"} pending={entry} />)}
+    {draft.hasSourceDraft ? <DraftSessionRow workspaceId={workspaceId} groupId={group?.id} title={draft.preview || "New session"} /> : null}
+  </>;
+}
+
+function DraftSessionRow({ workspaceId, groupId, title, pending }: { workspaceId: string; groupId?: string; title: string; pending?: PendingConversation }) {
+  const ctx = useSidebarContext();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [hovered, setHovered] = React.useState(false);
+  const [focused, setFocused] = React.useState(false);
+  const selected = ctx.selectedWorkspaceId === workspaceId && !ctx.selectedSessionId
+    && location.pathname.endsWith("/session")
+    && (new URLSearchParams(location.search).get("pendingConversation") || undefined) === pending?.id
+    && (new URLSearchParams(location.search).get("draftGroup") || undefined) === groupId;
+  const metadata = pending ? pending.phase === "creation-failed" ? "Not sent" : "" : "Draft";
+  return <SidebarMenuSubItem className="flex items-center" data-sidebar-draft-workspace-id={workspaceId} data-sidebar-draft-group-id={groupId ?? ""} data-sidebar-pending-conversation={pending?.id}>
+    <div className="relative min-w-0 flex-1 select-none">
+      <SidebarMenuSubButton
+        render={<button type="button" />}
+        isActive={selected}
+        aria-label={metadata ? `${title}, ${metadata}` : title}
+        className={cn(SESSION_ROW_BUTTON_CLASS, "w-full text-start", ctx.projects && PROJECT_CHAT_LANE)}
+        style={ctx.projects ? undefined : { paddingInlineStart: sidebarRowPaddingInlineStart(0) }}
+        onClick={() => {
+          if (!pending) { ctx.onCreateTaskInWorkspace(workspaceId, groupId); return; }
+          const query = new URLSearchParams({ pendingConversation: pending.id });
+          if (groupId) query.set("draftGroup", groupId);
+          navigate(`${workspaceSessionRoute(workspaceId)}?${query}`);
+        }}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+        onFocus={(event) => setFocused(isKeyboardFocus(event.currentTarget))}
+        onBlur={() => setFocused(false)}
+      >
+        <SidebarGlyphSlot />
+        <SessionTitle intent={focused ? "focus" : hovered ? "hover" : null} title={title} tooltip={title} />
+        <span className={cn("shrink-0", SESSION_ROW_METADATA_CLASS)}>{metadata}</span>
+      </SidebarMenuSubButton>
+    </div>
+  </SidebarMenuSubItem>;
+}
 const EMPTY_PINNED_IDS = new Set<string>();
 const UNGROUPED_GROUP_ID = "__openwork_ungrouped";
 
@@ -1725,15 +2024,19 @@ function SessionGroupActions({ group, groups, workspaceId, count }: {
   count: number;
 }) {
   const ctx = useSidebarContext();
-  const [expanded, setExpanded] = React.useState(false);
+  const actionsTrigger = React.useRef<HTMLButtonElement>(null);
   const [renameOpen, setRenameOpen] = React.useState(false);
   const [renameLabel, setRenameLabel] = React.useState(group.label);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleteDestination, setDeleteDestination] = React.useState(UNGROUPED_GROUP_ID);
+  const pinnedToFeed = useSessionManagementStore((state) => state.feedFolders.some((folder) => folder.workspaceId === workspaceId && folder.groupId === group.id));
   const otherGroups = groups.filter((candidate) => candidate.id !== group.id);
   const trimmedRenameLabel = renameLabel.trim();
+  const ungroupedLabel = ctx.projects ? t("projects.none") : t("session_management.ungrouped");
+  const renameTitle = ctx.projects ? t("projects.rename") : t("session_management.rename_group");
+  const deleteTitle = ctx.projects ? t("projects.delete") : t("session_management.delete_group");
   const deleteDestinationLabel = deleteDestination === UNGROUPED_GROUP_ID
-    ? t("session_management.ungrouped")
+    ? ungroupedLabel
     : otherGroups.find((candidate) => candidate.id === deleteDestination)?.label;
 
   React.useEffect(() => {
@@ -1748,83 +2051,68 @@ function SessionGroupActions({ group, groups, workspaceId, count }: {
 
   return (
     <>
-      <span
-        data-session-group-actions={group.id}
-        className={cn(
-          "relative ml-auto flex h-5 shrink-0 items-center justify-end overflow-hidden transition-[width] duration-150",
-          expanded ? "w-15" : "w-4",
-        )}
-        onMouseLeave={() => setExpanded(false)}
-      >
-        <span data-session-group-count className="text-[10px] tabular-nums text-muted-foreground/70 group-hover/separator:hidden">
+      <span data-session-group-actions={group.id} className="relative flex h-5 w-5 shrink-0 items-center justify-center">
+        {!ctx.projects && <span
+          data-session-group-count
+          className="text-[10px] tabular-nums text-muted-foreground/70 group-hover/separator:opacity-0 group-focus-within/separator:opacity-0 group-has-data-popup-open/separator:opacity-0 pointer-coarse:opacity-0"
+        >
           {count}
-        </span>
-        {!expanded ? (
-          <button
-            type="button"
-            className="hidden size-5 items-center justify-center rounded text-muted-foreground hover:bg-sidebar-accent hover:text-foreground group-hover/separator:flex"
-            onMouseEnter={() => setExpanded(true)}
-            onFocus={() => setExpanded(true)}
-            onClick={(event) => event.stopPropagation()}
-            aria-label={t("session_management.group_actions")}
-          >
-            <MoreHorizontal className="size-3.5" />
-          </button>
-        ) : (
-          <span className="flex items-center">
-            <button
-              type="button"
-              className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-              onClick={(event) => {
-                event.stopPropagation();
-                ctx.onCreateTaskInWorkspace(workspaceId, group.id);
-                setExpanded(false);
-              }}
-              aria-label={t("session_management.new_session_in_group")}
+        </span>}
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger openOnHover render={
+            <Button
+              ref={actionsTrigger}
+              variant="ghost"
+              size="icon-xs"
+              className={cn("absolute inset-0 size-5 rounded text-muted-foreground opacity-0 hover:bg-sidebar-accent focus-visible:opacity-100 data-popup-open:opacity-100 group-hover/separator:opacity-100 group-focus-within/separator:opacity-100 pointer-coarse:opacity-100", ctx.projects && "bg-transparent!")}
+              aria-label={(ctx.projects ? t("projects.actions") : t("session_management.group_actions")) + ": " + group.label}
             >
-              <Plus className="size-3" />
-            </button>
-            <button
-              type="button"
-              className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-              onClick={(event) => {
-                event.stopPropagation();
-                setRenameLabel(group.label);
-                setRenameOpen(true);
-              }}
-              aria-label={t("session_management.rename_group")}
-            >
-              <Pencil className="size-3" />
-            </button>
-            <button
-              type="button"
-              className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-              onClick={(event) => {
-                event.stopPropagation();
-                setDeleteDestination(UNGROUPED_GROUP_ID);
-                setDeleteOpen(true);
-              }}
-              aria-label={t("session_management.delete_group")}
-            >
-              <Trash2 className="size-3" />
-            </button>
-          </span>
-        )}
+              <MoreHorizontal aria-hidden="true" className="size-3.5" />
+            </Button>
+          } />
+          <DropdownMenuContent align="end" finalFocus={() => renameOpen || deleteOpen ? false : actionsTrigger.current}>
+            {!ctx.projects && <DropdownMenuItem onClick={() => useSessionManagementStore.getState().toggleFeedFolder(workspaceId, group.id)}>
+              {pinnedToFeed ? <PinOff aria-hidden="true" /> : <Pin aria-hidden="true" />}
+              {pinnedToFeed ? t("session_management.unpin_from_feed") : t("session_management.pin_to_feed")}
+            </DropdownMenuItem>}
+            <DropdownMenuItem onClick={() => ctx.onCreateTaskInWorkspace(workspaceId, group.id)}>
+              <Plus aria-hidden="true" />
+              {ctx.projects ? t("projects.new_chat") : t("session_management.new_session_in_group")}
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => {
+              setRenameLabel(group.label);
+              setRenameOpen(true);
+            }}>
+              <Pencil aria-hidden="true" />
+              {renameTitle}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onClick={() => {
+              setDeleteDestination(UNGROUPED_GROUP_ID);
+              setDeleteOpen(true);
+            }}>
+              <Trash2 aria-hidden="true" />
+              {deleteTitle}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </span>
 
       <Dialog open={renameOpen} onOpenChange={setRenameOpen}>
-        <DialogContent className="sm:max-w-sm">
+        <DialogContent className="sm:max-w-sm" finalFocus={actionsTrigger}>
           <DialogHeader>
-            <DialogTitle>{t("session_management.rename_group")}</DialogTitle>
+            <DialogTitle>{renameTitle}</DialogTitle>
           </DialogHeader>
           <Input
             autoFocus
             value={renameLabel}
             onChange={(event) => setRenameLabel(event.currentTarget.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") saveRename();
+              if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
+              saveRename();
             }}
-            aria-label={t("session_management.group_name")}
+            aria-label={ctx.projects ? t("projects.name") : t("session_management.group_name")}
           />
           <DialogFooter>
             <DialogClose render={<Button variant="outline" type="button" />}>
@@ -1838,9 +2126,9 @@ function SessionGroupActions({ group, groups, workspaceId, count }: {
       </Dialog>
 
       <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
-        <DialogContent className="sm:max-w-sm">
+        <DialogContent className="sm:max-w-sm" finalFocus={actionsTrigger}>
           <DialogHeader>
-            <DialogTitle>{t("session_management.delete_group")}</DialogTitle>
+            <DialogTitle>{deleteTitle}</DialogTitle>
           </DialogHeader>
           <label className="grid gap-2 text-sm font-medium">
             {t("session_management.move_sessions_to")}
@@ -1852,7 +2140,7 @@ function SessionGroupActions({ group, groups, workspaceId, count }: {
                 <SelectValue>{deleteDestinationLabel}</SelectValue>
               </SelectTrigger>
               <SelectContent align="start">
-                <SelectItem value={UNGROUPED_GROUP_ID}>{t("session_management.ungrouped")}</SelectItem>
+                <SelectItem value={UNGROUPED_GROUP_ID}>{ungroupedLabel}</SelectItem>
                 {otherGroups.map((candidate) => (
                   <SelectItem key={candidate.id} value={candidate.id}>{candidate.label}</SelectItem>
                 ))}
@@ -1894,30 +2182,43 @@ function SessionGroupSeparator({ label, count, expanded, onToggle, group, groups
   workspaceId?: string;
   onTitlePointerDown?: React.PointerEventHandler<HTMLSpanElement>;
 }) {
+  const pressedAt = React.useRef<{ x: number; y: number } | null>(null);
+
   return (
     <div
       data-session-group={group?.id}
-      role="button"
-      tabIndex={0}
-      onClick={onToggle}
-      onKeyDown={(event) => {
-        if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
-        event.preventDefault();
-        onToggle();
-      }}
-      className={cn("group/separator flex w-full items-center gap-2 rounded pe-2 pb-1 pt-2.5 text-left transition-colors first:pt-1 hover:bg-sidebar-accent/50")}
+      className="group/separator flex h-8 w-full items-center gap-2 rounded-md pe-2 transition-colors hover:bg-sidebar-accent/50"
       style={{ paddingInlineStart: sidebarRowPaddingInlineStart(0) }}
-      aria-expanded={expanded}
     >
-      <SidebarGlyphSlot>
-        <ChevronRight className={cn("size-3.5 text-muted-foreground transition-transform duration-200", expanded && "rotate-90")} />
-      </SidebarGlyphSlot>
-      <span
-        className={cn("min-w-0 flex-1 cursor-grab touch-none ow-fade-truncate active:cursor-grabbing", SIDEBAR_SECTION_LABEL)}
-        onPointerDown={onTitlePointerDown}
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-full min-w-0 flex-1 justify-start gap-2 rounded-md border-0 p-0 text-left"
+        aria-expanded={expanded}
+        onPointerDown={(event) => {
+          pressedAt.current = { x: event.clientX, y: event.clientY };
+        }}
+        onPointerCancel={() => {
+          pressedAt.current = null;
+        }}
+        onClick={(event) => {
+          const pressed = pressedAt.current;
+          pressedAt.current = null;
+          if (event.detail > 0 && pressed && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 3) return;
+          onToggle();
+        }}
       >
-        {label}
-      </span>
+        <SidebarGlyphSlot>
+          <ChevronRight aria-hidden="true" className={cn("size-3.5 text-muted-foreground transition-transform duration-200", expanded && "rotate-90")} />
+        </SidebarGlyphSlot>
+        <span
+          className={cn("min-w-0 flex-1 cursor-grab touch-none ow-fade-truncate active:cursor-grabbing", SIDEBAR_SECTION_LABEL)}
+          onPointerDown={onTitlePointerDown}
+        >
+          {label}
+        </span>
+      </Button>
       {group && groups && workspaceId ? (
         <SessionGroupActions group={group} groups={groups} workspaceId={workspaceId} count={count} />
       ) : (
@@ -1927,7 +2228,6 @@ function SessionGroupSeparator({ label, count, expanded, onToggle, group, groups
   );
 }
 
-/** Drop zone wrapping a group's header + sessions. Dropping a session anywhere in the zone assigns it to this group. */
 function GroupDropZone({ groupId, workspaceId, children }: {
   groupId: string | null;
   workspaceId: string;
@@ -1935,6 +2235,11 @@ function GroupDropZone({ groupId, workspaceId, children }: {
 }) {
   const [dragOver, setDragOver] = React.useState(false);
   const store = useSessionManagementStore;
+  const drag = useDraggedSession();
+
+  React.useEffect(() => {
+    if (!drag.session) setDragOver(false);
+  }, [drag.session]);
 
   return (
     <div
@@ -1943,22 +2248,24 @@ function GroupDropZone({ groupId, workspaceId, children }: {
         dragOver && "bg-accent/40 ring-1 ring-accent/60",
       )}
       onDragOver={(e) => {
-        if (e.dataTransfer.types.includes(SESSION_DRAG_TYPE)) {
+        if (drag.session?.workspaceId === workspaceId && e.dataTransfer.types.includes(SESSION_DRAG_TYPE)) {
           e.preventDefault();
           setDragOver(true);
         }
       }}
       onDragLeave={(e) => {
-        // Only clear when leaving this container, not when entering a child.
-        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+        if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) {
           setDragOver(false);
         }
       }}
       onDrop={(e) => {
         setDragOver(false);
         const sessionId = e.dataTransfer.getData(SESSION_DRAG_TYPE);
-        if (sessionId) {
+        if (sessionId && drag.session?.workspaceId === workspaceId && drag.session.id === sessionId) {
+          e.preventDefault();
+          e.stopPropagation();
           store.getState().assignGroup(workspaceId, sessionId, groupId);
+          drag.setSession(null);
         }
       }}
     >
@@ -1967,18 +2274,19 @@ function GroupDropZone({ groupId, workspaceId, children }: {
   );
 }
 
-/** Renders sessions partitioned by group. Empty groups always show. Ungrouped sessions render at the end. */
-function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree, workspaceId, forcedExpandedSessionIds, store }: {
+export function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, workspaceId, store, orderIds }: {
   sessionRows: FlattenedSessionRow[];
   groups: SessionGroupDefinition[];
   assignments: Record<string, string>;
   pinnedIds: Set<string>;
-  tree: SessionTreeState;
   workspaceId: string;
-  forcedExpandedSessionIds: Set<string>;
   store: typeof useSessionManagementStore;
+  orderIds?: string[];
 }) {
   const [previewCountByGroup, setPreviewCountByGroup] = React.useState<Record<string, number>>({});
+  const ungroupedDraft = useNewSessionDraft(workspaceId);
+  const fullOrderIds = orderIds ?? sessionRows.map(row => row.session.id);
+  const reorderSessions = (ids: string[]) => store.getState().reorderSessions(workspaceId, ids);
 
   const groupPreviewCount = (groupId: string) =>
     previewCountByGroup[groupId] ?? MAX_SESSIONS_PREVIEW;
@@ -1993,50 +2301,19 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
     }));
   }, []);
 
-  // Partition root rows into per-group buckets + ungrouped.
-  const rootRowsByGroup = new Map<string, FlattenedSessionRow[]>();
-  const ungroupedRows: FlattenedSessionRow[] = [];
-  // Child rows follow their parent regardless of group.
-  const childrenByParent = new Map<string, FlattenedSessionRow[]>();
-  const rowIndexById = new Map(sessionRows.map((row, index) => [row.session.id, index]));
-
-  for (const row of sessionRows) {
-    if (row.depth > 0) {
-      const rowIndex = rowIndexById.get(row.session.id);
-      if (rowIndex === undefined) continue;
-      let parentId: string | null = null;
-      for (let j = rowIndex - 1; j >= 0; j--) {
-        if (sessionRows[j].depth < row.depth) { parentId = sessionRows[j].session.id; break; }
-      }
-      if (parentId) {
-        const kids = childrenByParent.get(parentId) ?? [];
-        kids.push(row);
-        childrenByParent.set(parentId, kids);
-      }
-      continue;
-    }
-    const groupId = assignments[row.session.id];
-    if (groupId && groups.some((g) => g.id === groupId)) {
-      const bucket = rootRowsByGroup.get(groupId) ?? [];
-      bucket.push(row);
-      rootRowsByGroup.set(groupId, bucket);
-    } else {
-      ungroupedRows.push(row);
-    }
-  }
+  const { groupIds, rootRowsByGroup, ungroupedRows } = React.useMemo(
+    () => groupSessionRows(sessionRows, groups, assignments),
+    [sessionRows, groups, assignments],
+  );
 
   const renderRow = (row: FlattenedSessionRow) => (
-    <React.Fragment key={row.session.id}>
-      <SessionMenuItem
-        session={row.session}
-        depth={row.depth}
-        tree={tree}
-        workspaceId={workspaceId}
-        forcedExpandedSessionIds={forcedExpandedSessionIds}
-        isPinned={pinnedIds.has(row.session.id)}
-      />
-      {(childrenByParent.get(row.session.id) ?? []).map(renderRow)}
-    </React.Fragment>
+    <SessionMenuItem
+      key={row.session.id}
+      session={row.session}
+      workspaceId={workspaceId}
+      isPinned={pinnedIds.has(row.session.id)}
+      draggable
+    />
   );
 
   const renderGroup = (group: SessionGroupDefinition) => {
@@ -2055,6 +2332,8 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
         renderRow={renderRow}
         previewCount={limit}
         onShowMore={() => showMoreInGroup(group.id, rows.length)}
+        orderIds={fullOrderIds}
+        onReorder={reorderSessions}
       />
     );
   };
@@ -2070,13 +2349,13 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
       <Reorder.Group
         as="div"
         axis="y"
-        values={groups.map((group) => group.id)}
+        values={groupIds}
         onReorder={(ids) => store.getState().reorderGroups(workspaceId, ids)}
-        className="flex flex-col"
+        className="flex flex-col gap-0.5"
       >
         {groups.map(renderGroup)}
       </Reorder.Group>
-      {ungroupedRows.length > 0 ? (
+      {ungroupedRows.length > 0 || ungroupedDraft.hasDraft ? (
         <GroupDropZone groupId={null} workspaceId={workspaceId}>
           <Collapsible
             open={ungroupedExpanded}
@@ -2089,47 +2368,27 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
               onToggle={() => store.getState().toggleGroupExpanded(workspaceId, UNGROUPED_GROUP_ID)}
             />
             <CollapsibleContent>
-              <Reorder.Group
-                as="div"
-                axis="y"
-                values={visibleUngroupedRootIds}
-                onReorder={(ids) => {
-                  const allRootIds = sessionRows.filter((r) => r.depth === 0).map((r) => r.session.id);
-                  const ungroupedSet = new Set(ungroupedRows.map((r) => r.session.id));
-                  const visibleSet = new Set(ids);
-                  const fullUngrouped = [...ids, ...ungroupedRows.map((r) => r.session.id).filter((id) => !visibleSet.has(id))];
-                  let ui = 0;
-                  const full = allRootIds.map((id) => ungroupedSet.has(id) ? fullUngrouped[ui++] : id);
-                  store.getState().reorderSessions(workspaceId, full);
-                }}
-                className="flex flex-col gap-1"
+              <SessionReorderList
+                sessionIds={visibleUngroupedRootIds}
+                orderIds={fullOrderIds}
+                onReorder={reorderSessions}
               >
+                <NewSessionDraftRow workspaceId={workspaceId} />
                 {visibleUngroupedRows.map((row) => (
-                  <React.Fragment key={row.session.id}>
-                    <SessionMenuItem
-                      session={row.session}
-                      depth={row.depth}
-                      tree={tree}
-                      workspaceId={workspaceId}
-                      forcedExpandedSessionIds={forcedExpandedSessionIds}
-                      isPinned={pinnedIds.has(row.session.id)}
-                      draggable={row.depth === 0}
-                    />
-                    {(childrenByParent.get(row.session.id) ?? []).map(renderRow)}
-                  </React.Fragment>
+                  <SessionMenuItem
+                    key={row.session.id}
+                    session={row.session}
+                    workspaceId={workspaceId}
+                    isPinned={pinnedIds.has(row.session.id)}
+                    draggable
+                  />
                 ))}
-              </Reorder.Group>
+              </SessionReorderList>
               {ungroupedRemaining > 0 ? (
-                <SidebarMenuSubItem>
-                  <SidebarMenuSubButton
-                    className="text-muted-foreground text-xs"
-                    onClick={() => showMoreInGroup(UNGROUPED_GROUP_ID, ungroupedRows.length)}
-                  >
-                    <span className="truncate">
-                      {t("workspace_list.show_more", { count: Math.min(MAX_SESSIONS_PREVIEW, ungroupedRemaining) })}
-                    </span>
-                  </SidebarMenuSubButton>
-                </SidebarMenuSubItem>
+                <ShowMoreSessionsButton
+                  label={t("workspace_list.show_more", { count: Math.min(MAX_SESSIONS_PREVIEW, ungroupedRemaining) })}
+                  onClick={() => showMoreInGroup(UNGROUPED_GROUP_ID, ungroupedRows.length)}
+                />
               ) : null}
             </CollapsibleContent>
           </Collapsible>
@@ -2139,7 +2398,7 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
   );
 }
 
-function SessionGroupSection({ group, rows, expanded, workspaceId, store, renderRow, previewCount, onShowMore }: {
+function SessionGroupSection({ group, rows, expanded, workspaceId, store, renderRow, previewCount, onShowMore, orderIds, onReorder }: {
   group: SessionGroupDefinition;
   rows: FlattenedSessionRow[];
   expanded: boolean;
@@ -2148,21 +2407,21 @@ function SessionGroupSection({ group, rows, expanded, workspaceId, store, render
   renderRow: (row: FlattenedSessionRow) => React.ReactNode;
   previewCount: number;
   onShowMore: () => void;
+  orderIds: string[];
+  onReorder: (ids: string[]) => void;
 }) {
   const dragControls = useDragControls();
+  const draft = useNewSessionDraft(workspaceId, group.id);
   const visibleRows = rows.slice(0, previewCount);
   const remaining = Math.max(0, rows.length - previewCount);
 
   return (
-    <Reorder.Item
+    <SidebarReorderItem
       as="div"
       value={group.id}
       id={group.id}
-      layout="position"
-      dragElastic={0}
       dragListener={false}
       dragControls={dragControls}
-      transformTemplate={(_latest, generated) => generated.replace(/ ?scale[XY]?\([^)]*\)/g, "")}
     >
       <GroupDropZone groupId={group.id} workspaceId={workspaceId}>
         <Collapsible
@@ -2180,22 +2439,19 @@ function SessionGroupSection({ group, rows, expanded, workspaceId, store, render
             workspaceId={workspaceId}
             onTitlePointerDown={(event) => dragControls.start(event)}
           />
-          <CollapsibleContent className="flex flex-col gap-1">
-            {visibleRows.length > 0
+          <CollapsibleContent className="flex flex-col gap-0.5">
+            {visibleRows.length > 0 || draft.hasDraft
               ? (
                 <>
-                  {visibleRows.map(renderRow)}
+                  <SessionReorderList sessionIds={visibleRows.map(row => row.session.id)} orderIds={orderIds} onReorder={onReorder}>
+                    <NewSessionDraftRow workspaceId={workspaceId} group={group} />
+                    {visibleRows.map(renderRow)}
+                  </SessionReorderList>
                   {remaining > 0 ? (
-                    <SidebarMenuSubItem>
-                      <SidebarMenuSubButton
-                        className="text-muted-foreground text-xs"
-                        onClick={onShowMore}
-                      >
-                        <span className="truncate">
-                          {t("workspace_list.show_more", { count: Math.min(MAX_SESSIONS_PREVIEW, remaining) })}
-                        </span>
-                      </SidebarMenuSubButton>
-                    </SidebarMenuSubItem>
+                    <ShowMoreSessionsButton
+                      label={t("workspace_list.show_more", { count: Math.min(MAX_SESSIONS_PREVIEW, remaining) })}
+                      onClick={onShowMore}
+                    />
                   ) : null}
                 </>
               )
@@ -2209,72 +2465,215 @@ function SessionGroupSection({ group, rows, expanded, workspaceId, store, render
           </CollapsibleContent>
         </Collapsible>
       </GroupDropZone>
-    </Reorder.Item>
+    </SidebarReorderItem>
   );
 }
 
 type SessionMenuItemProps = {
   session: SessionListItem;
-  depth: number;
-  tree: SessionTreeState;
   workspaceId: string;
-  forcedExpandedSessionIds: Set<string>;
   isPinned?: boolean;
   draggable?: boolean;
   workspaceName?: string;
+  feedRow?: { title?: string; subtitle: string; virtualized?: boolean };
 };
 
-function SessionNumberShortcutSlot({ digit }: { digit: number | undefined }) {
+const PROJECT_CHAT_LANE = "ps-1.5 gap-1.5";
+const PROJECT_ACTION_SPACE = "group-hover/menu-sub-item:pe-12 group-focus-within/menu-sub-item:pe-12 group-has-data-popup-open/menu-sub-item:pe-12 pointer-coarse:pe-12";
+
+function SideChatDisclosureButton({ sessionId, count, expanded, feed, compact, onToggle }: {
+  sessionId: string;
+  count: number;
+  expanded: boolean;
+  feed: boolean;
+  compact?: boolean;
+  onToggle: () => void;
+}) {
+  const chats = count === 1 ? t("session_management.one_side_chat") : t("session_management.side_chat_count", { count });
+  const label = t(expanded ? "session_management.hide_sidebar_side_chats" : "session_management.show_sidebar_side_chats", { chats });
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className={cn(
+        "absolute z-10 size-6 rounded hover:bg-sidebar-accent [position-anchor:--side-chat] supports-[anchor-scope:--side-chat]:end-[anchor(end)]",
+        feed && !compact ? "top-1" : "top-1/2 -translate-y-1/2",
+        compact ? "end-[60px]" : feed ? "end-3" : "end-[calc(var(--session-metadata-width)+1.125rem)]",
+      )}
+      aria-expanded={expanded}
+      aria-label={label}
+      title={label}
+      data-parent-side-chats-toggle={sessionId}
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggle();
+      }}
+    >
+      <SidebarDisclosureChevron expanded={expanded} />
+    </Button>
+  );
+}
+
+function SideChatSubRow({ session, workspaceId, parentId, workspaceName }: {
+  session: SessionListItem;
+  workspaceId: string;
+  parentId: string;
+  workspaceName?: string;
+}) {
   const ctx = useSidebarContext();
-  const label = digit === undefined
-    ? null
-    : sessionNumberShortcutLabel(ctx.sessionNumberShortcutOs, digit);
+  const disclosure = ctx.sideChatDisclosure;
+  const isFeed = useSessionManagementStore((state) => ctx.projects || state.sidebarView === "feed");
+  if (!disclosure) return null;
+  const title = getDisplaySessionTitle(session.title);
+  const identity = { workspaceId, sessionId: session.id };
+  const pane = ctx.selectedWorkspaceId === workspaceId && ctx.selectedSessionId === parentId
+    ? disclosure.openPanes.get(workbenchSessionKey(identity)) : undefined;
+  const status = sideChatStatus((ctx.sideChatStatusById ?? ctx.sessionStatusById)?.[session.id]);
+  const statusLabel = status === "waiting" ? t("session_management.side_chat_status_waiting")
+    : status === "working" ? t("session_management.side_chat_status_working")
+    : status === "error" ? t("session_management.side_chat_status_error") : null;
+  const open = () => {
+    useSessionSelectionStore.getState().clear();
+    useSessionManagementStore.getState().clearUnread(session.id);
+    disclosure.onOpen(workspaceId, parentId, session);
+  };
+  const canArchive = Boolean(ctx.onArchiveSession) && !ctx.archiveDisabledReason;
+  const isSelectedFullScreen = ctx.selectedWorkspaceId === workspaceId && ctx.selectedSessionId === session.id;
+  const isActive = Boolean(pane || isSelectedFullScreen);
+  const actions = buildOwnedSideChatMenuActions({
+    ...chatGroupMenu(ctx.chatGroups, [identity]),
+    onCloseSidePane: pane && ctx.onCloseSidePane ? () => ctx.onCloseSidePane?.(pane) : undefined,
+    onOpenAsMain: () => disclosure.onOpenAsMain({ ...identity, title, workspaceTitle: workspaceName }),
+    onMoveToSidebar: ctx.onPromoteSideChat ? () => ctx.onPromoteSideChat?.(workspaceId, session.id) : undefined,
+    onRename: ctx.onOpenRenameSession ? () => ctx.onOpenRenameSession?.(session.id, workspaceId) : undefined,
+    onArchive: canArchive ? () => ctx.onArchiveSession?.(session.id, true, workspaceId) : undefined,
+    onDelete: ctx.onOpenDeleteSession ? () => ctx.onOpenDeleteSession?.(session.id, workspaceId) : undefined,
+  });
+  return (
+    <SidebarMenuSubItem
+      data-sidebar-side-chat-id={session.id}
+      data-sidebar-side-chat-parent={parentId}
+      data-open-in-split={pane ? "true" : undefined}
+      className="ms-5 min-w-0"
+    >
+      <ActionContextMenu actions={actions} contentClassName={cn("w-56", COMPACT_MENU_CONTENT_CLASS)} render={<div className="relative min-w-0" />}>
+        <SidebarMenuSubButton
+          render={<button type="button" />}
+          size="sm"
+          className={cn(
+            "h-7 w-full pe-10 text-start",
+            isFeed && canArchive && "pe-14",
+            ctx.projects && PROJECT_CHAT_LANE,
+            ctx.projects && "pe-3",
+            isActive && "bg-black/[0.06] dark:bg-white/[0.10]",
+            isActive || status === "working" || status === "waiting" ? "font-medium text-sidebar-foreground" : "text-sidebar-foreground/75",
+          )}
+          aria-current={isActive ? true : undefined}
+          aria-label={[title, statusLabel].filter(Boolean).join(", ")}
+          onClick={open}
+        >
+          <span aria-hidden="true" className="flex w-4 shrink-0 items-center justify-center">
+            {status === "waiting" ? <span className="size-2 rounded-full bg-warning" /> :
+              status === "working" && statusLabel ? <SessionDotMatrixLoader className="size-3" label={statusLabel} /> :
+              status === "error" ? <span className="size-2 rounded-full bg-destructive" /> : null}
+          </span>
+          <span title={title} className={cn("min-w-0 flex-1 truncate text-[12px]", ctx.projects && PROJECT_ACTION_SPACE)}>{title}</span>
+        </SidebarMenuSubButton>
+        {isFeed ? <FeedArchiveButton sessionId={session.id} workspaceId={workspaceId} isArchived={false} hidden={false} /> : null}
+        <SessionActionsDropdown actions={actions} sessionId={session.id} compact
+          className={cn("absolute bottom-1 z-10", isFeed ? "end-3" : "end-2.5")} />
+      </ActionContextMenu>
+    </SidebarMenuSubItem>
+  );
+}
+
+function FeedArchiveButton({ sessionId, workspaceId, isArchived, hidden, className }: { sessionId: string; workspaceId: string; isArchived: boolean; hidden: boolean; className?: string }) {
+  const ctx = useSidebarContext();
+  if (!ctx.onArchiveSession || ctx.archiveDisabledReason) return null;
+  const label = isArchived ? t("session_management.unarchive_session") : t("session_management.archive_session");
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      data-session-row-archive
+      data-testid={`session-archive-${sessionId}`}
+      aria-label={label}
+      title={label}
+      className={cn(
+        "absolute bottom-1 end-[34px] z-10 size-5 rounded text-muted-foreground opacity-0 hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 group-hover/menu-sub-item:opacity-100 group-focus-within/menu-sub-item:opacity-100 group-has-data-popup-open/menu-sub-item:opacity-100 pointer-coarse:opacity-100",
+        hidden && "invisible focus-visible:visible",
+        className,
+      )}
+      onClick={(event) => {
+        event.stopPropagation();
+        ctx.onArchiveSession?.(sessionId, !isArchived, workspaceId);
+      }}
+    >
+      {isArchived ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}
+    </Button>
+  );
+}
+
+function SessionNumberShortcutSlot({ digit, children, sharedWithMenu = false, className }: { digit: number | undefined; children?: React.ReactNode; sharedWithMenu?: boolean; className?: string }) {
+  const ctx = useSidebarContext();
+  const label = digit === undefined ? null : sessionNumberShortcutLabel(ctx.sessionNumberShortcutOs, digit);
 
   return (
     <span
       data-session-action-slot="number-shortcut"
-      aria-hidden="true"
       className={cn(
-        "flex h-5 shrink-0 items-center justify-center",
+        "grid h-[18px] shrink-0 items-center justify-items-end",
         ctx.sessionNumberShortcutOs === "macos" ? "w-8" : "w-11",
+        className,
       )}
     >
-      {label ? (
+      {label === null ? children : (
         <kbd
+          aria-hidden="true"
           data-session-shortcut-badge={digit}
-          className="inline-flex h-5 items-center justify-center rounded-md border border-sidebar-border/70 bg-sidebar-accent/80 px-1.5 font-sans text-[10px] font-medium leading-none tracking-tight text-sidebar-foreground/70 shadow-xs"
+          className={cn(
+            "col-start-1 row-start-1 inline-flex h-[18px] items-center justify-center rounded-[4px] border border-sidebar-border/70 bg-sidebar-accent/80 px-1.5 font-sans text-[11px] font-medium leading-4 tracking-tight text-sidebar-foreground/60 animate-in fade-in duration-1000 ease-out motion-reduce:animate-none",
+            sharedWithMenu && "group-has-data-popup-open/menu-sub-item:invisible group-has-[[data-session-row-menu]:focus-visible]/menu-sub-item:invisible group-has-[[data-session-row-archive]:focus-visible]/menu-sub-item:invisible",
+          )}
         >
           {label}
         </kbd>
-      ) : null}
+      )}
     </span>
   );
 }
 
-function SessionMenuItem({
+
+function hasModifier(event: React.PointerEvent) {
+  return event.shiftKey || event.metaKey || event.ctrlKey || event.altKey;
+}
+
+export function SessionMenuItem({
   session,
-  tree,
   workspaceId,
-  forcedExpandedSessionIds,
-  depth,
   isPinned = false,
   draggable = false,
   workspaceName,
+  feedRow,
 }: SessionMenuItemProps) {
   const ctx = useSidebarContext();
+  const attachedAsSideChat = useWorkbenchStore((state) => !ctx.parentSideChats && Object.values(state.sideChats).flat().some((chat) =>
+    isSameWorkbenchSession(chat, { workspaceId, sessionId: session.id })));
   const [isTitleHovered, setIsTitleHovered] = React.useState(false);
   const [isTitleFocused, setIsTitleFocused] = React.useState(false);
-  const unreadIds = useUnreadSessionIds();
+  const unread = useSessionManagementStore((state) => state.unreadIds.includes(session.id));
   const isSelected = ctx.selectedSessionId === session.id;
   const displayTitle = getDisplaySessionTitle(session.title);
   const itemTitle = workspaceName ? `${displayTitle} — ${workspaceName}` : displayTitle;
-  const hasChildren = (tree.descendantCountBySessionId.get(session.id) ?? 0) > 0;
-  const isExpanded = ctx.expandedSessionIds.has(session.id) || forcedExpandedSessionIds.has(session.id);
   const sessionActivityStatus = ctx.sessionStatusById?.[session.id];
+  const sessionAttentionLabel = ctx.sessionAttentionLabelById?.[session.id];
   const resolvedActiveWork = isActiveWorkSessionStatus(sessionActivityStatus);
-  const isUnread = unreadIds.has(session.id) && !isSelected;
+  const isStarting = useSessionStarting(workspaceId, session.id, sessionActivityStatus);
+  const isUnread = unread && !isSelected;
   const isArchived = isSessionArchived(session);
-  const relativeTime = formatSessionRelativeTime(session.time?.updated ?? session.time?.created);
+  const workedAt = useSessionManagementStore((state) => state.workedAtById[session.id]);
+  const relativeTime = formatSessionRelativeTime(sessionLastActivityAt(session, workedAt));
   const shortcutDigit = ctx.sessionNumberShortcutByTarget.get(
     sessionNumberShortcutTargetKey(workspaceId, session.id),
   );
@@ -2282,169 +2681,239 @@ function SessionMenuItem({
     ? undefined
     : sessionNumberAriaKeyShortcut(ctx.sessionNumberShortcutOs, shortcutDigit);
 
-  const openSession = () => {
+  const rowRef = { workspaceId, sessionId: session.id };
+  const isMultiSelected = useSessionSelectionStore((state) => state.selected.length > 1
+    && state.selected.some((ref) => ref.workspaceId === workspaceId && ref.sessionId === session.id));
+  const openSession = (event: React.MouseEvent<HTMLElement>) => {
+    const selection = useSessionSelectionStore.getState();
+    const mode = event.shiftKey ? "range" : event.metaKey || event.ctrlKey ? "toggle" : null;
+    if (mode) {
+      ctx.prefetchIntent?.cancel();
+      event.preventDefault();
+      const root = event.currentTarget.closest("[data-sidebar=content]") ?? event.currentTarget.ownerDocument;
+      const open = ctx.selectedSessionId ? { workspaceId: ctx.selectedWorkspaceId, sessionId: ctx.selectedSessionId } : null;
+      selection.click({ target: rowRef, mode, order: visibleSessionRowOrder(root), open });
+      return;
+    }
+    selection.clear();
+    commitPrefetch();
     useSessionManagementStore.getState().clearUnread(session.id);
     ctx.onOpenSession(workspaceId, session.id);
   };
 
-  const prefetchSession = () => {
-    if (workspaceId !== ctx.selectedWorkspaceId) {
-      return;
-    }
-
-    ctx.onPrefetchSession?.(workspaceId, session.id);
-  };
+  const intent = ctx.prefetchIntent;
+  const dragging = useDraggedSession().session !== null;
+  const eligible = !isSelected && workspaceId === ctx.selectedWorkspaceId && !dragging;
+  const prefetchSession = React.useCallback(() => {
+    if (!eligible || useSessionSelectionStore.getState().selected.length) return;
+    return ctx.onPrefetchSession?.(workspaceId, session.id);
+  }, [ctx.onPrefetchSession, workspaceId, session.id, eligible]);
+  const commitPrefetch = useSessionPrefetchIntent(prefetchSession, intent);
 
   const handlePointerEnter = (event: React.PointerEvent) => {
-    prefetchSession();
-    if (event.pointerType === "mouse") setIsTitleHovered(true);
+    if (event.pointerType !== "mouse") return;
+    setIsTitleHovered(true);
+    if (eligible && !event.buttons && !hasModifier(event)) intent?.request(prefetchSession);
+  };
+  const handlePointerDown = (event: React.PointerEvent) => {
+    if (!intent) return;
+    if (!eligible || !event.isPrimary || event.button !== 0 || event.pointerType !== "mouse" || hasModifier(event)) {
+      intent.cancel();
+      return;
+    }
+    intent.request(prefetchSession, true);
   };
 
   const titleIntent = isTitleFocused ? "focus" : isTitleHovered ? "hover" : null;
 
-  const dragProps = depth === 0 ? {
-    draggable: true,
-    onDragStart: (e: React.DragEvent) => {
-      e.dataTransfer.setData(SESSION_DRAG_TYPE, session.id);
-      e.dataTransfer.effectAllowed = "move";
-    },
-  } : {};
+  const { dragProps, dropPosition, isDragging } = useSessionReorderTarget(session.id, workspaceId, draggable);
 
-  const accessibleState = resolvedActiveWork && isSessionActivityStatus(sessionActivityStatus)
-    ? `${displayTitle}, ${getSessionActivityStatusLabel(sessionActivityStatus)}`
-    : isNeedsAttentionSessionStatus(sessionActivityStatus)
-      ? `${displayTitle}, ${t("workspace_list.session_needs_attention")}`
-      : isUnread
-        ? `${displayTitle}, ${t("workspace_list.session_unread")}`
-        : itemTitle;
+  const ownState = isStarting
+    ? `${displayTitle}, ${t("workspace_list.session_starting")}`
+    : resolvedActiveWork && isSessionActivityStatus(sessionActivityStatus)
+      ? `${displayTitle}, ${getSessionActivityStatusLabel(sessionActivityStatus)}`
+      : isNeedsAttentionSessionStatus(sessionActivityStatus)
+        ? `${displayTitle}, ${sessionAttentionLabel ?? t("workspace_list.session_needs_attention")}`
+        : isUnread
+          ? `${displayTitle}, ${t("workspace_list.session_unread")}`
+          : itemTitle;
+  const statusLabel = sessionActivityStatus === "error"
+    ? `${displayTitle}, ${getSessionActivityStatusLabel("error")}` : ownState;
+  const accessibleState = isMultiSelected ? `${statusLabel}, ${t("session_management.selected_chat")}` : statusLabel;
 
-  const visualDepth = depth;
-  const rowButtonClass = cn(
-    // Soft pill @ 11px radius from Paper; overlay tint adapts to theme
-    // (light: --ow-light-hover ≈ black/5, dark: #FFFFFF17 ≈ white/9).
-    // Nesting uses inline padding so each depth level steps 12px (not a binary nest).
-    "relative rounded-[11px] transition-[padding,background-color] duration-75 pe-7 group-hover/menu-sub-item:pe-18 group-has-data-popup-open/menu-sub-item:pe-18 group-hover/menu-sub-item:bg-black/[0.05] dark:group-hover/menu-sub-item:bg-white/[0.09] data-active:bg-black/[0.07] dark:data-active:bg-white/[0.12] text-sidebar-foreground/80 data-active:text-sidebar-foreground",
-  );
-  const rowButtonStyle = {
-    paddingInlineStart: sidebarRowPaddingInlineStart(visualDepth),
-  } as const;
+  const rowButtonStyle = { paddingInlineStart: sidebarRowPaddingInlineStart(0) };
+  const disclosure = ctx.sideChatDisclosure;
+  const children = disclosure?.childrenOf(workspaceId, session.id) ?? [];
+  const hasSideChats = children.length > 0;
+  const sideChatsExpanded = hasSideChats && Boolean(disclosure?.isExpanded(workspaceId, session.id));
+  const disclosureStyle: (React.CSSProperties & { "--session-metadata-width": string }) | undefined = hasSideChats ? {
+    "--session-metadata-width": ctx.sessionNumberShortcutOs === "macos" ? "2rem" : "2.75rem",
+  } : undefined;
+  const waitingKind = isNeedsAttentionSessionStatus(sessionActivityStatus) ? ctx.sessionAttentionKindById?.[session.id] : undefined;
+  const decisionLabel = !feedRow || !isNeedsAttentionSessionStatus(sessionActivityStatus) ? null
+    : waitingKind === "permission" ? t("common.permission")
+    : waitingKind === "question" ? t("common.question")
+    : null;
+  const compact = Boolean(ctx.projects && feedRow && !feedRow.subtitle && !decisionLabel);
+  const shortcutOverlay = Boolean(ctx.projects && feedRow && shortcutDigit !== undefined);
+  const projectActionSpace = ctx.projects && (shortcutOverlay ? "pe-14" : PROJECT_ACTION_SPACE);
+  const feedActionPosition = cn("absolute end-3", compact ? "bottom-1.5" : "bottom-1");
+  const title = <SessionTitle intent={titleIntent} title={feedRow?.title ?? displayTitle} tooltip={itemTitle} />;
+  const titleLine = hasSideChats ? (
+    <span className="flex min-w-0 flex-1 items-center supports-[anchor-scope:--side-chat]:[&>[data-session-title-slot]]:flex-initial">
+      {title}
+      <span aria-hidden="true" className="w-6 shrink-0 [anchor-name:--side-chat]" />
+    </span>
+  ) : title;
 
-  // Pinned/archived rows identify their workspace via the tooltip title
-  // only — no workspace color dot in these sections.
   const leading = (
-    <SessionLoadingIndicator status={sessionActivityStatus} isActiveWork={resolvedActiveWork} />
+    <SessionStatusIndicator
+      status={sessionActivityStatus}
+      isActiveWork={resolvedActiveWork}
+      isStarting={isStarting}
+      isUnread={isUnread}
+      attentionLabel={sessionAttentionLabel}
+      attentionSource={ctx.sessionAttentionSourceById?.[session.id]}
+    />
   );
 
-  const trailing = (
-    <>
-      <SessionOutcomeIndicator
-        className="absolute right-3 top-1/2 -translate-y-1/2 opacity-100 group-hover/menu-sub-item:opacity-0 pointer-events-none select-none"
-        status={sessionActivityStatus}
-        isActiveWork={resolvedActiveWork}
-        isUnread={isUnread}
-      />
-      <SessionHoverQuickActions
-        sessionId={session.id}
-        isPinned={isPinned}
-        isArchived={isArchived}
-        relativeTime={relativeTime}
-      />
-    </>
+  const menu = (
+    <SessionRowMenu
+      sessionId={session.id}
+      workspaceId={workspaceId}
+      sessionTitle={displayTitle}
+      workspaceTitle={workspaceName}
+      isPinned={isPinned}
+      isArchived={isArchived}
+      className={feedRow
+        ? cn(feedActionPosition, "z-10", shortcutDigit !== undefined && "invisible data-popup-open:visible focus-visible:visible")
+        : cn("absolute end-2.5 top-1/2 z-10 -translate-y-1/2", shortcutDigit !== undefined && "invisible data-popup-open:visible focus-visible:visible")}
+    />
   );
 
-  const item = hasChildren ? (
-    <Collapsible
-      open={isExpanded}
-      onOpenChange={() => ctx.toggleSessionExpanded(session.id)}
-      className="group/session-collapsible"
-    >
-      <SidebarMenuSubItem
-        {...dragProps}
-        data-sidebar-session-id={session.id}
-        data-sidebar-session-workspace-id={workspaceId}
-        data-sidebar-nest-depth={visualDepth}
-      >
-        <SessionContextMenu sessionId={session.id} workspaceId={workspaceId} isPinned={isPinned} isArchived={isArchived}>
-          <CollapsibleTrigger
-            render={
-              <SidebarMenuSubButton
-                className={rowButtonClass}
-                style={rowButtonStyle}
-                isActive={isSelected}
-                data-session-tab-id={session.id}
-                data-session-tab-active={isSelected ? "true" : undefined}
-                onClick={openSession}
-                onPointerEnter={handlePointerEnter}
-                onPointerLeave={() => setIsTitleHovered(false)}
-                onFocus={() => {
-                  prefetchSession();
-                  setIsTitleFocused(true);
-                }}
-                onBlur={() => setIsTitleFocused(false)}
-                aria-label={accessibleState}
-                aria-description={shortcutDigit === undefined ? undefined : sessionNumberShortcutDescription(ctx.sessionNumberShortcutOs, shortcutDigit)}
-                aria-keyshortcuts={ariaKeyShortcuts}
-              >
-                {leading}
-                <SessionTitle intent={titleIntent} title={displayTitle} tooltip={itemTitle} />
-                <SessionNumberShortcutSlot digit={shortcutDigit} />
-                <span className="flex size-6 shrink-0 items-center justify-center">
-                  <ChevronRight className="size-4 text-muted-foreground transition-transform duration-200 group-data-open/session-collapsible:rotate-90 hover:text-foreground" />
-                </span>
-              </SidebarMenuSubButton>
-            }
-          />
-        </SessionContextMenu>
-        {trailing}
-      </SidebarMenuSubItem>
-    </Collapsible>
-  ) : (
+  const item = (
     <SidebarMenuSubItem
       {...dragProps}
+      className={cn("relative flex items-center",
+        dropPosition && "before:pointer-events-none before:absolute before:inset-x-0 before:h-px before:bg-primary",
+        dropPosition === "before" && "before:top-0",
+        dropPosition === "after" && "before:bottom-0",
+        isDragging && "opacity-40",
+      )}
+      data-session-drop-position={dropPosition ?? undefined}
+      data-session-dragging={isDragging ? "true" : undefined}
       data-sidebar-session-id={session.id}
       data-sidebar-session-workspace-id={workspaceId}
-      data-sidebar-nest-depth={visualDepth}
     >
-      <SessionContextMenu sessionId={session.id} workspaceId={workspaceId} isPinned={isPinned} isArchived={isArchived}>
-        <SidebarMenuSubButton
-          isActive={isSelected}
-          data-session-tab-id={session.id}
-          data-session-tab-active={isSelected ? "true" : undefined}
-          onClick={openSession}
-          onPointerEnter={handlePointerEnter}
-          onPointerLeave={() => setIsTitleHovered(false)}
-          onFocus={() => {
-            prefetchSession();
-            setIsTitleFocused(true);
-          }}
-          onBlur={() => setIsTitleFocused(false)}
-          aria-label={accessibleState}
-          aria-description={shortcutDigit === undefined ? undefined : sessionNumberShortcutDescription(ctx.sessionNumberShortcutOs, shortcutDigit)}
-          aria-keyshortcuts={ariaKeyShortcuts}
-          className={rowButtonClass}
-          style={rowButtonStyle}
-        >
-          {leading}
-          <SessionTitle intent={titleIntent} title={displayTitle} tooltip={itemTitle} />
-          <SessionNumberShortcutSlot digit={shortcutDigit} />
-        </SidebarMenuSubButton>
+      <SessionContextMenu
+        sessionId={session.id}
+        workspaceId={workspaceId}
+        sessionTitle={displayTitle}
+        workspaceTitle={workspaceName}
+        isPinned={isPinned}
+        isArchived={isArchived}
+      >
+        <div className="relative min-w-0 flex-1 [anchor-scope:--side-chat]" style={disclosureStyle}>
+          <SidebarMenuSubButton
+            render={<button type="button" />}
+            isActive={isSelected}
+            data-session-tab-id={session.id}
+            data-testid={`sidebar-session-${session.id}`}
+            data-session-tab-active={isSelected ? "true" : undefined}
+            data-session-row-layout={feedRow ? "feed" : "list"}
+            data-session-multi-selected={isMultiSelected ? "true" : undefined}
+            onClick={openSession}
+            onPointerEnter={handlePointerEnter}
+            onPointerDown={handlePointerDown}
+            onPointerCancel={() => intent?.cancel(prefetchSession)}
+            onPointerLeave={() => {
+              if (!isTitleFocused) intent?.cancel(prefetchSession);
+              setIsTitleHovered(false);
+            }}
+            onFocus={(event) => {
+              const keyboard = isKeyboardFocus(event.currentTarget);
+              setIsTitleFocused(keyboard);
+              if (eligible && keyboard) intent?.request(prefetchSession);
+            }}
+            onBlur={() => {
+              if (!isTitleHovered) intent?.cancel(prefetchSession);
+              setIsTitleFocused(false);
+            }}
+            aria-label={accessibleState}
+            aria-description={shortcutDigit === undefined ? undefined : sessionNumberShortcutDescription(ctx.sessionNumberShortcutOs, shortcutDigit)}
+            aria-keyshortcuts={ariaKeyShortcuts}
+            className={cn(
+              SESSION_ROW_BUTTON_CLASS,
+              "w-full text-start",
+              isMultiSelected && "bg-sidebar-accent text-sidebar-accent-foreground hover:bg-sidebar-accent",
+              feedRow && "h-12 translate-x-0 items-start gap-2 rounded-md px-3 pe-3 py-1.5 rtl:translate-x-0",
+              ctx.projects && PROJECT_CHAT_LANE,
+              compact && "h-8 items-center py-0",
+            )}
+            style={feedRow || ctx.projects ? undefined : rowButtonStyle}
+          >
+            {feedRow ? (
+              <>
+                <span className="flex h-[18px] w-4 shrink-0 items-center justify-center">{leading}</span>
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className={cn("flex h-[18px] min-w-0 items-center leading-[18px]", compact && (hasSideChats ? "pe-12" : projectActionSpace))}>
+                    {titleLine}
+                  </span>
+                  {!compact && <span className={cn("flex h-4 min-w-0 items-center gap-2 text-[11px] leading-4 text-muted-foreground", projectActionSpace)} data-session-feed-subtitle>
+                    {decisionLabel ? (
+                      <span className="me-1 min-w-0 flex-1 truncate" data-session-decision={waitingKind} title={feedRow.subtitle}>{decisionLabel}</span>
+                    ) : (
+                      <span className="me-1 min-w-0 flex-1 truncate">{feedRow.subtitle}</span>
+                    )}
+                    {!ctx.projects && <SessionNumberShortcutSlot digit={shortcutDigit} sharedWithMenu />}
+                  </span>}
+                </span>
+                <span aria-hidden="true" className={cn(feedActionPosition, "size-5")} data-session-action-slot="menu" />
+              </>
+            ) : (
+              <>
+                {leading}
+                {titleLine}
+                <SessionNumberShortcutSlot digit={shortcutDigit} sharedWithMenu>
+                  {relativeTime ? (
+                    <span className={cn(SESSION_ROW_METADATA_CLASS, "col-start-1 row-start-1 transition-opacity duration-75 group-hover/menu-sub-item:opacity-0 group-focus-within/menu-sub-item:opacity-0 group-has-data-popup-open/menu-sub-item:opacity-0 pointer-coarse:opacity-0")}>
+                      {relativeTime}
+                    </span>
+                  ) : null}
+                </SessionNumberShortcutSlot>
+              </>
+            )}
+          </SidebarMenuSubButton>
+          {hasSideChats && disclosure ? (
+            <SideChatDisclosureButton sessionId={session.id} count={children.length} expanded={sideChatsExpanded}
+              feed={Boolean(feedRow)} compact={compact} onToggle={() => disclosure.toggle(workspaceId, session.id)} />
+          ) : null}
+          {feedRow ? <FeedArchiveButton sessionId={session.id} workspaceId={workspaceId} isArchived={isArchived} hidden={shortcutDigit !== undefined}
+            className={compact ? "bottom-1.5" : undefined} /> : null}
+          {menu}
+          {shortcutOverlay && (
+            <SessionNumberShortcutSlot digit={shortcutDigit} sharedWithMenu
+              className={cn("pointer-events-none absolute end-3 z-20 h-5 w-[42px] justify-items-center",
+                compact ? "bottom-1.5" : "bottom-1")} />
+          )}
+        </div>
       </SessionContextMenu>
-      {trailing}
     </SidebarMenuSubItem>
   );
 
-  if (!draggable) return item;
-
+  if (shouldHideAttachedSideChat(attachedAsSideChat, isSelected, sessionActivityStatus)) return null;
+  const renderSideChats = sideChatsExpanded && !feedRow?.virtualized;
+  if (!renderSideChats && (feedRow || workspaceName)) return item;
   return (
-    <Reorder.Item
-      as="div"
-      value={session.id}
-      id={session.id}
-      layout="position"
-      dragElastic={0}
-      transformTemplate={(_latest, generated) => generated.replace(/ ?scale[XY]?\([^)]*\)/g, "")}
-    >
+    <>
       {item}
-    </Reorder.Item>
+      {renderSideChats ? children.map(child => (
+        <SideChatSubRow key={child.id} session={child} workspaceId={workspaceId} parentId={session.id}
+          workspaceName={workspaceName} />
+      )) : null}
+      {!feedRow && !workspaceName ? (
+        <RemoteTaskSidebarRows sessionId={session.id} sessionTitle={displayTitle} onOpen={(routeId) => ctx.onOpenSession(workspaceId, routeId)} />
+      ) : null}
+    </>
   );
 }

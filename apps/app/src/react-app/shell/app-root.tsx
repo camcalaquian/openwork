@@ -1,37 +1,52 @@
 /** @jsxImportSource react */
 
-import { useEffect, useMemo, useSyncExternalStore, type ReactNode } from "react";
-import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { UnassignedDraftContext, useUnassignedDraftKey } from "../domains/session/chat/unassigned-draft";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 
-import { captureAnalyticsEvent, initAnalytics } from "../../app/lib/analytics";
+import { captureAnalyticsEvent, initAnalytics, captureOnboardingEvent } from "../../app/lib/analytics";
 import {
-  createDenClient,
   readDenBootstrapConfig,
   readDenSettings,
   setDenBootstrapConfig,
 } from "../../app/lib/den";
 import { exchangeHandoffAndSignIn } from "../../app/lib/den-handoff";
+import { denDeviceLogin, isConfiguredDenDeviceDestination } from "../../app/lib/den-device-login";
+import { createDeviceLoginControl, readDeviceLoginRequestId } from "../../app/lib/device-login-control";
+import { useDeploymentFeature } from "../domains/session/status/use-deployment-feature";
 import {
   denSettingsChangedEvent,
   denSessionUpdatedEvent,
 } from "../../app/lib/den-session-events";
-import { evalRelaunchDesktopApp } from "../../app/lib/desktop";
+import { evalRelaunchDesktopApp, readDesktopDistributionInfo } from "../../app/lib/desktop";
+import { outboundEgressAllowed } from "../../app/lib/enterprise-activation";
+import { isDesktopRuntime } from "../../app/lib/runtime-env";
 import { Button } from "../../components/ui/button";
 import { t } from "../../i18n";
 import { useDenAuth } from "../domains/cloud/den-auth-provider";
+import { useMemberActivitySync } from "../domains/cloud/use-member-activity-sync";
 import {
   clearCloudInventoryCache,
   prefetchCloudInventory,
 } from "../domains/connections/cloud-inventory-cache";
 import { ForcedSigninPage } from "../domains/cloud/forced-signin-page";
 import { EnterpriseActivationGate } from "../domains/cloud/enterprise-activation-gate";
+import { OpenWorkWebAccessGate } from "../domains/cloud/openwork-web-access-gate";
 import { OrgOnboardingPage } from "../domains/cloud/org-onboarding-page";
+import { ChatDeepLinkListener } from "./chat-deep-link-listener";
 import { NewProvidersListener } from "./new-providers-listener";
+import { LowStorageNotifier } from "./low-storage-notifier";
+import { AutomationFailureNotifier } from "@/react-app/domains/automations/automation-failure-notifier";
+import { NotifyDesktopWatcher } from "./notify-desktop-watcher";
 import { useDesktopFontZoomBehavior } from "./font-zoom";
 import { LoadingOverlay } from "./loading-overlay";
+import { useVisualViewportInset } from "../../hooks/use-visual-viewport-inset";
 import { DevProfiler, DevProfilerOverlay } from "./dev-profiler";
 import { ReactRenderWatchdogOverlay } from "./react-render-watchdog-overlay";
 import { CloudWorkspaceOverlay, CloudWorkspaceStatusProvider } from "./cloud-workspace-overlay";
+import { EngineSwitchOverlay } from "./engine-switch";
+import { useEngineRouting } from "./use-engine-routing";
+import { MemberApiKeyDialog } from "../domains/connections/member-api-key-dialog";
 import { AppMenuProvider } from "./app-menu";
 import {
   OpenworkControlProvider,
@@ -41,9 +56,24 @@ import {
 } from "./control/control-provider";
 import { OpenworkContextPublisher } from "./openwork-context-publisher";
 import { SessionRoute } from "./session-route";
+import { DesktopUpdaterProvider, useDesktopUpdater } from "../domains/settings/state/desktop-updater-provider";
+import { OrganizationSurface, organizationRuntime } from "./organization-settings-route";
+import { organizationPath } from "../infra/organization-navigation";
 import { SettingsRoute } from "./settings-route";
-import { ShellConfigProvider } from "./shell-config";
+import { AppProviders, type AppRuntime } from "./providers";
 import { WelcomeRoute } from "./welcome-route";
+import { readOrgSelectionPending } from "../../app/lib/den-sign-in-intent";
+import { readSignInReturnTarget, resolvePostHandoffRoute, shouldHandleSignInReturnAttempt } from "../../app/lib/den-sign-in-return";
+import { completeSignInReturn } from "../domains/cloud/sign-in-return";
+import {
+  resolveDenSigninRedirect,
+  shouldRenderPreparedRedirect,
+  signedInRoute,
+} from "./den-signin-routing";
+import { StartupScreen } from "./startup-screen";
+import { WebStartupScreen } from "./workspace-startup-status";
+import { isOpenworkGatewayRuntime } from "../../app/lib/gateway-runtime";
+import { CloudChatWeb, cloudChatWebLocation } from "./cloud-chat-web";
 
 
 type DenSigninGateProps = {
@@ -51,6 +81,7 @@ type DenSigninGateProps = {
 };
 
 const readDenBootstrapSnapshot = () => readDenBootstrapConfig();
+const readDenHasActiveOrg = () => Boolean(readDenSettings().activeOrgId?.trim());
 
 const subscribeToDenBootstrap = (onStoreChange: () => void) => {
   if (typeof window === "undefined") return () => {};
@@ -60,64 +91,60 @@ const subscribeToDenBootstrap = (onStoreChange: () => void) => {
   };
 };
 
-/**
- * Forced-signin gate ported from the Solid shell.
- *
- * When the desktop bootstrap config has `requireSignin: true` (persisted by
- * the Tauri shell via `desktop-bootstrap.json`), the UI is held at `/signin`
- * until the user authenticates with Den. When sign-in is NOT required, we
- * never let users land on `/signin` — redirect them to `/session` instead.
- *
- * While we're still checking the Den session AND sign-in is required, we
- * render nothing so the transcript/settings never flash behind the gate.
- */
 function DenSigninGate({ children }: DenSigninGateProps) {
   const denAuth = useDenAuth();
+  const draftKey = useUnassignedDraftKey(readDenSettings(), denAuth.user?.id);
   const location = useLocation();
   const navigate = useNavigate();
+  const locationRef = useRef(location);
+  locationRef.current = location;
   const bootstrap = useSyncExternalStore(
     subscribeToDenBootstrap,
     readDenBootstrapSnapshot,
     readDenBootstrapSnapshot,
   );
+  const hasActiveOrg = useSyncExternalStore(subscribeToDenBootstrap, readDenHasActiveOrg, readDenHasActiveOrg);
   const requireSignin = bootstrap.requireSignin;
   const path = location.pathname.toLowerCase();
   const onSignin = path === "/signin" || path.startsWith("/signin/");
   const onOnboarding = path === "/onboarding" || path.startsWith("/onboarding/");
   const hasPreparedBootstrap = Boolean(bootstrap.prepared);
-  const redirectingPreparedWorkspace =
-    denAuth.status !== "checking" &&
-    !requireSignin &&
-    !denAuth.isSignedIn &&
-    hasPreparedBootstrap &&
-    !onOnboarding;
+  const routeInput = {
+    authChecking: denAuth.status === "checking",
+    isSignedIn: denAuth.isSignedIn,
+    requireSignin,
+    hasPreparedBootstrap,
+    onSignin,
+    onOnboarding,
+    orgSelectionPending: false,
+  };
+  const redirectingPreparedWorkspace = shouldRenderPreparedRedirect(routeInput);
 
   useEffect(() => {
-    // Wait for the first auth check so we don't bounce the user between
-    // `/session` and `/signin` every navigation while we figure out if
-    // their cached token is still valid.
-    if (denAuth.status === "checking") return;
-
-    if (requireSignin) {
-      if (!denAuth.isSignedIn && !onSignin) {
-        navigate("/signin", { replace: true });
-      } else if (denAuth.isSignedIn && onSignin) {
-        // Signed in — route to onboarding so the user sees their org resources.
-        navigate("/onboarding", { replace: true });
-      }
-    } else if (onSignin) {
-      navigate("/session", { replace: true });
-    } else if (!denAuth.isSignedIn && hasPreparedBootstrap && !onOnboarding) {
-      navigate("/onboarding", { replace: true });
-    }
-
-    // If on /onboarding but not signed in, bounce to signin or session
-    if (onOnboarding && !denAuth.isSignedIn && !hasPreparedBootstrap) {
-      navigate(requireSignin ? "/signin" : "/session", { replace: true });
+    const redirect = resolveDenSigninRedirect({
+      authChecking: denAuth.status === "checking",
+      isSignedIn: denAuth.isSignedIn,
+      requireSignin,
+      hasPreparedBootstrap,
+      onSignin,
+      onOnboarding,
+      orgSelectionPending: denAuth.isSignedIn && readOrgSelectionPending().pending,
+      hasActiveOrg,
+    });
+    if (redirect === "signed-in-home") {
+      navigate(
+        signedInRoute(readDenSettings().activeOrgId, {
+          orgSelectionPending: readOrgSelectionPending().pending,
+        }),
+        { replace: true },
+      );
+    } else if (redirect) {
+      navigate(redirect, { replace: true });
     }
   }, [
     denAuth.isSignedIn,
     denAuth.status,
+    hasActiveOrg,
     hasPreparedBootstrap,
     location,
     navigate,
@@ -126,25 +153,42 @@ function DenSigninGate({ children }: DenSigninGateProps) {
     requireSignin,
   ]);
 
-  // After a fresh sign-in, navigate to the onboarding page so the user sees
-  // their signed-in org state. Do not wait for an active org: first-run users
-  // may not belong to one yet, and must not remain on the signed-out welcome.
   useEffect(() => {
     const handler = (event: WindowEventMap[typeof denSessionUpdatedEvent]) => {
+      if (event.detail?.status === "error") {
+        captureOnboardingEvent("onboarding_signin_failed", { reason: "handoff_failed" });
+      }
       if (event.detail?.status !== "success") return;
+      const signInLocation = locationRef.current;
+      const signInAttempt = readSignInReturnTarget();
       let attempts = 0;
       const check = () => {
+        const currentLocation = locationRef.current;
+        if (
+          currentLocation.pathname !== signInLocation.pathname
+          || currentLocation.search !== signInLocation.search
+          || currentLocation.hash !== signInLocation.hash
+        ) return;
+        const target = readSignInReturnTarget();
+        if (!shouldHandleSignInReturnAttempt(signInAttempt, target)) return;
         attempts++;
         const settings = readDenSettings();
-        if (settings.authToken?.trim()) {
-          navigate("/onboarding", { replace: true });
+        const route = resolvePostHandoffRoute({
+          hasToken: Boolean(settings.authToken?.trim()),
+          activeOrgId: settings.activeOrgId,
+          orgSelectionPending: readOrgSelectionPending().pending,
+          target,
+        });
+        if (route) {
+          if (route.kind !== "return" || !completeSignInReturn(navigate)) {
+            navigate(route.kind === "return" ? "/session" : route.path, { replace: true });
+          }
         } else if (attempts < 10) {
-          // Session persistence should already be done, but retry briefly in
-          // case another consumer is still applying the handoff result.
           setTimeout(check, 500);
+        } else if (settings.authToken?.trim()) {
+          navigate(signedInRoute(settings.activeOrgId), { replace: true });
         }
       };
-      // First check after a short delay for the auth to settle
       setTimeout(check, 500);
     };
     window.addEventListener(denSessionUpdatedEvent, handler);
@@ -152,7 +196,8 @@ function DenSigninGate({ children }: DenSigninGateProps) {
   }, [navigate]);
 
   if (requireSignin && denAuth.status === "checking") {
-    return <ForcedSigninPage developerMode={false} />;
+    if (isOpenworkGatewayRuntime()) return <WebStartupScreen message="Checking sign-in…" />;
+    return <StartupScreen message="Checking your sign-in" />;
   }
 
   if (redirectingPreparedWorkspace) return <Navigate to="/onboarding" replace />;
@@ -164,7 +209,7 @@ function DenSigninGate({ children }: DenSigninGateProps) {
           <div
             role="status"
             aria-live="polite"
-            className="pointer-events-auto flex max-w-xl items-center gap-3 rounded-2xl border border-amber-7/50 bg-popover/95 px-4 py-3 text-popover-foreground shadow-md backdrop-blur-sm"
+            className="pointer-events-auto flex max-w-xl items-center gap-3 rounded-2xl bg-popover/95 px-4 py-3 text-popover-foreground shadow-md backdrop-blur-sm"
           >
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium">{t("den.cloud_unavailable_title")}</p>
@@ -181,17 +226,24 @@ function DenSigninGate({ children }: DenSigninGateProps) {
           </div>
         </div>
       ) : null}
-      {children}
+      <UnassignedDraftContext.Provider value={draftKey}>{children}</UnassignedDraftContext.Provider>
     </>
   );
 }
 
-/**
- * Control actions for cloud auth. Placed inside OpenworkControlProvider so
- * the actions are available on every route (including /welcome and /signin).
- */
 function DenAuthControlActions() {
   const denAuth = useDenAuth();
+  const deviceLoginEnabled = useDeploymentFeature("remoteDesktopDeviceLogin");
+  const deviceLoginEnabledRef = useRef(deviceLoginEnabled);
+  deviceLoginEnabledRef.current = deviceLoginEnabled;
+  const deviceLoginControl = useMemo(() => createDeviceLoginControl({
+    flow: denDeviceLogin,
+    deploymentFeature: () => deviceLoginEnabledRef.current,
+    isConfiguredDestination: isConfiguredDenDeviceDestination,
+  }), []);
+  useEffect(() => {
+    if (deviceLoginEnabled.enabled === false) deviceLoginControl.status();
+  }, [deviceLoginControl, deviceLoginEnabled]);
 
   const exchangeGrantAction = useMemo<OpenworkControlAction>(() => ({
     id: "auth.exchange-grant",
@@ -202,16 +254,20 @@ function DenAuthControlActions() {
     args: [
       { name: "grant", type: "string", required: true, description: "The raw handoff grant string." },
       { name: "baseUrl", type: "string", required: false, description: "Optional Den base URL." },
+      { name: "apiBaseUrl", type: "string", required: false, description: "Optional Den API URL for a separately hosted API." },
     ],
     execute: async (args) => {
-      const { grant, baseUrl: argBaseUrl } = (args ?? {}) as { grant?: string; baseUrl?: string };
+      const value = args && typeof args === "object" ? args : {};
+      const grant = "grant" in value && typeof value.grant === "string" ? value.grant : undefined;
+      const argBaseUrl = "baseUrl" in value && typeof value.baseUrl === "string" ? value.baseUrl : undefined;
+      const apiBaseUrl = "apiBaseUrl" in value && typeof value.apiBaseUrl === "string" ? value.apiBaseUrl : undefined;
       if (!grant?.trim()) return { ok: false, error: "grant is required" };
       const settings = readDenSettings();
       const targetBaseUrl = argBaseUrl?.trim() || settings.baseUrl;
-      const client = createDenClient({ baseUrl: targetBaseUrl });
       const result = await exchangeHandoffAndSignIn(grant.trim(), {
         baseUrl: targetBaseUrl,
-        client,
+        apiBaseUrl,
+        desktopInitiated: false,
         fallbackErrorMessage: "No token returned",
       });
       if (!result.ok) return { ok: false, error: result.error };
@@ -219,6 +275,62 @@ function DenAuthControlActions() {
     },
   }), []);
   useControlAction(exchangeGrantAction);
+
+  const deviceLoginStartAction = useMemo<OpenworkControlAction>(() => ({
+    id: "auth.device-login.start",
+    label: "Start device sign-in",
+    description: "Sign this computer in by approving a code on another computer. Requires this server's device sign-in feature.",
+    sideEffect: "mutation",
+    args: [
+      { name: "baseUrl", type: "string", required: false, description: "Optional Den base URL." },
+      { name: "apiBaseUrl", type: "string", required: false, description: "Optional separately hosted Den API URL." },
+      { name: "force", type: "boolean", required: false, description: "Replace an existing sign-in (equivalent to --force)." },
+      { name: "requestId", type: "string", required: false, description: "Public caller ID to scope later status and cancellation to this attempt." },
+    ],
+    execute: (args) => {
+      const request = readDeviceLoginRequestId(args);
+      if (!request.ok) return request;
+      const value = args && typeof args === "object" ? args : {};
+      return deviceLoginControl.start({
+        requestId: request.requestId,
+        baseUrl: "baseUrl" in value && typeof value.baseUrl === "string" ? value.baseUrl : undefined,
+        apiBaseUrl: "apiBaseUrl" in value && typeof value.apiBaseUrl === "string" ? value.apiBaseUrl : undefined,
+        force: "force" in value && value.force === true,
+      });
+    },
+  }), [deviceLoginControl]);
+  useControlAction(deviceLoginStartAction);
+
+  const deviceLoginStatusAction = useMemo<OpenworkControlAction>(() => ({
+    id: "auth.device-login.status",
+    label: "Get device sign-in status",
+    kind: "query",
+    effects: { data: "read", ui: "none", external: false },
+    sideEffect: "none",
+    args: [
+      { name: "requestId", type: "string", required: false, description: "Public caller ID of the sign-in attempt to inspect." },
+    ],
+    execute: (args) => {
+      const request = readDeviceLoginRequestId(args);
+      return request.ok ? deviceLoginControl.status(request.requestId) : request;
+    },
+  }), [deviceLoginControl]);
+  useControlAction(deviceLoginStatusAction);
+
+  const deviceLoginCancelAction = useMemo<OpenworkControlAction>(() => ({
+    id: "auth.device-login.cancel",
+    label: "Cancel device sign-in",
+    description: "Stop polling and discard this computer's pending sign-in code.",
+    sideEffect: "mutation",
+    args: [
+      { name: "requestId", type: "string", required: false, description: "Public caller ID of the sign-in attempt to cancel." },
+    ],
+    execute: (args) => {
+      const request = readDeviceLoginRequestId(args);
+      return request.ok ? deviceLoginControl.cancel(request.requestId) : request;
+    },
+  }), [deviceLoginControl]);
+  useControlAction(deviceLoginCancelAction);
 
   const authStatusAction = useMemo<OpenworkControlAction>(() => ({
     id: "auth.status",
@@ -271,10 +383,6 @@ function DenAuthControlActions() {
   return null;
 }
 
-/**
- * Control action for eval automation: inject brand theme (logo, icon, accent color)
- * via the dev-only desktop config bridge. Placed inside OpenworkControlProvider.
- */
 function BrandThemeControlActions() {
   const applyAction = useMemo<OpenworkControlAction | null>(() => {
     if (!import.meta.env.DEV) return null;
@@ -312,26 +420,102 @@ function BrandThemeControlActions() {
   }, []);
   useControlAction(relaunchAction);
 
+  const [renderThrow, setRenderThrow] = useState<string | null>(null);
+  const renderThrowAction = useMemo<OpenworkControlAction | null>(() => {
+    if (!import.meta.env.DEV) return null;
+    return {
+      id: "eval.app.render_throw",
+      label: "Throw during render for eval",
+      description: "Dev-only eval hook that throws during React render so the app-level recovery screen can be exercised.",
+      sideEffect: "mutation",
+      requiresArgs: true,
+      args: [{ name: "message", type: "string", required: true, description: "Error message to throw." }],
+      execute: (args) => {
+        if (typeof args !== "object" || args === null || !("message" in args) || typeof args.message !== "string") {
+          return { ok: false, error: "message is required" };
+        }
+        setRenderThrow(args.message);
+        return undefined;
+      },
+    };
+  }, []);
+  useControlAction(renderThrowAction);
+  if (renderThrow) throw new Error(renderThrow);
+
   return null;
 }
 
 let appOpenedCaptured = false;
 
-export function AppRoot() {
-  useDesktopFontZoomBehavior();
+function useOutboundEgressAllowed() {
+  const bootstrap = useSyncExternalStore(
+    subscribeToDenBootstrap,
+    readDenBootstrapSnapshot,
+    readDenBootstrapSnapshot,
+  );
+  return outboundEgressAllowed(readDesktopDistributionInfo(), bootstrap);
+}
 
-  // Module-level dedupe keeps StrictMode double-mounts from double-counting.
+function DesktopSigninPage() {
+  const { updateEnv } = useDesktopUpdater();
+  const updateNotice = updateEnv?.pending ? t("settings.updates_policy_pending")
+    : updateEnv?.managed && updateEnv.policySource === "den" ? t("settings.updates_managed_by_it") : null;
+  return <ForcedSigninPage developerMode={false} updateNotice={updateNotice} />;
+}
+
+export function AppRoot() {
+  const location = useLocation();
+  const cloud = cloudChatWebLocation(location);
+  if (cloud && location.pathname !== cloud.pathname) return <Navigate to={cloud} replace />;
+  const runtime: AppRuntime = cloud || organizationRuntime(location, isDesktopRuntime()) ? "durable" : "workspace";
+  return <AppProviders runtime={runtime}><AppViewport runtime={runtime} /></AppProviders>;
+}
+
+function AppViewport({ runtime }: { runtime: AppRuntime }) {
+  useDesktopFontZoomBehavior();
+  useVisualViewportInset();
+  const location = useLocation();
+  if (runtime === "durable") return <AppControls>
+    {organizationPath(location.pathname)
+      ? <DenSigninGate><OpenWorkWebAccessGate><OrganizationSurface durable /></OpenWorkWebAccessGate></DenSigninGate>
+      : <OrganizationSurface durable><CloudChatWeb /></OrganizationSurface>}
+  </AppControls>;
+  return <WorkspaceAppRoot />;
+}
+
+function AppControls({ children, workspace = false }: { children: ReactNode; workspace?: boolean }) {
+  return (
+    <OpenworkControlProvider>
+      <OpenworkRouteControlActions />
+      {workspace ? <ChatDeepLinkListener /> : null}
+      {workspace ? <OpenworkContextPublisher /> : null}
+      <DenAuthControlActions />
+      {workspace ? <BrandThemeControlActions /> : null}
+      <EnterpriseActivationGate>{children}</EnterpriseActivationGate>
+    </OpenworkControlProvider>
+  );
+}
+
+function DesktopStartRoute() {
+  const location = useLocation();
+  const startup = isDesktopRuntime() && location.key === "default" && !location.search && !location.hash;
+  return <Navigate to="/session" replace state={startup ? { desktopStartup: true } : undefined} />;
+}
+
+function WorkspaceAppRoot() {
+  const egressAllowed = useOutboundEgressAllowed();
+  useMemberActivitySync(egressAllowed);
+  useEngineRouting(egressAllowed);
+
   useEffect(() => {
-    if (appOpenedCaptured) return;
+    if (!egressAllowed || appOpenedCaptured) return;
     appOpenedCaptured = true;
     initAnalytics();
     captureAnalyticsEvent("app_opened", {});
-  }, []);
+  }, [egressAllowed]);
 
-  // Fetch what the organization shares with this member up front. Settings
-  // mounts cold every time the extensions panel opens, so without this the
-  // readiness groups wait on a Den round-trip the app could have done already.
   useEffect(() => {
+    if (!egressAllowed) return;
     prefetchCloudInventory();
     const handleSessionChanged = () => {
       clearCloudInventoryCache();
@@ -339,27 +523,24 @@ export function AppRoot() {
     };
     window.addEventListener(denSettingsChangedEvent, handleSessionChanged);
     return () => window.removeEventListener(denSettingsChangedEvent, handleSessionChanged);
-  }, []);
+  }, [egressAllowed]);
 
   return (
     <>
       <DevProfiler id="AppRoot">
-        <ShellConfigProvider>
+        <DesktopUpdaterProvider>
         <AppMenuProvider>
-        <OpenworkControlProvider>
-          <OpenworkRouteControlActions />
-          <OpenworkContextPublisher />
-          <DenAuthControlActions />
-          <BrandThemeControlActions />
-          <CloudWorkspaceStatusProvider>
-          <EnterpriseActivationGate>
-          <DenSigninGate>
-            <Routes>
+          <AppControls workspace>
+            <DenSigninGate>
+              <OpenWorkWebAccessGate>
+                <OrganizationSurface>
+                <CloudWorkspaceStatusProvider>
+                  <Routes>
               <Route
                 path="/signin"
                 element={
                   <DevProfiler id="SigninRoute">
-                    <ForcedSigninPage developerMode={false} />
+                    <DesktopSigninPage />
                   </DevProfiler>
                 }
               />
@@ -375,7 +556,7 @@ export function AppRoot() {
                 path="/welcome"
                 element={
                   <DevProfiler id="WelcomeRoute">
-                    <WelcomeRoute />
+                    {isDesktopRuntime() ? <Navigate to="/session" replace /> : <WelcomeRoute />}
                   </DevProfiler>
                 }
               />
@@ -413,6 +594,26 @@ export function AppRoot() {
                 }
               />
               <Route
+                path="/automations"
+                element={
+                  <DevProfiler id="AutomationsRoute">
+                    <SessionRoute />
+                  </DevProfiler>
+                }
+              />
+              <Route path="/activity" element={<DevProfiler id="ActivityRoute"><SessionRoute /></DevProfiler>} />
+              <Route path="/apps" element={<DevProfiler id="AppsRoute"><SessionRoute /></DevProfiler>} />
+              <Route path="/dashboard/apps/:appId" element={<DevProfiler id="DashboardAppRoute"><SessionRoute /></DevProfiler>} />
+              <Route path="/apps/:appId" element={<DevProfiler id="AppPreviewRoute"><SessionRoute /></DevProfiler>} />
+              <Route
+                path="/dashboard"
+                element={
+                  <DevProfiler id="DashboardRoute">
+                    <SessionRoute />
+                  </DevProfiler>
+                }
+              />
+              <Route
                 path="/workspace/:workspaceId/extensions/*"
                 element={
                   <DevProfiler id="SessionRoute">
@@ -444,30 +645,25 @@ export function AppRoot() {
                   </DevProfiler>
                 }
               />
-              {/* Default + fallback: land on the session view. Users open
-                  settings deliberately via the sidebar or command palette. */}
-              <Route path="/" element={<Navigate to="/session" replace />} />
+              <Route path="/" element={<DesktopStartRoute />} />
               <Route path="*" element={<Navigate to="/session" replace />} />
-            </Routes>
-          </DenSigninGate>
-          <LoadingOverlay />
-          </EnterpriseActivationGate>
-          <CloudWorkspaceOverlay />
-          </CloudWorkspaceStatusProvider>
-        </OpenworkControlProvider>
+                  </Routes>
+                  <LoadingOverlay />
+                  <CloudWorkspaceOverlay />
+                  <EngineSwitchOverlay />
+                  <MemberApiKeyDialog />
+                </CloudWorkspaceStatusProvider>
+                </OrganizationSurface>
+              </OpenWorkWebAccessGate>
+            </DenSigninGate>
+          </AppControls>
         </AppMenuProvider>
-        </ShellConfigProvider>
+        </DesktopUpdaterProvider>
       </DevProfiler>
-      {/*
-        DevProfilerOverlay sits OUTSIDE the AppRoot <Profiler> zone on
-        purpose. The overlay re-renders on every emit() to refresh its
-        table, and any commit inside a <Profiler> is recorded as a
-        commit on that zone. Mounting the overlay inside AppRoot would
-        inflate AppRoot's commit count by hundreds of overlay
-        self-renders for every real user-visible commit, masking the
-        true app-level signal.
-      */}
       <NewProvidersListener />
+      <AutomationFailureNotifier />
+      <NotifyDesktopWatcher />
+      <LowStorageNotifier />
       <DevProfilerOverlay />
       <ReactRenderWatchdogOverlay />
     </>

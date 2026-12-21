@@ -21,7 +21,14 @@ export type RuntimeNodeSqliteDatabase = {
 
 export type RuntimeSqliteDatabase = RuntimeBunSqliteDatabase | RuntimeNodeSqliteDatabase;
 
-export function runtimeDbPath(config: ServerConfig): string {
+export const NODE_SQLITE_SPECIFIER = "node:sqlite";
+const RUNTIME_SQLITE_BUSY_TIMEOUT_MS = 250;
+
+export function importNodeSqlite(): Promise<typeof import("node:sqlite")> {
+  return import(NODE_SQLITE_SPECIFIER);
+}
+
+export function runtimeDbPath(config: Pick<ServerConfig, "configPath">): string {
   const override = process.env.OPENWORK_RUNTIME_DB?.trim();
   if (override) return resolve(override);
   const configPath = config.configPath?.trim();
@@ -29,8 +36,7 @@ export function runtimeDbPath(config: ServerConfig): string {
   return join(configDir, "runtime.sqlite");
 }
 
-/** Directory holding runtime state (the SQLite DB and derived files). */
-export function runtimeStorageDir(config: ServerConfig): string {
+export function runtimeStorageDir(config: Pick<ServerConfig, "configPath">): string {
   return dirname(runtimeDbPath(config));
 }
 
@@ -40,6 +46,7 @@ export async function openRuntimeSqliteDatabase(path: string): Promise<RuntimeSq
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
     const sqlite = new Database(path, { create: true });
+    sqlite.exec(`PRAGMA busy_timeout = ${RUNTIME_SQLITE_BUSY_TIMEOUT_MS}`);
     return {
       kind: "bun",
       sqlite,
@@ -48,8 +55,9 @@ export async function openRuntimeSqliteDatabase(path: string): Promise<RuntimeSq
     };
   }
 
-  const { DatabaseSync } = await import("node:sqlite");
+  const { DatabaseSync } = await importNodeSqlite();
   const sqlite = new DatabaseSync(path);
+  sqlite.exec(`PRAGMA busy_timeout = ${RUNTIME_SQLITE_BUSY_TIMEOUT_MS}`);
   return {
     kind: "node",
     sqlite,

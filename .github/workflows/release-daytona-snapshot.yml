@@ -34,13 +34,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  # Reusable workflows inherit the caller's github.workflow. A recovery caller
+  # already holds Release App-<tag>; use our own namespace to avoid deadlocking
+  # against the parent while still serializing snapshot builds for the same tag.
+  group: release-daytona-snapshot-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   publish-daytona-snapshot:
     name: Build and Push Daytona Snapshot
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    # Render deploy secrets belong to this environment; no deployment is recorded.
+    environment:
+      name: den-production
+      deployment: false
     outputs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       snapshot_name: ${{ steps.resolve.outputs.snapshot_name }}
@@ -98,51 +105,31 @@ jobs:
           echo "Verified tag: ${RELEASE_TAG}"
 
       - name: Checkout release source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           ref: refs/tags/${{ steps.resolve.outputs.release_tag }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Install Daytona CLI
+        # Pinned and checksum-verified because the CLI runs with DAYTONA_API_KEY.
+        # Bump the version and SHA together (Warden MZE-XC3).
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          DAYTONA_CLI_VERSION: v0.190.0
+          DAYTONA_CLI_SHA256: 1d3591a1ea61d801696110e1b5f3381f223a56a623a882940d0d85742862fd44
         run: |
           set -euo pipefail
 
-          case "$(uname -s)" in
-            Linux) platform="linux" ;;
-            Darwin) platform="darwin" ;;
-            *)
-              echo "Unsupported OS: $(uname -s)" >&2
-              exit 1
-              ;;
-          esac
-
-          case "$(uname -m)" in
-            x86_64|amd64) arch="amd64" ;;
-            aarch64|arm64) arch="arm64" ;;
-            *)
-              echo "Unsupported architecture: $(uname -m)" >&2
-              exit 1
-              ;;
-          esac
-
-          asset_name="daytona-${platform}-${arch}"
-          install_dir="$HOME/.local/bin"
-          mkdir -p "$install_dir"
-
-          release_json="$(gh api repos/daytonaio/daytona/releases/latest)"
-          asset_url="$(python3 -c 'import json, sys; data = json.load(sys.stdin); name = sys.argv[1]; print(next(asset["browser_download_url"] for asset in data["assets"] if asset["name"] == name))' "$asset_name" <<<"$release_json")"
-
-          curl -fL "$asset_url" -o "$install_dir/daytona"
-          chmod +x "$install_dir/daytona"
-
-          echo "$install_dir" >> "$GITHUB_PATH"
-          export PATH="$install_dir:$PATH"
+          mkdir -p "$HOME/.local/bin"
+          curl -fL "https://github.com/daytonaio/daytona/releases/download/${DAYTONA_CLI_VERSION}/daytona-linux-amd64" \
+            -o "$HOME/.local/bin/daytona"
+          printf '%s  %s\n' "$DAYTONA_CLI_SHA256" "$HOME/.local/bin/daytona" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/daytona"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
 
           daytona version
 
@@ -170,9 +157,16 @@ jobs:
           echo "Publishing Daytona snapshot: ${DAYTONA_SNAPSHOT_NAME}"
           ./scripts/create-daytona-openwork-snapshot.sh "${DAYTONA_SNAPSHOT_NAME}"
 
+      - name: Note skipped release pin
+        if: vars.DAYTONA_PIN_CHANNEL == 'dev'
+        shell: bash
+        run: |
+          echo "::notice::web engine channel is 'dev'; release snapshot pin skipped (set DAYTONA_PIN_CHANNEL=release to restore release pinning)"
+          echo "Skipped release snapshot pin: web engine channel is \`dev\`. Set \`DAYTONA_PIN_CHANNEL=release\` to restore release pinning." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout snapshot pin automation
-        if: steps.publish.outcome == 'success' && vars.DAYTONA_CLOUD_ENV_GROUP_ID != ''
-        uses: actions/checkout@v6
+        if: steps.publish.outcome == 'success' && vars.DAYTONA_CLOUD_ENV_GROUP_ID != '' && vars.DAYTONA_PIN_CHANNEL != 'dev'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
           path: .snapshot-pin-automation
@@ -181,7 +175,7 @@ jobs:
 
       - name: Update production snapshot pin
         id: pin
-        if: steps.publish.outcome == 'success'
+        if: steps.publish.outcome == 'success' && vars.DAYTONA_PIN_CHANNEL != 'dev'
         shell: bash
         env:
           DAYTONA_CLOUD_ENV_GROUP_ID: ${{ vars.DAYTONA_CLOUD_ENV_GROUP_ID }}
@@ -213,13 +207,20 @@ jobs:
             echo
             echo "$result"
           } >> "$GITHUB_STEP_SUMMARY"
+          changed=false
+          case "$result" in
+            updated:*) changed=true ;;
+          esac
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
       - name: Redeploy den-api so the new pin takes effect
         # Render does not redeploy services when an env group value changes, so
         # den-api keeps serving the previous DAYTONA_SNAPSHOT until it redeploys.
         # Without this the pin moves but `latestVersion` stays stale and no
         # sandbox ever recycles - observed for real on v0.18.11.
-        if: steps.pin.outcome == 'success'
+        # Gated on the pin actually moving, so unchanged re-runs and the
+        # nightly backstop no longer redeploy production for a no-op.
+        if: steps.pin.outcome == 'success' && steps.pin.outputs.changed == 'true' && vars.DAYTONA_PIN_CHANNEL != 'dev'
         shell: bash
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
@@ -232,11 +233,36 @@ jobs:
             exit 0
           fi
 
+          # Wait for any in-progress deploy so we do not cancel a running
+          # production-deploy or roll back past a commit that is about to go live.
+          active=""
+          for _ in $(seq 1 60); do
+            active="$(curl -sf "https://api.render.com/v1/services/${RENDER_DEN_SERVICE_ID}/deploys?limit=20" \
+              -H "Authorization: Bearer $RENDER_API_KEY" \
+              | jq -r '[.[] | (.deploy // .) | select(.status == "created" or .status == "queued" or .status == "build_in_progress" or .status == "update_in_progress" or .status == "pre_deploy_in_progress")][0] | if . then "\(.id) (\(.status))" else empty end')"
+            [ -z "$active" ] && break
+            echo "Waiting for active Render deploy $active to finish..."
+            sleep 10
+          done
+          if [ -n "$active" ]; then
+            echo "::warning::Active Render deploy $active did not finish within 10 minutes; skipping redeploy so it is not canceled. The pin will take effect on the next den-api deploy."
+            exit 0
+          fi
+
+          # Redeploy the commit Den API runs now. An empty body would deploy
+          # the dev head, which production-deploy.yml may not have released.
+          live="$(curl -sf "https://api.render.com/v1/services/${RENDER_DEN_SERVICE_ID}/deploys?limit=20" \
+            -H "Authorization: Bearer $RENDER_API_KEY" \
+            | jq -r '[.[] | (.deploy // .) | select(.status == "live")][0].commit.id // empty')"
+          if [ -z "$live" ]; then
+            echo "::warning::No live den-api deploy found; skipping redeploy. The pin will take effect on the next den-api deploy."
+            exit 0
+          fi
           response="$(curl -s -w '\n%{http_code}' -X POST \
             "https://api.render.com/v1/services/${RENDER_DEN_SERVICE_ID}/deploys" \
             -H "Authorization: Bearer $RENDER_API_KEY" \
             -H "Content-Type: application/json" \
-            -d '{}')"
+            -d "$(jq -n --arg commit "$live" '{commitId: $commit}')")"
           code="$(printf '%s' "$response" | tail -1)"
           body="$(printf '%s' "$response" | sed '$d')"
           if [ "$code" -ge 400 ]; then
@@ -247,4 +273,66 @@ jobs:
           {
             echo
             echo "Triggered a den-api deploy so the new pin takes effect."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Tagged release snapshots accumulate forever without this: nothing else
+      # deletes them and the dev pruner is scoped to `<base>-dev-*` names only.
+      # Keep the just-published snapshot, the current production pin, the 20
+      # newest releases, in-flight builds, and anything an active sandbox still
+      # references. Checked out at the workflow SHA (not the release tag) so
+      # older tags without release-channel support still get pruned.
+      - name: Checkout snapshot prune automation
+        if: steps.publish.outcome == 'success'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          path: .snapshot-prune-automation
+          sparse-checkout: |
+            scripts/prune-daytona-dev-snapshots.mjs
+            scripts/update-daytona-snapshot-pin.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Prune old release snapshots
+        if: steps.publish.outcome == 'success'
+        shell: bash
+        env:
+          DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
+          DAYTONA_API_URL: ${{ vars.DAYTONA_API_URL }}
+          DAYTONA_CLOUD_ENV_GROUP_ID: ${{ vars.DAYTONA_CLOUD_ENV_GROUP_ID }}
+          DAYTONA_PIN_CHANNEL: ${{ vars.DAYTONA_PIN_CHANNEL }}
+          DAYTONA_SNAPSHOT_NAME_BASE: ${{ vars.DAYTONA_SNAPSHOT_NAME_BASE }}
+          DAYTONA_SNAPSHOT_NAME: ${{ steps.resolve.outputs.snapshot_name }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          keep_args=(--keep "$DAYTONA_SNAPSHOT_NAME")
+          current_pin=""
+          if [ -n "${DAYTONA_CLOUD_ENV_GROUP_ID:-}" ] && [ -n "${RENDER_API_KEY:-}" ]; then
+            current_pin="$(node .snapshot-prune-automation/scripts/update-daytona-snapshot-pin.mjs \
+              --env-group-id "$DAYTONA_CLOUD_ENV_GROUP_ID" --read || true)"
+          fi
+          if [ -n "$current_pin" ]; then
+            keep_args+=(--keep "$current_pin")
+          elif [ "${DAYTONA_PIN_CHANNEL:-}" != "dev" ]; then
+            # The production pin may be a release snapshot on this channel;
+            # never prune blind to it.
+            echo "::warning::release snapshot prune skipped: current production pin unknown while the engine channel pins releases"
+            echo "release snapshot prune skipped: current production pin unknown" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          result="$(node .snapshot-prune-automation/scripts/prune-daytona-dev-snapshots.mjs \
+            ${DAYTONA_API_URL:+--api-url "$DAYTONA_API_URL"} \
+            --channel release \
+            --name-base "${DAYTONA_SNAPSHOT_NAME_BASE:-openwork}" \
+            "${keep_args[@]}" \
+            --keep-count 20)"
+          echo "$result"
+          {
+            echo "### Daytona release snapshot prune"
+            echo
+            echo '```'
+            echo "$result"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

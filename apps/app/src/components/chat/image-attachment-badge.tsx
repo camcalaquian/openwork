@@ -1,11 +1,7 @@
 import * as React from "react"
 import { X } from "lucide-react"
 
-import {
-  Dialog,
-  DialogContent,
-  DialogTitle,
-} from "@/components/ui/dialog"
+import { ImageLightbox } from "@/components/chat/image-lightbox"
 import { cn } from "@/lib/utils"
 
 type ImageAttachmentBadgeProps = {
@@ -13,6 +9,8 @@ type ImageAttachmentBadgeProps = {
   alt: string
   onRemove?: () => void
   className?: string
+  actions?: React.ReactNode
+  previewActions?: Pick<React.ComponentProps<"button">, "onContextMenu" | "onKeyDown">
 }
 
 export function ImageAttachmentBadge({
@@ -20,17 +18,20 @@ export function ImageAttachmentBadge({
   alt,
   onRemove,
   className,
+  actions,
+  previewActions,
 }: ImageAttachmentBadgeProps) {
   const [open, setOpen] = React.useState(false)
 
   return (
-    <div className={cn("relative inline-flex shrink-0", className)}>
+    <div className={cn("relative inline-flex shrink-0", actions && "group/attachment", className)}>
       <button
         type="button"
         className="h-10 w-10 overflow-hidden rounded-xl border border-border/70 bg-background/50 transition-opacity hover:opacity-90"
         onClick={() => setOpen(true)}
         aria-label={`Expand ${alt}`}
         title={alt}
+        {...previewActions}
       >
         <img
           src={src}
@@ -54,16 +55,8 @@ export function ImageAttachmentBadge({
           <X className="size-3" />
         </button>
       ) : null}
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[90vh] w-auto max-w-[min(90vw,56rem)] overflow-hidden border-none bg-transparent p-0 shadow-none sm:max-w-[min(90vw,56rem)]">
-          <DialogTitle className="sr-only">{alt}</DialogTitle>
-          <img
-            src={src}
-            alt={alt}
-            className="max-h-[85vh] w-auto max-w-full rounded-xl object-contain"
-          />
-        </DialogContent>
-      </Dialog>
+      {actions}
+      <ImageLightbox src={src} alt={alt} open={open} onOpenChange={setOpen} />
     </div>
   )
 }

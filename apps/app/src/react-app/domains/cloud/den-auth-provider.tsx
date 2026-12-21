@@ -1,8 +1,7 @@
 /** @jsxImportSource react */
 import {
-  createContext,
   useCallback,
-  use,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -10,8 +9,10 @@ import {
   type ReactNode,
 } from "react";
 
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   clearDenSession,
+  isDenSessionSnapshotCurrent,
   createDenClient,
   ensureDenActiveOrganization,
   denOriginComparisonKey,
@@ -21,10 +22,20 @@ import {
   resolveDenBaseUrls,
   setDenBootstrapConfig,
   type DenBootstrapConfig,
+  type DenOrgSummary,
   type DenUser,
 } from "../../../app/lib/den";
 import { exchangeHandoffAndSignIn } from "../../../app/lib/den-handoff";
-import { readDesktopDistributionInfo } from "../../../app/lib/desktop";
+import { enterpriseActivationRequired } from "../../../app/lib/enterprise-activation";
+import { connectionDiagnosticHistory, type ConnectionDiagnosticReason, type ConnectionDiagnosticSource } from "../../../app/lib/connection-diagnostic-history";
+import { readOrgSelectionPending } from "../../../app/lib/den-sign-in-intent";
+import {
+  classifyStartupError,
+  failStartup,
+  markStartupStep,
+  noteStartupDenSession,
+} from "../../../app/lib/startup-diagnostics";
+import { desktopBridge, readDesktopDistributionInfo } from "../../../app/lib/desktop";
 import {
   denSessionUpdatedEvent,
   denSettingsChangedEvent,
@@ -34,6 +45,7 @@ import {
   drainPendingDeepLinks,
 } from "../../../app/lib/deep-link-bridge";
 import { parseDenAuthDeepLink } from "../../../app/lib/openwork-links";
+import { explainSignOutAfterDisconnect } from "../devices/disconnected-sign-out";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,15 +57,50 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { t } from "@/i18n";
+import { DenAuthContext, publishVerifiedDenIdentity, type DenAuthStatus, type DenAuthStore } from "@/react-app/kernel/den-auth-context";
 
-export type DenAuthStatus =
-  | "checking"
-  | "signed_in"
-  | "unavailable"
-  | "signed_out";
+export { useDenAuth, type DenAuthStatus, type DenAuthStore } from "@/react-app/kernel/den-auth-context";
+
+const authDiagnosticReasons: Record<DenAuthStatus, ConnectionDiagnosticReason> = {
+  checking: "den_auth_checking",
+  signed_in: "den_auth_signed_in",
+  unavailable: "den_auth_unavailable",
+  signed_out: "den_auth_signed_out",
+};
 
 export const DEN_AUTH_SIGNAL_RETRY_COOLDOWN_MS = 5_000;
 export const DEN_AUTH_UNAVAILABLE_RETRY_INTERVAL_MS = 30_000;
+export const DEN_AUTH_ORG_REPAIR_INTERVAL_MS = 30_000;
+const DEN_ORG_RESOLUTION_RETRY_DELAYS_MS = [0, 200, 600];
+
+export async function resolveDenActiveOrganizationWithRetry(
+  resolve: () => Promise<DenOrgSummary | null>,
+  wait: (delayMs: number) => Promise<void> = (delayMs) =>
+    new Promise((resolveWait) => window.setTimeout(resolveWait, delayMs)),
+) {
+  const diagnostics = connectionDiagnosticHistory.createSource();
+  try {
+    for (const delayMs of DEN_ORG_RESOLUTION_RETRY_DELAYS_MS) {
+      if (delayMs > 0) await wait(delayMs);
+      diagnostics.attempt("den_org_retry");
+
+      try {
+        const organization = await resolve();
+        if (organization) {
+          diagnostics.recovered("den_org_recovered");
+          return organization;
+        }
+      } catch {
+      }
+      diagnostics.failed();
+      diagnostics.record("den_org_unresolved", "failure");
+    }
+
+    return null;
+  } finally {
+    diagnostics.dispose();
+  }
+}
 
 export function resolveDenAuthFailureStatus(
   error: unknown,
@@ -63,6 +110,14 @@ export function resolveDenAuthFailureStatus(
 
 export function hasRetainedDenSession(status: DenAuthStatus): boolean {
   return status === "signed_in" || status === "unavailable";
+}
+
+export function isDenSessionRestoring(input: {
+  status: DenAuthStatus;
+  hasUser: boolean;
+}): boolean {
+  if (input.status === "checking") return true;
+  return hasRetainedDenSession(input.status) && !input.hasUser;
 }
 
 export function shouldRetryDenAuthOnSignal(input: {
@@ -75,16 +130,6 @@ export function shouldRetryDenAuthOnSignal(input: {
   if (input.lastAttemptAt === null || input.now < input.lastAttemptAt) return true;
   return input.now - input.lastAttemptAt >= DEN_AUTH_SIGNAL_RETRY_COOLDOWN_MS;
 }
-
-export type DenAuthStore = {
-  status: DenAuthStatus;
-  user: DenUser | null;
-  error: string | null;
-  isSignedIn: boolean;
-  refresh: () => Promise<void>;
-};
-
-const DenAuthContext = createContext<DenAuthStore | undefined>(undefined);
 
 type DenAuthProviderProps = {
   children: ReactNode;
@@ -119,38 +164,33 @@ function pendingServerSwitchForDeepLink(input: {
   isEnterpriseActivation: boolean;
 }): PendingServerSwitch | null {
   const bootstrap = readDenBootstrapConfig();
-  // An enterprise activation permanently binds the installation to the issuing
-  // Den, so confirm a control-plane change even when no bootstrap file
-  // provisioned one. Otherwise any openwork://den-auth link can repoint the
-  // control plane and activate the app in a single unattended step.
   if (bootstrap.source !== "file" && !input.isEnterpriseActivation) return null;
 
-  const currentApiBaseUrl = resolveDenBaseUrls(bootstrap).apiBaseUrl;
-  const newApiBaseUrl = resolveDenBaseUrls(input.denBaseUrl).apiBaseUrl;
-  const currentOrigin = denOriginComparisonKey(currentApiBaseUrl);
-  const newOrigin = denOriginComparisonKey(newApiBaseUrl);
+  const currentWebBaseUrl = resolveDenBaseUrls(bootstrap).baseUrl;
+  const newWebBaseUrl = resolveDenBaseUrls(input.denBaseUrl).baseUrl;
+  const currentOrigin = denOriginComparisonKey(currentWebBaseUrl);
+  const newOrigin = denOriginComparisonKey(newWebBaseUrl);
   if (!currentOrigin || !newOrigin || currentOrigin === newOrigin) return null;
 
   return {
     grant: input.grant,
     denBaseUrl: input.denBaseUrl,
     isEnterpriseActivation: input.isEnterpriseActivation,
-    currentHost: hostLabel(currentApiBaseUrl),
-    newHost: hostLabel(newApiBaseUrl),
+    currentHost: hostLabel(currentWebBaseUrl),
+    newHost: hostLabel(newWebBaseUrl),
   };
 }
 
-/**
- * React port of the Solid `DenAuthProvider` (`apps/app/src/app/cloud/den-auth-provider.tsx`
- * on dev). Drives the Den auth status signal the forced-signin gate and
- * desktop-config reader rely on, and syncs Better-Auth's active organization
- * on every refresh so subsequent requests resolve against the right org.
- */
 export function DenAuthProvider({ children }: DenAuthProviderProps) {
+  const queryClient = useContext(QueryClientContext);
   const [status, setStatus] = useState<DenAuthStatus>("checking");
   const [user, setUser] = useState<DenUser | null>(null);
+  const [verifiedIdentity, setVerifiedIdentity] = useState<{
+    principalId: string;
+    organizationId: string;
+  } | null>(null);
+  const verifiedCredentialRef = useRef<{ token: string; organizationId: string; baseUrl: string; apiBaseUrl?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Monotonic token so stale async refreshes can't clobber a newer result.
   const refreshTokenRef = useRef(0);
   const statusRef = useRef<DenAuthStatus>("checking");
   const lastSignalRetryAtRef = useRef<number | null>(null);
@@ -158,31 +198,69 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
   const handledGrantsRef = useRef<Set<string>>(new Set());
   const [pendingServerSwitch, setPendingServerSwitch] = useState<PendingServerSwitch | null>(null);
 
+  const diagnosticsRef = useRef<ConnectionDiagnosticSource | null>(null);
+
+  const updateVerifiedIdentity = useCallback((next: { principalId: string; organizationId: string } | null) => {
+    setVerifiedIdentity(next);
+    publishVerifiedDenIdentity(next);
+  }, []);
+
   const updateStatus = useCallback((nextStatus: DenAuthStatus) => {
+    diagnosticsRef.current?.transition(authDiagnosticReasons[nextStatus]);
     statusRef.current = nextStatus;
     setStatus(nextStatus);
+  }, []);
+
+  const syncDesktopSentrySession = useCallback((nextUser: DenUser | null) => {
+    if (typeof window === "undefined" || !window.__OPENWORK_ELECTRON__) return;
+    const settings = readDenSettings();
+    const userId = nextUser?.id?.trim() ?? "";
+    const orgId = settings.activeOrgId?.trim() ?? "";
+    if (!settings.authToken?.trim() || !userId || !orgId) return;
+    void desktopBridge.desktopSentrySetSession({ userId, orgId }).catch(() => undefined);
+  }, []);
+
+  const clearDesktopSentrySession = useCallback(() => {
+    if (typeof window === "undefined" || !window.__OPENWORK_ELECTRON__) return;
+    void desktopBridge.desktopSentryClearSession().catch(() => undefined);
   }, []);
 
   const refresh = useCallback(async () => {
     const currentRun = ++refreshTokenRef.current;
     const settings = readDenSettings();
     const token = settings.authToken?.trim() ?? "";
+    const organizationId = settings.activeOrgId?.trim() ?? "";
+    const verifiedCredential = verifiedCredentialRef.current;
+
+    if (
+      !verifiedCredential
+      || verifiedCredential.token !== token
+      || verifiedCredential.baseUrl !== settings.baseUrl
+      || verifiedCredential.apiBaseUrl !== settings.apiBaseUrl
+      || verifiedCredential.organizationId !== organizationId
+    ) {
+      verifiedCredentialRef.current = null;
+      updateVerifiedIdentity(null);
+    }
 
     if (!token) {
+      noteStartupDenSession(null);
       setUser(null);
+      updateVerifiedIdentity(null);
       setError(null);
       lastSignalRetryAtRef.current = null;
       updateStatus("signed_out");
+      clearDesktopSentrySession();
       return;
     }
 
-    // Keep a usable session visible during background checks. Only the first
-    // check (or a refresh from a confirmed signed-out state) should gate the
-    // app while the request is in flight.
     if (statusRef.current === "signed_out") {
       updateStatus("checking");
     }
 
+    noteStartupDenSession({ baseUrl: settings.baseUrl, organizationId: organizationId || null });
+    const diagnostics = diagnosticsRef.current;
+    diagnostics?.attempt("den_session_retry");
     try {
       const nextUser = await createDenClient({
         baseUrl: settings.baseUrl,
@@ -191,25 +269,52 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
 
       if (currentRun !== refreshTokenRef.current) return;
 
-      await ensureDenActiveOrganization({
-        forceServerSync:
-          !settings.activeOrgId?.trim() || !settings.activeOrgSlug?.trim(),
-      }).catch(() => null);
-
-      if (currentRun !== refreshTokenRef.current) return;
-
+      const confirmedSettings = readDenSettings();
+      const confirmedToken = confirmedSettings.authToken?.trim() ?? "";
+      const confirmedOrganizationId = confirmedSettings.activeOrgId?.trim() ?? "";
+      const principalId = nextUser.id.trim();
+      if (confirmedToken === token && principalId && confirmedOrganizationId
+        && settings.baseUrl === confirmedSettings.baseUrl && settings.apiBaseUrl === confirmedSettings.apiBaseUrl) {
+        verifiedCredentialRef.current = { token, organizationId: confirmedOrganizationId, baseUrl: settings.baseUrl, apiBaseUrl: settings.apiBaseUrl };
+        updateVerifiedIdentity({ principalId, organizationId: confirmedOrganizationId });
+      } else {
+        verifiedCredentialRef.current = null;
+        updateVerifiedIdentity(null);
+      }
       setUser(nextUser);
       setError(null);
       lastSignalRetryAtRef.current = null;
+      diagnostics?.recovered("den_session_recovered");
       updateStatus("signed_in");
+      markStartupStep("signed_in", { organizationId: confirmedOrganizationId || null });
+      syncDesktopSentrySession(nextUser);
+
+      if (!readOrgSelectionPending().pending) {
+        await resolveDenActiveOrganizationWithRetry(() => {
+          if (currentRun !== refreshTokenRef.current || readOrgSelectionPending().pending) {
+            return Promise.resolve(null);
+          }
+          return ensureDenActiveOrganization({
+            forceServerSync:
+              !settings.activeOrgId?.trim() || !settings.activeOrgSlug?.trim(),
+            verifiedSession: { userId: nextUser.id, token, baseUrl: settings.baseUrl },
+          });
+        });
+      }
     } catch (nextError) {
       if (currentRun !== refreshTokenRef.current) return;
 
+      diagnostics?.failed();
+      failStartup("signed_in", classifyStartupError(nextError));
       const failureStatus = resolveDenAuthFailureStatus(nextError);
       if (failureStatus === "signed_out") {
+        explainSignOutAfterDisconnect();
         clearDenSession();
         setUser(null);
+        verifiedCredentialRef.current = null;
+        updateVerifiedIdentity(null);
         lastSignalRetryAtRef.current = null;
+        clearDesktopSentrySession();
       }
 
       setError(
@@ -219,22 +324,61 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
       );
       updateStatus(failureStatus);
     }
-  }, [updateStatus]);
+  }, [clearDesktopSentrySession, syncDesktopSentrySession, updateStatus]);
 
   useEffect(() => {
+    const resetDiagnostics = () => {
+      diagnosticsRef.current?.dispose();
+      diagnosticsRef.current = connectionDiagnosticHistory.createSource();
+      diagnosticsRef.current.transition(authDiagnosticReasons[statusRef.current]);
+    };
+    resetDiagnostics();
     void refresh();
 
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined") return () => diagnosticsRef.current?.dispose();
 
+    let observed = readDenSettings();
     const handleSessionUpdated = () => {
+      observed = readDenSettings();
+      resetDiagnostics();
       void refresh();
     };
 
-    window.addEventListener(denSessionUpdatedEvent, handleSessionUpdated);
-    return () => {
-      window.removeEventListener(denSessionUpdatedEvent, handleSessionUpdated);
+    const checkSharedSession = () => {
+      if (isDenSessionSnapshotCurrent(observed)) return;
+      updateStatus("checking");
+      setUser(null);
+      updateVerifiedIdentity(null);
+      queryClient?.removeQueries({ queryKey: ["den"] });
+      handleSessionUpdated();
     };
-  }, [refresh]);
+    window.addEventListener("storage", checkSharedSession, true);
+    window.addEventListener("focus", checkSharedSession);
+    window.addEventListener(denSessionUpdatedEvent, handleSessionUpdated);
+    window.addEventListener(denSettingsChangedEvent, handleSessionUpdated);
+    return () => {
+      window.removeEventListener("storage", checkSharedSession, true);
+      window.removeEventListener("focus", checkSharedSession);
+      window.removeEventListener(denSessionUpdatedEvent, handleSessionUpdated);
+      window.removeEventListener(denSettingsChangedEvent, handleSessionUpdated);
+      diagnosticsRef.current?.dispose();
+      diagnosticsRef.current = null;
+    };
+  }, [queryClient, refresh, updateStatus, updateVerifiedIdentity]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!window.__OPENWORK_ELECTRON__) return;
+
+    if (status === "signed_out") return clearDesktopSentrySession();
+
+    const settings = readDenSettings();
+    const userId = user?.id?.trim() ?? "";
+    const orgId = settings.activeOrgId?.trim() ?? "";
+    if (!hasRetainedDenSession(status) || !userId || !orgId || !settings.authToken?.trim()) return;
+
+    syncDesktopSentrySession(user);
+  }, [clearDesktopSentrySession, status, syncDesktopSentrySession, user, user?.id]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -266,17 +410,27 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
       retryUnavailableSession,
       DEN_AUTH_UNAVAILABLE_RETRY_INTERVAL_MS,
     );
+    const repairMissingOrganization = () => {
+      if (statusRef.current !== "signed_in") return;
+      if (readOrgSelectionPending().pending) return;
+      const settings = readDenSettings();
+      if (!settings.authToken?.trim() || settings.activeOrgId?.trim()) return;
+      void resolveDenActiveOrganizationWithRetry(() =>
+        ensureDenActiveOrganization({ forceServerSync: true })
+      );
+    };
+    const orgRepairInterval = window.setInterval(
+      repairMissingOrganization,
+      DEN_AUTH_ORG_REPAIR_INTERVAL_MS,
+    );
     return () => {
       window.removeEventListener("online", retryUnavailableSession);
       window.removeEventListener("focus", retryUnavailableSession);
       window.clearInterval(retryInterval);
+      window.clearInterval(orgRepairInterval);
     };
   }, [refresh]);
 
-  // Strip the consumed one-time grant from the persisted bootstrap so a
-  // relaunch never re-exchanges it. Persisting is best-effort: a failure here
-  // must NOT be reported as an auth failure, since the user is already signed
-  // in at this point.
   const clearConsumedBootstrapHandoff = useCallback((bootstrap: DenBootstrapConfig, denBaseUrl: string) => {
     void setDenBootstrapConfig({
       baseUrl: denBaseUrl,
@@ -298,7 +452,6 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
     const handoff = bootstrap.handoff;
     if (!handoff?.grant || handledGrantsRef.current.has(handoff.grant)) return;
 
-    // Already signed in: just drop the now-unused grant from disk.
     if (readDenSettings().authToken?.trim()) {
       handledGrantsRef.current.add(handoff.grant);
       clearConsumedBootstrapHandoff(bootstrap, bootstrap.baseUrl);
@@ -306,29 +459,23 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
     }
 
     handledGrantsRef.current.add(handoff.grant);
-    const client = createDenClient({
-      baseUrl: handoff.denBaseUrl,
-    });
-
     void exchangeHandoffAndSignIn(handoff.grant, {
       baseUrl: handoff.denBaseUrl,
-      client,
       activeOrg: { id: handoff.orgId, slug: handoff.orgSlug || null, name: handoff.orgName || null },
+      bootstrap: { clearHandoff: true },
     }).then((result) => {
-      if (!result.ok) {
+      if (result.ok) return;
+      if (!result.grantConsumed) {
         handledGrantsRef.current.delete(handoff.grant);
         return;
       }
-      // Best-effort cleanup; not part of the auth success/failure path.
-      clearConsumedBootstrapHandoff(bootstrap, handoff.denBaseUrl);
+      clearConsumedBootstrapHandoff(bootstrap, bootstrap.baseUrl);
     });
   }, [clearConsumedBootstrapHandoff]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
 
-    // Run now, and again whenever the bootstrap config heals in later (the
-    // shell IPC bridge can deliver the prepared bootstrap after first render).
     consumeBootstrapHandoff();
     const handleSettingsChanged = () => consumeBootstrapHandoff();
     window.addEventListener(denSettingsChangedEvent, handleSettingsChanged);
@@ -341,34 +488,23 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
     isEnterpriseActivation: boolean,
   ) => {
     handledGrantsRef.current.add(grant);
-    const client = createDenClient({
-      baseUrl: denBaseUrl,
-    });
     void exchangeHandoffAndSignIn(grant, {
       baseUrl: denBaseUrl,
-      client,
-    }).then(async (result) => {
-      if (!result.ok) {
+      ...(isEnterpriseActivation
+        ? {
+            bootstrap: {
+              requireSignin: true,
+              enterpriseActivation: {
+                activatedAt: new Date().toISOString(),
+                denBaseUrl,
+              },
+            },
+          }
+        : {}),
+    }).then((result) => {
+      if (!result.ok && !result.grantConsumed) {
         handledGrantsRef.current.delete(grant);
-        return;
       }
-      if (!isEnterpriseActivation) return;
-
-      const bootstrap = readDenBootstrapConfig();
-      await setDenBootstrapConfig({
-        baseUrl: denBaseUrl,
-        requireSignin: true,
-        requireActivation: bootstrap.requireActivation,
-        ...(bootstrap.brandAppName ? { brandAppName: bootstrap.brandAppName } : {}),
-        ...(bootstrap.brandLogoUrl ? { brandLogoUrl: bootstrap.brandLogoUrl } : {}),
-        ...(bootstrap.brandIconUrl ? { brandIconUrl: bootstrap.brandIconUrl } : {}),
-        ...(bootstrap.claimLinks ? { claimLinks: bootstrap.claimLinks } : {}),
-        ...(bootstrap.prepared ? { prepared: bootstrap.prepared } : {}),
-        enterpriseActivation: {
-          activatedAt: new Date().toISOString(),
-          denBaseUrl,
-        },
-      });
     });
   }, []);
 
@@ -381,8 +517,9 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
         if (!parsed || handledGrantsRef.current.has(parsed.grant)) continue;
         handledGrantsRef.current.add(parsed.grant);
 
-        const isEnterpriseActivation =
-          readDesktopDistributionInfo().flavor === "enterprise";
+        const distribution = readDesktopDistributionInfo();
+        const isEnterpriseActivation = distribution.flavor === "enterprise"
+          || enterpriseActivationRequired(distribution, readDenBootstrapConfig());
         const pending = pendingServerSwitchForDeepLink({
           ...parsed,
           isEnterpriseActivation,
@@ -413,11 +550,12 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
     () => ({
       status,
       user,
+      verifiedIdentity,
       error,
       isSignedIn: hasRetainedDenSession(status),
       refresh,
     }),
-    [error, refresh, status, user],
+    [error, refresh, status, user, verifiedIdentity],
   );
 
   return (
@@ -464,12 +602,4 @@ export function DenAuthProvider({ children }: DenAuthProviderProps) {
       </AlertDialog>
     </DenAuthContext.Provider>
   );
-}
-
-export function useDenAuth(): DenAuthStore {
-  const context = use(DenAuthContext);
-  if (!context) {
-    throw new Error("useDenAuth must be used within a DenAuthProvider");
-  }
-  return context;
 }

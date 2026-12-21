@@ -1,8 +1,7 @@
-// Owned here: reload vocabulary is part of the extension manifest contract.
-// types.ts re-exports it for the rest of the app.
 export type ReloadReason = "plugins" | "skills" | "mcp" | "config" | "agents" | "commands";
 
 export type OpenWorkExtensionSourceFormat =
+  | "agent-plugin"
   | "openwork-builtin"
   | "openwork-extension-manifest"
   | "claude-plugin"
@@ -43,7 +42,7 @@ export type OpenWorkExtensionResource = {
   packageName?: string;
   providerId?: string;
   mcpServerName?: string;
-  localCommandRef?: "openwork.computerUseMcp" | "openwork.uiMcp";
+  localCommandRef?: "openwork.uiMcp";
   required?: boolean;
 };
 
@@ -80,27 +79,18 @@ export type OpenWorkExtensionLifecycle = {
   detection?: string[];
 };
 
-// ---------------------------------------------------------------------------
-// Enablement — declarative conditions for extension "active" state
-// ---------------------------------------------------------------------------
-
 export type EnablementConditionType =
   | "mcp-connected"
-  | "plugin-loaded"
   | "provider-connected"
   | "env-set"
-  | "permission-granted"
   | "toggle-enabled";
 
 export type EnablementCondition = {
   type: EnablementConditionType;
-  /** What to check — MCP server name, plugin id, env key, etc. */
   ref: string;
-  /** Human-readable label shown in the UI. */
   label: string;
 };
 
-/** Result of evaluating a single enablement condition at runtime. */
 export type EnablementResult = {
   condition: EnablementCondition;
   met: boolean;
@@ -124,7 +114,6 @@ export type OpenWorkExtensionManifest = {
   resources: OpenWorkExtensionResource[];
   contributions?: OpenWorkExtensionContribution[];
   lifecycle?: OpenWorkExtensionLifecycle;
-  /** Declarative conditions that must ALL be true for the extension to be "active". */
   enablement?: EnablementCondition[];
   defaultEnabled?: boolean;
   defaultHidden?: boolean;
@@ -166,8 +155,8 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
     resources: [
       {
         type: "opencode-plugin",
-        id: "opencode-chrome-devtools",
-        packageName: "opencode-chrome-devtools",
+        id: "openwork-chrome-devtools",
+        label: "OpenWork browser tools",
         required: true,
       },
     ],
@@ -179,92 +168,9 @@ export const BUILT_IN_OPENWORK_EXTENSION_MANIFESTS: OpenWorkExtensionManifest[] 
     enablement: [
       { type: "toggle-enabled", ref: "openwork-browser", label: "Enabled" },
     ],
-    lifecycle: { reload: ["plugins", "agents"], detection: ["plugin:opencode-chrome-devtools"] },
+    lifecycle: { reload: ["plugins", "agents"] },
     defaultEnabled: true,
     platform: ["darwin", "linux", "windows"],
-  },
-  {
-    schemaVersion: 1,
-    id: "computer-use",
-    name: "Computer Use",
-    description: "Mac only: control Mac apps through semantic accessibility refs, screenshots, background-safe clicks, keyboard input, and strict mode.",
-    preview: true,
-    source: { format: "openwork-builtin", origin: "builtin", trusted: true },
-    icon: { src: "/openwork-mark.svg" },
-    composer: { prompt: "Use Computer Use to " },
-    setup: {
-      instructions: "Computer Use is Mac only. It runs as a local MCP server backed by the macOS accessibility runtime. Grant Accessibility and Screen Recording permissions when macOS asks, then connect the MCP server in this workspace.",
-      primaryCta: "Connect Computer Use MCP",
-      secondaryCta: "Check macOS permissions",
-      testActionRef: "openwork.computerUse.healthCheck",
-    },
-    resources: [
-      {
-        type: "mcp",
-        id: "computer-use-mcp",
-        label: "Computer Use MCP",
-        mcpServerName: "computer-use",
-        command: ["npx", "-y", "@openwork/handsfree", "mcp"],
-        localCommandRef: "openwork.computerUseMcp",
-        required: true,
-      },
-      {
-        type: "native-binary",
-        id: "computer-use-native",
-        label: "macOS accessibility runtime",
-        packageName: "@openwork/handsfree",
-        required: true,
-      },
-    ],
-    contributions: [
-      { type: "setup-instructions", ref: "openwork.computerUse.setup", location: "settings-detail" },
-      { type: "native-capability", ref: "openwork.computerUse.axPermissions", label: "Accessibility and Screen Recording" },
-      { type: "test-action", ref: "openwork.computerUse.healthCheck", label: "Verify Computer Use MCP" },
-      { type: "composer-prompt", prompt: "Use Computer Use to ", location: "composer" },
-    ],
-    enablement: [
-      { type: "mcp-connected", ref: "computer-use", label: "MCP server connected" },
-      { type: "permission-granted", ref: "accessibility", label: "Accessibility permission" },
-      { type: "permission-granted", ref: "screenRecording", label: "Screen Recording permission" },
-    ],
-    lifecycle: { reload: ["mcp"], detection: ["mcp:computer-use"] },
-    platform: ["darwin"],
-  },
-  {
-    schemaVersion: 1,
-    id: "openwork-voice",
-    name: "Voice Mode",
-    description: "Talk to OpenWork through a Realtime voice panel that drives the same semantic UI controls as OpenWork UI MCP.",
-    preview: true,
-    source: { format: "openwork-builtin", origin: "builtin", trusted: true },
-    icon: { src: "/openwork-mark.svg" },
-    composer: { prompt: "Use Voice Mode to " },
-    setup: {
-      instructions: "Voice Mode uses OpenAI Realtime. Save an OpenAI API key in OpenWork env vars, then open the session rail panel and speak or send a typed voice command.",
-      primaryCta: "Save OpenAI key",
-      secondaryCta: "Test Realtime",
-      requiredEnv: ["OPENAI_REALTIME_API_KEY", "OPENAI_API_KEY"],
-      testActionRef: "openwork.voice.testRealtime",
-    },
-    resources: [
-      { type: "secret", id: "openai-realtime-api-key", envKey: "OPENAI_REALTIME_API_KEY", required: false },
-      { type: "secret", id: "openai-api-key", envKey: "OPENAI_API_KEY", required: true },
-      { type: "local-service", id: "openwork-voice-realtime-session", label: "Realtime client-secret minting", required: true },
-    ],
-    contributions: [
-      { type: "settings-panel", ref: "openwork.voice.settings", location: "settings-detail" },
-      { type: "session-side-panel", ref: "openwork.voice.panel", location: "session-right-pane" },
-      { type: "session-rail-item", ref: "openwork.voice.rail", label: "Voice Mode", location: "session-rail" },
-      { type: "server-route", ref: "POST /voice/realtime/session", location: "server" },
-      { type: "control-actions", ref: "openwork.voice.controlActions" },
-      { type: "test-action", ref: "openwork.voice.testRealtime", label: "Test Realtime" },
-      { type: "composer-prompt", prompt: "Use Voice Mode to ", location: "composer" },
-    ],
-    enablement: [
-      { type: "toggle-enabled", ref: "openwork-voice", label: "Enabled" },
-      { type: "env-set", ref: "OPENAI_API_KEY", label: "OpenAI API key" },
-    ],
-    lifecycle: { reload: ["config"], detection: ["env:OPENAI_REALTIME_API_KEY", "env:OPENAI_API_KEY"] },
   },
   {
     schemaVersion: 1,

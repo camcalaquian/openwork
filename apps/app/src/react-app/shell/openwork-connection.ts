@@ -10,8 +10,9 @@ import {
 import { isWebDeployment } from "../../app/lib/openwork-deployment";
 import { openworkServerInfo, type OpenworkServerInfo } from "../../app/lib/desktop";
 import { isDesktopRuntime } from "../../app/utils";
+import { settledHostedWebRuntime } from "../kernel/hosted-web-runtime";
 
-export type OpenworkConnectionSource = "desktop-runtime" | "stored-settings" | "same-origin" | "gateway" | "empty";
+export type OpenworkConnectionSource = "desktop-runtime" | "stored-settings" | "same-origin" | "gateway" | "cloud-engine" | "empty";
 
 export type ResolvedOpenworkConnection = {
   normalizedBaseUrl: string;
@@ -25,17 +26,32 @@ function hasUsableConnection(url: string, token: string) {
   return url.trim().length > 0 && token.trim().length > 0;
 }
 
-/**
- * Resolve the OpenWork server connection for routes that consume the server API.
- *
- * Local desktop-hosted servers expose ephemeral loopback ports and freshly
- * minted tokens on every boot, so live runtime info is the source of truth
- * there. Stored settings remain the fallback for remote/manual server
- * connections and for desktop cases where the runtime bridge is unavailable.
- */
+export function isStaleStoredDesktopConnection(input: {
+  desktopRuntime: boolean;
+  desktopServerReportedNotReady: boolean;
+  storedBaseUrl: string;
+  runtimeReportedBaseUrl: string;
+}): boolean {
+  if (!input.desktopRuntime || !input.desktopServerReportedNotReady) return false;
+  if (!input.storedBaseUrl) return false;
+  return (
+    isLoopbackOpenworkServerUrl(input.storedBaseUrl) ||
+    input.storedBaseUrl === input.runtimeReportedBaseUrl
+  );
+}
+
 export async function resolveOpenworkConnection(): Promise<ResolvedOpenworkConnection> {
   const gatewayOrigin = getOpenworkGatewayOrigin();
   if (gatewayOrigin) {
+    if (await settledHostedWebRuntime() === "cloud") {
+      return {
+        normalizedBaseUrl: "",
+        resolvedToken: "",
+        resolvedHostToken: "",
+        hostInfo: null,
+        source: "cloud-engine",
+      };
+    }
     return {
       normalizedBaseUrl: normalizeOpenworkServerUrl(gatewayOrigin) ?? "",
       resolvedToken: readOpenworkGatewayDenToken(),
@@ -46,12 +62,13 @@ export async function resolveOpenworkConnection(): Promise<ResolvedOpenworkConne
   }
 
   let staleDesktopRuntimeBaseUrl = "";
+  let desktopServerReportedNotReady = false;
 
   if (isDesktopRuntime()) {
     try {
       const info = await openworkServerInfo() as OpenworkServerInfo;
       const normalizedBaseUrl =
-        normalizeOpenworkServerUrl(info.baseUrl ?? info.connectUrl ?? info.lanUrl ?? info.mdnsUrl ?? "") ??
+        normalizeOpenworkServerUrl(info.baseUrl ?? "") ??
         "";
       const resolvedToken = info.ownerToken?.trim() || info.clientToken?.trim() || "";
       if (info.running === true && hasUsableConnection(normalizedBaseUrl, resolvedToken)) {
@@ -63,9 +80,9 @@ export async function resolveOpenworkConnection(): Promise<ResolvedOpenworkConne
           source: "desktop-runtime",
         };
       }
+      desktopServerReportedNotReady = true;
       staleDesktopRuntimeBaseUrl = normalizedBaseUrl;
     } catch {
-      // Fall through to stored settings for remote/manual connections.
     }
   }
 
@@ -80,11 +97,12 @@ export async function resolveOpenworkConnection(): Promise<ResolvedOpenworkConne
     normalizedBaseUrl && isLoopbackOpenworkServerUrl(normalizedBaseUrl)
       ? settings.hostToken?.trim() ?? ""
       : "";
-  const storedConnectionIsStaleDesktopRuntime = Boolean(
-    isDesktopRuntime() &&
-      staleDesktopRuntimeBaseUrl &&
-      normalizedBaseUrl === staleDesktopRuntimeBaseUrl,
-  );
+  const storedConnectionIsStaleDesktopRuntime = isStaleStoredDesktopConnection({
+    desktopRuntime: isDesktopRuntime(),
+    desktopServerReportedNotReady,
+    storedBaseUrl: normalizedBaseUrl,
+    runtimeReportedBaseUrl: staleDesktopRuntimeBaseUrl,
+  });
   const source =
     !storedConnectionIsStaleDesktopRuntime && hasUsableConnection(normalizedBaseUrl, resolvedToken)
       ? "stored-settings"

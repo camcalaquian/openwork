@@ -1,6 +1,8 @@
 import type { ExternalMcpOAuthCallbackMode } from "@openwork-ee/den-db/schema"
 import { env } from "../env.js"
 
+export const HOSTED_MCP_CALLBACK_MIGRATION_CUTOFF = new Date("2026-08-24T00:01:00.000Z")
+
 function configuredPublicApiBaseUrl(): string {
   if (!env.apiPublicUrl) {
     throw new Error("DEN_API_PUBLIC_URL must be configured before external MCP OAuth can start.")
@@ -18,8 +20,68 @@ export function externalMcpSharedCallbackUrl(): string {
   return publicApiUrl("/v1/mcp-connections/oauth/callback")
 }
 
+export function externalMcpSharedCallbackUrlIfConfigured(): string | null {
+  return env.apiPublicUrl ? externalMcpSharedCallbackUrl() : null
+}
+
 export function externalMcpLegacyCallbackUrl(connectionId: string): string {
   return publicApiUrl(`/v1/mcp-connections/${encodeURIComponent(connectionId)}/connect/callback`)
+}
+
+export function isExternalMcpSharedCallbackRedirectUri(redirectUri: string): boolean {
+  try {
+    return new URL(redirectUri).pathname.endsWith("/v1/mcp-connections/oauth/callback")
+  } catch {
+    return false
+  }
+}
+
+function hostedWebProxyUrl(pathname: string): string {
+  const url = new URL(`/api/den${pathname}`, env.betterAuthUrl)
+  return url.toString()
+}
+
+function usesHostedDirectApiMigration(): boolean {
+  if (!env.apiPublicUrl) return false
+  const web = new URL(env.betterAuthUrl)
+  const api = new URL(env.apiPublicUrl)
+  return web.protocol === "https:"
+    && api.protocol === "https:"
+    && web.hostname === "app.openworklabs.com"
+    && (api.hostname === "api.app.openworklabs.com" || api.hostname === "api.openworklabs.com")
+}
+
+export function externalMcpHostedWebProxyCallbackUrl(input: {
+  connectionId: string
+  callbackMode: ExternalMcpOAuthCallbackMode
+}): string {
+  return input.callbackMode === "shared-v1"
+    ? hostedWebProxyUrl("/v1/mcp-connections/oauth/callback")
+    : hostedWebProxyUrl(`/v1/mcp-connections/${encodeURIComponent(input.connectionId)}/connect/callback`)
+}
+
+function validAbsoluteUrl(value: string | null | undefined): string | null {
+  if (!value) return null
+  try {
+    const url = new URL(value)
+    return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : null
+  } catch {
+    return null
+  }
+}
+
+export function externalMcpCompatibleCallbackUrl(input: {
+  connectionId: string
+  callbackMode: ExternalMcpOAuthCallbackMode
+  createdAt: Date
+  registeredRedirectUri?: string | null
+}): string {
+  const registered = validAbsoluteUrl(input.registeredRedirectUri)
+  if (registered) return registered
+  if (input.createdAt.getTime() < HOSTED_MCP_CALLBACK_MIGRATION_CUTOFF.getTime() && usesHostedDirectApiMigration()) {
+    return externalMcpHostedWebProxyCallbackUrl(input)
+  }
+  return externalMcpCallbackUrl(input)
 }
 
 export function externalMcpCallbackUrl(input: {

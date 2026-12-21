@@ -1,5 +1,7 @@
 "use client";
 
+import { openDashboardUrl } from "../../_lib/dashboard-host";
+import type { DesktopUpdateMode } from "@openwork/types/den/desktop-policies"
 import {
   createContext,
   useContext,
@@ -8,23 +10,51 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import { permissionsQueryKeys } from "../_components/permissions-query-keys";
+import { linkedWorkbotOrganization, workbotSignInRoute } from "../_lib/workbot-team-link";
 import { usePathname, useRouter } from "next/navigation";
 import { useDenFlow } from "../../_providers/den-flow-provider";
 import { getErrorMessage, getOrgLimitError, getOrgPaymentRequiredError, getRequestError, isReauthRequiredError, requestJson, WORKSPACE_REAUTH_SECURITY_MESSAGE } from "../../_lib/den-flow";
+import { InvitationEmailNotSentError, parseInvitationEmailNotSent, type InvitationEmailNotSent, type InvitationSavedWithoutEmail } from "../../_lib/invitation-email";
 import { ReauthDialog } from "../../_components/reauth-dialog";
 import {
-  PENDING_ORG_SELECTION_STORAGE_KEY,
   type DenOrgContext,
   type DenOrgSummary,
+  PENDING_ORG_INVITATION_STORAGE_KEY,
+  PENDING_WORKSPACE_CLAIM_STORAGE_KEY,
   getOrgDashboardRoute,
   getOrgAccessFlags,
   parseOrgContextPayload,
   parseOrgListPayload,
   roleIncludesCanonicalRole,
-  shouldOfferOrgSelection,
-  shouldRequireOrgSelection,
+  permissionLockReason,
+  type AdminReauthMinutes,
+  type MaxSessionLengthDays,
+  type SessionLengthHours,
 } from "../../_lib/den-org";
-import { ORG_SCOPE_HEADER, OrganizationNotFoundError, setRequestOrgScope } from "../../_lib/org-scope";
+import { bootOrgContextFor, shouldStartOrgBootRequests } from "../../_lib/org-boot-requests";
+import { consumeOrgSelectionRequest, shouldOpenOrgSelection } from "../../_lib/org-selection";
+import { restoreRememberedOrganization, setActiveOrganizationAndRemember } from "../../_lib/org-memory";
+import { ORG_SCOPE_HEADER, OrganizationNotFoundError, getRequestOrgScope, setRequestOrgScope } from "../../_lib/org-scope";
+import { SsoRequiredError, readSsoRequiredSignInPath, redirectToOrganizationSso } from "../../_lib/sso-required";
+
+export type OrganizationSettingsUpdate = {
+  name?: string;
+  allowedEmailDomains?: string[] | null;
+  desktopUpdateMode?: DesktopUpdateMode;
+  allowedDesktopVersions?: string[] | null;
+  requireSso?: boolean;
+  restrictDomainToSso?: boolean;
+  sessionLengthHours?: SessionLengthHours;
+  maxSessionLengthDays?: MaxSessionLengthDays;
+  adminReauthMinutes?: AdminReauthMinutes;
+  brandAppName?: string | null;
+  brandLogoUrl?: string | null;
+  brandIconUrl?: string | null;
+  brandAccentColor?: string | null;
+};
 
 type OrgDashboardContextValue = {
   orgSlug: string | null;
@@ -32,32 +62,36 @@ type OrgDashboardContextValue = {
   orgDirectory: DenOrgSummary[];
   activeOrg: DenOrgSummary | null;
   orgContext: DenOrgContext | null;
-  orgSelectionRequired: boolean;
+  orgSelectionOpen: boolean;
   orgBusy: boolean;
   orgError: string | null;
   mutationBusy: string | null;
+  reauthDialogOpen: boolean;
   orgSettingsCompletion: OrgSettingsCompletion | null;
   clearOrgSettingsCompletion: () => void;
   refreshOrgData: () => Promise<void>;
   createOrganization: (name: string) => Promise<void>;
   updateOrganizationName: (name: string) => Promise<void>;
-  updateOrganizationSettings: (input: { name?: string; allowedEmailDomains?: string[] | null; allowedDesktopVersions?: string[] | null; requireSso?: boolean; brandAppName?: string | null; brandLogoUrl?: string | null; brandIconUrl?: string | null; brandAccentColor?: string | null }) => Promise<void>;
+  updateOrganizationSettings: (input: OrganizationSettingsUpdate) => Promise<void>;
   deleteOrganization: () => Promise<void>;
   switchOrganization: (slug: string) => void;
-  inviteMember: (input: { email: string; role: string }) => Promise<void>;
+  inviteMember: (input: { email: string; role: string; teamId?: string | null }) => Promise<string | null>;
+  invitationSavedWithoutEmail: InvitationSavedWithoutEmail | null;
+  dismissInvitationSavedWithoutEmail: () => void;
   startSeatCheckout: () => Promise<void>;
   cancelInvitation: (invitationId: string) => Promise<void>;
+  getInvitationLink: (invitationId: string) => Promise<string>;
   updateMemberRole: (memberId: string, role: string) => Promise<void>;
   removeMember: (memberId: string) => Promise<void>;
+  setMemberOpenWorkWeb: (memberId: string, enabled: boolean) => Promise<void>;
   transferOwnership: (memberId: string) => Promise<void>;
-  createTeam: (input: { name: string; memberIds: string[] }) => Promise<void>;
-  updateTeam: (teamId: string, input: { name?: string; memberIds?: string[] }) => Promise<void>;
+  createTeam: (input: { name: string; memberIds: string[] }) => Promise<string | null>;
+  updateTeam: (teamId: string, input: { name?: string; memberIds?: string[]; grantsOrganizationAdmin?: boolean }) => Promise<void>;
   deleteTeam: (teamId: string) => Promise<void>;
-  createRole: (input: { roleName: string; permission: Record<string, string[]> }) => Promise<void>;
-  updateRole: (roleId: string, input: { roleName?: string; permission?: Record<string, string[]> }) => Promise<void>;
-  deleteRole: (roleId: string) => Promise<void>;
-  runReauthableAction: (label: string, action: () => Promise<void>) => Promise<void>;
+  runReauthableAction: (label: string, action: () => Promise<void>, prompt?: ReauthPrompt) => Promise<void>;
 };
+
+export type ReauthPrompt = { title: string; description: string };
 
 type OrgSettingsCompletion = {
   message: string;
@@ -65,43 +99,75 @@ type OrgSettingsCompletion = {
 
 type PendingReauthMutation = {
   label: string;
+  prompt?: ReauthPrompt;
   action: () => Promise<void>;
   resolve: () => void;
   reject: (error: unknown) => void;
 };
 
+type OrgBootRequest = ReturnType<typeof requestJson>;
+type OrgBootRequests = { directory: OrgBootRequest; context: OrgBootRequest };
+
+function requestOrgDirectory(): OrgBootRequest {
+  return requestJson("/v1/me/orgs", { method: "GET", cache: "no-store" }, 12000);
+}
+
+function startOrgBootRequests(): OrgBootRequests {
+  const directory = requestOrgDirectory();
+  const context = requestJson("/v1/org", { method: "GET", cache: "no-store" }, 12000);
+  directory.catch(() => undefined);
+  context.catch(() => undefined);
+  return { directory, context };
+}
+
 const OrgDashboardContext = createContext<OrgDashboardContextValue | null>(null);
 const ORG_SETTINGS_PATH = "/dashboard/org-settings";
 const ORG_SETTINGS_UPDATED_MESSAGE = "Workspace settings updated.";
 
-function consumePendingOrgSelectionRequest(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
 
-  const pending = window.sessionStorage.getItem(PENDING_ORG_SELECTION_STORAGE_KEY) === "1";
-  window.sessionStorage.removeItem(PENDING_ORG_SELECTION_STORAGE_KEY);
-  return pending;
+function stringField(value: unknown, key: string): string | null {
+  const field = isObject(value) ? value[key] : null;
+  return typeof field === "string" && field.length > 0 ? field : null;
 }
 
 export function OrgDashboardProvider({
   children,
+  fixed,
 }: {
   children: React.ReactNode;
+  fixed?: { context: DenOrgContext; organization: DenOrgSummary; refresh: () => Promise<void>; previewName: (name: string | null) => void };
 }) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const pathname = usePathname();
-  const { user, sessionHydrated, signOut, refreshWorkers, workersLoadedOnce, runtimeConfig, runtimeConfigLoaded } = useDenFlow();
-  const [orgDirectory, setOrgDirectory] = useState<DenOrgSummary[]>([]);
-  const [orgContext, setOrgContext] = useState<DenOrgContext | null>(null);
-  const [orgSelectionRequired, setOrgSelectionRequired] = useState(false);
-  const [orgBusy, setOrgBusy] = useState(false);
+  const { user, sessionHydrated, signOut, runtimeConfig, runtimeConfigLoaded, setupPending, setupOrganizationId } = useDenFlow();
+  const [directory, setOrgDirectory] = useState<DenOrgSummary[]>([]);
+  const [context, setOrgContext] = useState<DenOrgContext | null>(null);
+  const orgDirectory = useMemo(() => fixed ? [fixed.organization] : directory, [directory, fixed]);
+  const orgContext = fixed?.context ?? context;
+  const [orgSelectionOpen, setOrgSelectionOpen] = useState(false);
+  const [orgBusy, setOrgBusy] = useState(true);
   const [orgError, setOrgError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<string | null>(null);
+  const [invitationSavedWithoutEmail, setInvitationSavedWithoutEmail] = useState<InvitationSavedWithoutEmail | null>(null);
   const [orgSettingsCompletion, setOrgSettingsCompletion] = useState<OrgSettingsCompletion | null>(null);
   const pendingReauthMutationsRef = useRef<PendingReauthMutation[]>([]);
   const pathnameRef = useRef(pathname);
   const [reauthDialogOpen, setReauthDialogOpen] = useState(false);
+  const [reauthPrompt, setReauthPrompt] = useState<ReauthPrompt | null>(null);
+  const bootRequestsRef = useRef<OrgBootRequests | null>(null);
+  const orgLoadRef = useRef<{
+    generation: number;
+    switching: boolean;
+    organizationId: string | null;
+    userId: string | null;
+    mounted: boolean;
+  }>({
+    generation: 0, switching: false, organizationId: null, userId: user?.id ?? null, mounted: false,
+  });
 
   const activeOrg = useMemo(
     () =>
@@ -124,13 +190,13 @@ export function OrgDashboardProvider({
     return getOrgAccessFlags(
       orgContext?.currentMember.role ?? "member",
       orgContext?.currentMember.isOwner ?? false,
-      orgContext?.roles,
+      orgContext?.currentMember.permissions,
     );
   }
 
   function ensureCanManageSettings() {
     if (!getCurrentAccess().canManageSettings) {
-      throw new Error("Only workspace owners and super-admins can change settings.");
+      throw new Error("You don't have permission to change organization settings.");
     }
   }
 
@@ -154,8 +220,8 @@ export function OrgDashboardProvider({
     return target;
   }
 
-  async function loadOrgDirectory() {
-    const { response, payload } = await requestJson("/v1/me/orgs", { method: "GET" }, 12000);
+  async function loadOrgDirectory(started: OrgBootRequest | null = null) {
+    const { response, payload } = await (started ?? requestOrgDirectory());
     if (!response.ok) {
       throw new Error(getErrorMessage(payload, `Failed to load organizations (${response.status}).`));
     }
@@ -163,9 +229,9 @@ export function OrgDashboardProvider({
     return parseOrgListPayload(payload);
   }
 
-  async function setActiveOrganization(input: { organizationId?: string | null; organizationSlug?: string | null }) {
+  async function setActiveOrganization(input: { organizationId?: string | null; organizationSlug?: string | null }, workbotLink = false) {
     const { response, payload } = await requestJson(
-      "/api/auth/organization/set-active",
+      workbotLink ? "/v1/me/active-organization" : "/api/auth/organization/set-active",
       {
         method: "POST",
         body: JSON.stringify(input),
@@ -174,17 +240,29 @@ export function OrgDashboardProvider({
     );
 
     if (!response.ok) {
+      const ssoSignInPath = readSsoRequiredSignInPath(payload);
+      if (ssoSignInPath) {
+        throw new SsoRequiredError(ssoSignInPath, getErrorMessage(payload, "This organization requires single sign-on."));
+      }
       throw new Error(getErrorMessage(payload, `Failed to switch organization (${response.status}).`));
     }
   }
 
-  async function loadOrgContext(organizationId: string) {
+  async function loadOrgContext(organizationId: string, started: OrgBootRequest | null = null) {
+    if (started) {
+      const early = bootOrgContextFor(await started.catch(() => null), organizationId);
+      if (early) return early;
+    }
     const { response, payload } = await requestJson(
       "/v1/org",
-      { method: "GET", headers: { [ORG_SCOPE_HEADER]: organizationId } },
+      { method: "GET", headers: { [ORG_SCOPE_HEADER]: organizationId }, cache: "no-store" },
       12000,
     );
     if (!response.ok) {
+      const ssoSignInPath = readSsoRequiredSignInPath(payload);
+      if (ssoSignInPath) {
+        throw new SsoRequiredError(ssoSignInPath, getErrorMessage(payload, "This organization requires single sign-on."));
+      }
       if (response.status === 404) {
         throw new OrganizationNotFoundError(getErrorMessage(payload, `Failed to load organization (${response.status}).`));
       }
@@ -196,46 +274,103 @@ export function OrgDashboardProvider({
     if (!parsed) {
       throw new Error("Organization context response was incomplete.");
     }
+    if (parsed.organization.id !== organizationId) {
+      throw new Error("Organization context did not match the requested workspace.");
+    }
 
     return parsed;
   }
 
   async function restoreDisplayedOrganization() {
     const displayedOrgId = orgContext?.organization.id;
-    if (!displayedOrgId) {
-      return;
+    const generation = orgLoadRef.current.generation;
+    if (!orgLoadRef.current.mounted || !displayedOrgId || orgBusy || orgLoadRef.current.switching || orgLoadRef.current.organizationId !== displayedOrgId) {
+      throw new Error("The active workspace changed. Retry the action in the selected workspace.");
     }
 
     setRequestOrgScope(displayedOrgId);
     await setActiveOrganization({ organizationId: displayedOrgId });
+    if (generation !== orgLoadRef.current.generation) {
+      throw new Error("The active workspace changed. Retry the action in the selected workspace.");
+    }
     setOrgDirectory((current) => current.map((entry) => ({ ...entry, isActive: entry.id === displayedOrgId })));
   }
 
   async function refreshOrgData() {
+    if (fixed) return fixed.refresh();
+    if (!orgLoadRef.current.mounted || orgLoadRef.current.userId !== (user?.id ?? null)) return;
+    if (user && orgLoadRef.current.switching) {
+      return;
+    }
+    const generation = ++orgLoadRef.current.generation;
+    const userId = user?.id ?? null;
+    const isCurrent = () => orgLoadRef.current.mounted
+      && generation === orgLoadRef.current.generation && orgLoadRef.current.userId === userId;
     if (!user) {
+      bootRequestsRef.current = null;
+      orgLoadRef.current.organizationId = null;
+      orgLoadRef.current.switching = false;
       setRequestOrgScope(null);
       setOrgDirectory([]);
       setOrgContext(null);
-      setOrgSelectionRequired(false);
+      setOrgSelectionOpen(false);
       setOrgError(null);
+      setOrgBusy(false);
+      setMutationBusy(null);
       return;
     }
 
     setOrgBusy(true);
-    setOrgSelectionRequired(false);
+    setMutationBusy((current) => current === "switch-organization" ? null : current);
+    setOrgSelectionOpen(false);
     setOrgError(null);
+    const hasWorkbotLink = new URL(window.location.href).searchParams.has("workbotOrganizationId");
+    const boot = bootRequestsRef.current;
+    bootRequestsRef.current = null;
 
     try {
-      let directoryPayload = await loadOrgDirectory();
-      const displayedOrgId = orgContext?.organization.id ?? null;
+      let directoryPayload = await loadOrgDirectory(boot?.directory ?? null);
+      if (!isCurrent()) return;
+      const linkedOrgId = linkedWorkbotOrganization(window.location.href, directoryPayload.orgs);
+      if (linkedOrgId && setupOrganizationId && linkedOrgId !== setupOrganizationId) {
+        throw new Error("Finish your workspace setup before opening another team's settings.");
+      }
+      const displayedOrgId = linkedOrgId ?? setupOrganizationId ?? orgLoadRef.current.organizationId;
+      const selectionRequested = consumeOrgSelectionRequest();
+      if (!displayedOrgId && !directoryPayload.orgs.some((entry) => entry.isActive)
+        && !selectionRequested && !setupPending && !isSingleOrgMode
+        && !window.sessionStorage.getItem(PENDING_ORG_INVITATION_STORAGE_KEY)
+        && !window.sessionStorage.getItem(PENDING_WORKSPACE_CLAIM_STORAGE_KEY)) {
+        const remembered = await restoreRememberedOrganization({
+          userId: user.id,
+          organizations: directoryPayload.orgs,
+          loadContext: loadOrgContext,
+          setActive: (organizationId) => setActiveOrganization({ organizationId }),
+          isCurrent,
+        });
+        if (!isCurrent()) return;
+        if (remembered) {
+          directoryPayload = {
+            ...directoryPayload,
+            orgs: directoryPayload.orgs.map((entry) => ({ ...entry, isActive: entry.id === remembered.id })),
+          };
+        }
+      }
       const displayedOrg = displayedOrgId
         ? directoryPayload.orgs.find((entry) => entry.id === displayedOrgId) ?? null
         : null;
+      if (setupOrganizationId && !displayedOrg) {
+        throw new Error("Your setup workspace is unavailable. Restore access before continuing setup.");
+      }
 
       if (displayedOrg && !displayedOrg.isActive) {
-        setRequestOrgScope(displayedOrg.id);
-        await setActiveOrganization({ organizationId: displayedOrg.id });
+        await setActiveOrganization({ organizationId: displayedOrg.id }, linkedOrgId !== null);
+        if (!isCurrent()) return;
         directoryPayload = await loadOrgDirectory();
+        if (!isCurrent()) return;
+        if (setupOrganizationId && !directoryPayload.orgs.some((entry) => entry.id === setupOrganizationId)) {
+          throw new Error("Your setup workspace is unavailable. Restore access before continuing setup.");
+        }
       }
 
       if (displayedOrgId && directoryPayload.orgs.some((entry) => entry.id === displayedOrgId)) {
@@ -252,6 +387,7 @@ export function OrgDashboardProvider({
         null;
 
       if (!targetOrg) {
+        orgLoadRef.current.organizationId = null;
         setRequestOrgScope(null);
         setOrgDirectory([]);
         setOrgContext(null);
@@ -259,38 +395,60 @@ export function OrgDashboardProvider({
         return;
       }
 
+      orgLoadRef.current.organizationId = targetOrg.id;
+      if (getRequestOrgScope() !== targetOrg.id) {
+        flushSync(() => {
+          setOrgBusy(true);
+          setOrgContext(null);
+          setOrgDirectory(directoryPayload.orgs.map((entry) => ({ ...entry, isActive: entry.id === targetOrg.id })));
+        });
+        if (!isCurrent()) return;
+      }
       setRequestOrgScope(targetOrg.id);
 
-      const shouldShowOrgSelection =
-        !isSingleOrgMode &&
-        (
-          shouldRequireOrgSelection(directoryPayload.orgs) ||
-          (consumePendingOrgSelectionRequest() && shouldOfferOrgSelection(directoryPayload.orgs))
-        );
-
-      if (shouldShowOrgSelection) {
+      if (!linkedOrgId && !setupOrganizationId && !isSingleOrgMode && shouldOpenOrgSelection(directoryPayload.orgs, selectionRequested)) {
+        orgLoadRef.current.organizationId = null;
         setRequestOrgScope(null);
         setOrgDirectory(directoryPayload.orgs);
         setOrgContext(null);
-        setOrgSelectionRequired(true);
+        setOrgSelectionOpen(true);
         return;
       }
 
       if (!targetOrg.isActive) {
         await setActiveOrganization({ organizationId: targetOrg.id });
+        if (!isCurrent()) return;
         directoryPayload = await loadOrgDirectory();
+        if (!isCurrent()) return;
       }
 
-      const context = await loadOrgContext(targetOrg.id);
+      const context = await loadOrgContext(targetOrg.id, boot?.context ?? null);
+      if (!isCurrent()) return;
+      if (linkedOrgId) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("workbotOrganizationId");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+      }
 
       setOrgDirectory(directoryPayload.orgs.map((entry) => ({ ...entry, isActive: entry.id === context.organization.id })));
       setOrgContext(context);
-      await refreshWorkers({ keepSelection: false, quiet: workersLoadedOnce });
     } catch (error) {
+      if (!isCurrent()) return;
+      setRequestOrgScope(null);
+      setOrgContext(null);
+      if (error instanceof SsoRequiredError) {
+        redirectToOrganizationSso(error.signInPath);
+        return;
+      }
+      if (setupOrganizationId || hasWorkbotLink) {
+        setOrgError(error instanceof Error ? error.message : "Could not restore the linked workspace.");
+        return;
+      }
       if (error instanceof OrganizationNotFoundError) {
         try {
-          await recoverFromOrganizationNotFound();
+          await recoverFromOrganizationNotFound(generation);
         } catch (recoveryError) {
+          if (!isCurrent()) return;
           setOrgError(recoveryError instanceof Error ? recoveryError.message : "Failed to load organization details.");
         }
         return;
@@ -298,18 +456,22 @@ export function OrgDashboardProvider({
 
       setOrgError(error instanceof Error ? error.message : "Failed to load organization details.");
     } finally {
-      setOrgBusy(false);
+      if (isCurrent()) setOrgBusy(false);
     }
   }
 
-  async function recoverFromOrganizationNotFound() {
+  async function recoverFromOrganizationNotFound(generation: number) {
+    if (generation !== orgLoadRef.current.generation) return;
+    orgLoadRef.current.organizationId = null;
     setRequestOrgScope(null);
+    setOrgContext(null);
     const directoryPayload = await loadOrgDirectory();
+    if (generation !== orgLoadRef.current.generation) return;
 
     if (directoryPayload.orgs.length === 0) {
       setOrgDirectory([]);
       setOrgContext(null);
-      setOrgSelectionRequired(false);
+      setOrgSelectionOpen(false);
       setOrgError(null);
       router.replace("/organization");
       return;
@@ -317,7 +479,7 @@ export function OrgDashboardProvider({
 
     setOrgDirectory(directoryPayload.orgs.map((entry) => ({ ...entry, isActive: false })));
     setOrgContext(null);
-    setOrgSelectionRequired(true);
+    setOrgSelectionOpen(true);
     setOrgError(null);
   }
 
@@ -331,9 +493,25 @@ export function OrgDashboardProvider({
     }
   }
 
-  async function runReauthableAction(label: string, action: () => Promise<void>) {
+  function openReauthDialog() {
+    setReauthPrompt(pendingReauthMutationsRef.current[0]?.prompt ?? null);
+    setReauthDialogOpen(true);
+  }
+
+  async function runReauthableAction(label: string, action: () => Promise<void>, prompt?: ReauthPrompt) {
+    if (fixed) return executeReauthableAction(label, action);
+    const organizationId = orgContext?.organization.id;
+    const userId = user?.id;
+    const scopedAction = async () => {
+      if (!organizationId || !userId || !orgLoadRef.current.mounted || orgLoadRef.current.switching
+        || orgLoadRef.current.organizationId !== organizationId || orgLoadRef.current.userId !== userId
+        || getRequestOrgScope() !== organizationId) {
+        throw new Error("The active workspace changed. Retry the action in the selected workspace.");
+      }
+      await action();
+    };
     try {
-      await executeReauthableAction(label, action);
+      await executeReauthableAction(label, scopedAction);
     } catch (error) {
       if (!isReauthRequiredError(error)) {
         throw error;
@@ -342,9 +520,9 @@ export function OrgDashboardProvider({
       await new Promise<void>((resolve, reject) => {
         pendingReauthMutationsRef.current = [
           ...pendingReauthMutationsRef.current,
-          { label, action, resolve, reject },
+          { label, prompt, action: scopedAction, resolve, reject },
         ];
-        setReauthDialogOpen(true);
+        openReauthDialog();
       });
     }
   }
@@ -418,7 +596,7 @@ export function OrgDashboardProvider({
           ...retryAfterReauth,
           ...queuedDuringRetry,
         ];
-        setReauthDialogOpen(true);
+        openReauthDialog();
         return;
       }
 
@@ -427,6 +605,7 @@ export function OrgDashboardProvider({
   }
 
   async function createOrganization(name: string) {
+    if (fixed) throw new Error("Open Den to create an organization.");
     if (isSingleOrgMode) {
       throw new Error("This deployment uses one managed organization.");
     }
@@ -469,6 +648,8 @@ export function OrgDashboardProvider({
   }
 
   function switchOrganization(nextSlug: string) {
+    if (fixed) return;
+    if (!orgLoadRef.current.mounted || !user || orgLoadRef.current.userId !== user.id) return;
     if (isSingleOrgMode) {
       return;
     }
@@ -477,36 +658,68 @@ export function OrgDashboardProvider({
     if (!targetOrg) {
       return;
     }
+    if (setupOrganizationId && targetOrg.id !== setupOrganizationId) {
+      return;
+    }
+
+    const generation = ++orgLoadRef.current.generation;
+    const userId = user?.id ?? null;
+    const isCurrent = () => orgLoadRef.current.mounted
+      && generation === orgLoadRef.current.generation && orgLoadRef.current.userId === userId;
+    orgLoadRef.current.switching = true;
+    orgLoadRef.current.organizationId = targetOrg.id;
+    flushSync(() => {
+      setOrgBusy(true);
+      setMutationBusy("switch-organization");
+      setOrgContext(null);
+      setOrgDirectory((current) => current.map((entry) => ({ ...entry, isActive: entry.id === targetOrg.id })));
+      setOrgError(null);
+    });
 
     void (async () => {
-      setMutationBusy("switch-organization");
-      setOrgError(null);
-
       try {
+        if (!isCurrent()) return;
         setRequestOrgScope(targetOrg.id);
-        await setActiveOrganization({ organizationId: targetOrg.id });
+        if (!await setActiveOrganizationAndRemember({
+          userId: user.id,
+          organizationId: targetOrg.id,
+          setActive: (organizationId) => setActiveOrganization({ organizationId }),
+          isCurrent,
+        })) return;
         const context = await loadOrgContext(targetOrg.id);
+        if (!isCurrent()) return;
         setOrgDirectory((current) => current.map((entry) => ({ ...entry, isActive: entry.id === context.organization.id })));
         setOrgContext(context);
-        setOrgSelectionRequired(false);
-        await refreshWorkers({ keepSelection: false, quiet: workersLoadedOnce });
+        setOrgSelectionOpen(false);
+        if (!isCurrent()) return;
 
         router.replace(getOrgDashboardRoute(context.organization.slug));
         router.refresh();
       } catch (error) {
+        if (!isCurrent()) return;
+        setRequestOrgScope(null);
+        setOrgContext(null);
+        if (error instanceof SsoRequiredError) {
+          redirectToOrganizationSso(error.signInPath);
+          return;
+        }
         if (error instanceof OrganizationNotFoundError) {
           try {
-            await recoverFromOrganizationNotFound();
+            await recoverFromOrganizationNotFound(generation);
           } catch (recoveryError) {
+            if (!isCurrent()) return;
             setOrgError(recoveryError instanceof Error ? recoveryError.message : "Failed to switch organization.");
           }
           return;
         }
 
-        setRequestOrgScope(orgContext?.organization.id ?? null);
         setOrgError(error instanceof Error ? error.message : "Failed to switch organization.");
       } finally {
-        setMutationBusy(null);
+        if (isCurrent()) {
+          orgLoadRef.current.switching = false;
+          setMutationBusy(null);
+          setOrgBusy(false);
+        }
       }
     })();
   }
@@ -520,10 +733,10 @@ export function OrgDashboardProvider({
     await updateOrganizationSettings({ name: trimmed });
   }
 
-  async function updateOrganizationSettings(input: { name?: string; allowedEmailDomains?: string[] | null; allowedDesktopVersions?: string[] | null; requireSso?: boolean; brandAppName?: string | null; brandLogoUrl?: string | null; brandIconUrl?: string | null; brandAccentColor?: string | null }) {
+  async function updateOrganizationSettings(input: OrganizationSettingsUpdate) {
     ensureCanManageSettings();
     const shouldPublishOrgSettingsCompletion = pathnameRef.current === ORG_SETTINGS_PATH;
-    const body: { name?: string; allowedEmailDomains?: string[] | null; allowedDesktopVersions?: string[] | null; requireSso?: boolean; brandAppName?: string | null; brandLogoUrl?: string | null; brandIconUrl?: string | null; brandAccentColor?: string | null } = {};
+    const body: OrganizationSettingsUpdate = {};
     if (typeof input.name === "string") {
       const trimmed = input.name.trim();
       if (!trimmed) {
@@ -534,11 +747,24 @@ export function OrgDashboardProvider({
     if (input.allowedEmailDomains !== undefined) {
       body.allowedEmailDomains = input.allowedEmailDomains;
     }
+    if (input.desktopUpdateMode !== undefined) body.desktopUpdateMode = input.desktopUpdateMode;
     if (input.allowedDesktopVersions !== undefined) {
       body.allowedDesktopVersions = input.allowedDesktopVersions;
     }
     if (input.requireSso !== undefined) {
       body.requireSso = input.requireSso;
+    }
+    if (input.restrictDomainToSso !== undefined) {
+      body.restrictDomainToSso = input.restrictDomainToSso;
+    }
+    if (input.sessionLengthHours !== undefined) {
+      body.sessionLengthHours = input.sessionLengthHours;
+    }
+    if (input.maxSessionLengthDays !== undefined) {
+      body.maxSessionLengthDays = input.maxSessionLengthDays;
+    }
+    if (input.adminReauthMinutes !== undefined) {
+      body.adminReauthMinutes = input.adminReauthMinutes;
     }
     if (input.brandAppName !== undefined) {
       body.brandAppName = input.brandAppName;
@@ -553,21 +779,27 @@ export function OrgDashboardProvider({
       body.brandAccentColor = input.brandAccentColor;
     }
 
-    await runMutation("update-organization-settings", async () => {
-      ensureActiveOrganizationSelected();
-      const { response, payload } = await requestJson(
-        "/v1/org",
-        {
-          method: "PATCH",
-          body: JSON.stringify(body),
-        },
-        12000,
-      );
+    const preview = fixed && body.name && body.name !== orgContext?.organization.name;
+    if (preview) fixed?.previewName(body.name ?? null);
+    try {
+      await runMutation("update-organization-settings", async () => {
+        ensureActiveOrganizationSelected();
+        const { response, payload } = await requestJson(
+          "/v1/org",
+          {
+            method: "PATCH",
+            body: JSON.stringify(body),
+          },
+          12000,
+        );
 
-      if (!response.ok) {
-        throw getRequestError(payload, response, `Failed to update organization (${response.status}).`);
-      }
-    });
+        if (!response.ok) {
+          throw getRequestError(payload, response, `Failed to update organization (${response.status}).`);
+        }
+      });
+    } finally {
+      if (preview) fixed?.previewName(null);
+    }
 
     if (shouldPublishOrgSettingsCompletion && pathnameRef.current === ORG_SETTINGS_PATH) {
       publishOrgSettingsCompletion();
@@ -591,26 +823,33 @@ export function OrgDashboardProvider({
     });
   }
 
-  async function inviteMember(input: { email: string; role: string }) {
+  async function inviteMember(input: { email: string; role: string; teamId?: string | null }) {
     const access = getCurrentAccess();
     if (!access.canInviteMembers) {
-      throw new Error("Only workspace admins can invite members.");
+      throw new Error("You don't have permission to invite members.");
     }
     const invitationRole = access.canManageRoles ? input.role : "member";
     ensureRoleCanBeAssigned(invitationRole);
+    if (input.teamId && !access.canManageTeams) {
+      throw new Error(permissionLockReason("teams.manage"));
+    }
 
+    const outcome: { memberId: string | null; emailNotSent: InvitationEmailNotSent | null } = { memberId: null, emailNotSent: null };
     await runMutation("invite-member", async () => {
       ensureActiveOrganizationSelected();
       const { response, payload } = await requestJson(
         "/v1/invitations",
         {
           method: "POST",
-          body: JSON.stringify({ email: input.email, role: invitationRole }),
+          body: JSON.stringify({ email: input.email, role: invitationRole, ...(input.teamId !== undefined ? { teamId: input.teamId } : {}) }),
         },
         12000,
       );
 
       if (!response.ok) {
+        outcome.emailNotSent = parseInvitationEmailNotSent(payload);
+        if (outcome.emailNotSent) return;
+
         const paymentRequiredError = getOrgPaymentRequiredError(payload);
         if (paymentRequiredError) {
           throw paymentRequiredError;
@@ -622,12 +861,23 @@ export function OrgDashboardProvider({
         }
         throw getRequestError(payload, response, `Failed to invite member (${response.status}).`);
       }
+      outcome.memberId = stringField(payload, "memberId");
     });
+    if (outcome.emailNotSent) {
+      setInvitationSavedWithoutEmail({
+        organizationId: orgContext?.organization.id ?? null,
+        email: input.email.trim(),
+        invitationId: outcome.emailNotSent.invitationId,
+        message: outcome.emailNotSent.message,
+      });
+      throw new InvitationEmailNotSentError(outcome.emailNotSent);
+    }
+    return outcome.memberId;
   }
 
   async function startSeatCheckout() {
     if (!getCurrentAccess().canStartSeatCheckout) {
-      throw new Error("Only workspace admins can start seat checkout.");
+      throw new Error(permissionLockReason("billing.manage"));
     }
 
     setMutationBusy("seat-checkout");
@@ -655,7 +905,7 @@ export function OrgDashboardProvider({
           throw new Error("Seat billing checkout response did not include a URL.");
         }
 
-        window.location.href = url;
+        openDashboardUrl(url);
       });
     } finally {
       setMutationBusy(null);
@@ -664,7 +914,7 @@ export function OrgDashboardProvider({
 
   async function cancelInvitation(invitationId: string) {
     if (!getCurrentAccess().canCancelInvitations) {
-      throw new Error("Only workspace admins can cancel invitations.");
+      throw new Error(permissionLockReason("invitations.manage"));
     }
 
     await runMutation("cancel-invitation", async () => {
@@ -681,9 +931,38 @@ export function OrgDashboardProvider({
     });
   }
 
+  async function getInvitationLink(invitationId: string): Promise<string> {
+    if (!getCurrentAccess().canInviteMembers) {
+      throw new Error(permissionLockReason("invitations.manage"));
+    }
+
+    const result: { inviteLink: string | null } = { inviteLink: null };
+    await runReauthableAction("invitation-link", async () => {
+      ensureActiveOrganizationSelected();
+      const { response, payload } = await requestJson(
+        `/v1/invitations/${encodeURIComponent(invitationId)}/link`,
+        { method: "GET" },
+        12000,
+      );
+
+      if (!response.ok) {
+        throw getRequestError(payload, response, `Failed to get the invite link (${response.status}).`);
+      }
+
+      result.inviteLink = payload && typeof payload === "object" && "inviteLink" in payload && typeof payload.inviteLink === "string"
+        ? payload.inviteLink
+        : null;
+    });
+
+    if (!result.inviteLink) {
+      throw new Error("The invite link response did not include a link.");
+    }
+    return result.inviteLink;
+  }
+
   async function updateMemberRole(memberId: string, role: string) {
     if (!getCurrentAccess().canManageRoles) {
-      throw new Error("Only workspace owners and super-admins can change member roles.");
+      throw new Error("You don't have permission to change member roles.");
     }
     ensureTargetIsNotOwner(memberId);
     ensureRoleCanBeAssigned(role);
@@ -707,7 +986,7 @@ export function OrgDashboardProvider({
 
   async function removeMember(memberId: string) {
     if (!getCurrentAccess().canRemoveMembers) {
-      throw new Error("Only workspace admins can remove members.");
+      throw new Error(permissionLockReason("members.delete"));
     }
     ensureTargetIsNotOwner(memberId);
 
@@ -725,14 +1004,33 @@ export function OrgDashboardProvider({
     });
   }
 
+  async function setMemberOpenWorkWeb(memberId: string, enabled: boolean) {
+    if (!getCurrentAccess().canStartSeatCheckout) {
+      throw new Error(permissionLockReason("billing.manage"));
+    }
+
+    await runMutation("member-openwork-web", async () => {
+      ensureActiveOrganizationSelected();
+      const { response, payload } = await requestJson(
+        `/v1/members/${encodeURIComponent(memberId)}/openwork-web`,
+        { method: "POST", body: JSON.stringify({ enabled }) },
+        12000,
+      );
+
+      if (!response.ok) {
+        throw getRequestError(payload, response, `Failed to update OpenWork Web (${response.status}).`);
+      }
+    });
+  }
+
   async function transferOwnership(memberId: string) {
     if (!getCurrentAccess().canTransferOwnership) {
       throw new Error("Only the workspace owner can transfer ownership.");
     }
     const target = ensureTargetIsNotOwner(memberId);
-    const targetAccess = getOrgAccessFlags(target?.role ?? "member", target?.isOwner ?? false, orgContext?.roles);
-    if (!target || !target.joinedAt || !targetAccess.isSuperAdmin) {
-      throw new Error("Ownership can only be transferred to an active super-admin.");
+    const targetAccess = getOrgAccessFlags(target?.effectiveRole ?? "member", target?.isOwner ?? false);
+    if (!target || !target.joinedAt || !targetAccess.isAdmin) {
+      throw new Error("Ownership can only be transferred to an active admin.");
     }
 
     await runMutation("transfer-ownership", async () => {
@@ -749,34 +1047,12 @@ export function OrgDashboardProvider({
     });
   }
 
-  async function createRole(input: { roleName: string; permission: Record<string, string[]> }) {
-    if (!getCurrentAccess().canManageRoles) {
-      throw new Error("Only workspace owners and super-admins can manage roles.");
-    }
-    ensureRoleCanBeAssigned(input.roleName);
-
-    await runMutation("create-role", async () => {
-      ensureActiveOrganizationSelected();
-      const { response, payload } = await requestJson(
-        "/v1/roles",
-        {
-          method: "POST",
-          body: JSON.stringify(input),
-        },
-        12000,
-      );
-
-      if (!response.ok) {
-        throw getRequestError(payload, response, `Failed to create role (${response.status}).`);
-      }
-    });
-  }
-
   async function createTeam(input: { name: string; memberIds: string[] }) {
     if (!getCurrentAccess().canManageTeams) {
-      throw new Error("Only workspace admins can manage teams.");
+      throw new Error(permissionLockReason("teams.manage"));
     }
 
+    let createdTeamId: string | null = null;
     await runMutation("create-team", async () => {
       ensureActiveOrganizationSelected();
       const { response, payload } = await requestJson(
@@ -791,12 +1067,14 @@ export function OrgDashboardProvider({
       if (!response.ok) {
         throw getRequestError(payload, response, `Failed to create team (${response.status}).`);
       }
+      createdTeamId = stringField(isObject(payload) ? payload.team : null, "id");
     });
+    return createdTeamId;
   }
 
-  async function updateTeam(teamId: string, input: { name?: string; memberIds?: string[] }) {
+  async function updateTeam(teamId: string, input: { name?: string; memberIds?: string[]; grantsOrganizationAdmin?: boolean }) {
     if (!getCurrentAccess().canManageTeams) {
-      throw new Error("Only workspace admins can manage teams.");
+      throw new Error(permissionLockReason("teams.manage"));
     }
 
     await runMutation("update-team", async () => {
@@ -818,7 +1096,7 @@ export function OrgDashboardProvider({
 
   async function deleteTeam(teamId: string) {
     if (!getCurrentAccess().canManageTeams) {
-      throw new Error("Only workspace admins can manage teams.");
+      throw new Error(permissionLockReason("teams.manage"));
     }
 
     await runMutation("delete-team", async () => {
@@ -832,58 +1110,24 @@ export function OrgDashboardProvider({
       if (response.status !== 204 && !response.ok) {
         throw getRequestError(payload, response, `Failed to delete team (${response.status}).`);
       }
+      if (activeOrgId) await queryClient.invalidateQueries({ queryKey: permissionsQueryKeys.all(activeOrgId) });
     });
   }
 
-  async function updateRole(roleId: string, input: { roleName?: string; permission?: Record<string, string[]> }) {
-    if (!getCurrentAccess().canManageRoles) {
-      throw new Error("Only workspace owners and super-admins can manage roles.");
-    }
-    if (typeof input.roleName === "string") {
-      ensureRoleCanBeAssigned(input.roleName);
-    }
-
-    await runMutation("update-role", async () => {
-      ensureActiveOrganizationSelected();
-      const { response, payload } = await requestJson(
-        `/v1/roles/${encodeURIComponent(roleId)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(input),
-        },
-        12000,
-      );
-
-      if (!response.ok) {
-        throw getRequestError(payload, response, `Failed to update role (${response.status}).`);
-      }
-    });
-  }
-
-  async function deleteRole(roleId: string) {
-    if (!getCurrentAccess().canManageRoles) {
-      throw new Error("Only workspace owners and super-admins can manage roles.");
-    }
-
-    await runMutation("delete-role", async () => {
-      ensureActiveOrganizationSelected();
-      const { response, payload } = await requestJson(
-        `/v1/roles/${encodeURIComponent(roleId)}`,
-        { method: "DELETE" },
-        12000,
-      );
-
-      if (response.status !== 204 && !response.ok) {
-        throw getRequestError(payload, response, `Failed to delete role (${response.status}).`);
-      }
-    });
-  }
-
+  const fixedScope = Boolean(fixed);
   useEffect(() => {
+    orgLoadRef.current.mounted = true;
+    if (!fixedScope && !sessionHydrated && shouldStartOrgBootRequests(window.location.href, getRequestOrgScope())) {
+      bootRequestsRef.current = startOrgBootRequests();
+    }
     return () => {
-      setRequestOrgScope(null);
+      bootRequestsRef.current = null;
+      orgLoadRef.current.mounted = false;
+      orgLoadRef.current.generation += 1;
+      orgLoadRef.current.switching = false;
+      if (!fixedScope) setRequestOrgScope(null);
     };
-  }, []);
+  }, [fixedScope]);
 
   useEffect(() => {
     pathnameRef.current = pathname;
@@ -893,19 +1137,37 @@ export function OrgDashboardProvider({
   }, [pathname]);
 
   useEffect(() => {
-    if (!sessionHydrated) {
+    if (fixed || !sessionHydrated) {
       return;
     }
 
-    if (!user) {
+    if (orgLoadRef.current.userId !== (user?.id ?? null)) {
+      if (orgLoadRef.current.userId !== null) bootRequestsRef.current = null;
+      orgLoadRef.current.userId = user?.id ?? null;
+      orgLoadRef.current.organizationId = null;
       setRequestOrgScope(null);
+      setOrgDirectory([]);
+      setOrgContext(null);
+    }
+
+    if (!user) {
+      void refreshOrgData();
+      const signInRoute = workbotSignInRoute(window.location.href);
+      if (signInRoute !== "/") {
+        void signOut().then(() => window.location.replace(signInRoute));
+        return;
+      }
       void signOut();
       router.replace("/");
       return;
     }
 
     void refreshOrgData();
-  }, [router, sessionHydrated, user?.id, isSingleOrgMode]);
+    return () => {
+      orgLoadRef.current.generation += 1;
+      orgLoadRef.current.switching = false;
+    };
+  }, [router, sessionHydrated, user?.id, isSingleOrgMode, setupPending, setupOrganizationId, fixed]);
 
   const value: OrgDashboardContextValue = {
     orgSlug: activeOrg?.slug ?? null,
@@ -913,10 +1175,11 @@ export function OrgDashboardProvider({
     orgDirectory,
     activeOrg,
     orgContext,
-    orgSelectionRequired,
-    orgBusy,
+    orgSelectionOpen,
+    orgBusy: (!fixed && orgBusy) || !sessionHydrated || !user || orgLoadRef.current.userId !== user.id,
     orgError,
     mutationBusy,
+    reauthDialogOpen,
     orgSettingsCompletion,
     clearOrgSettingsCompletion,
     refreshOrgData,
@@ -926,30 +1189,38 @@ export function OrgDashboardProvider({
     deleteOrganization,
     switchOrganization,
     inviteMember,
+    invitationSavedWithoutEmail,
+    dismissInvitationSavedWithoutEmail: () => setInvitationSavedWithoutEmail(null),
     startSeatCheckout,
     cancelInvitation,
+    getInvitationLink,
     updateMemberRole,
     removeMember,
+    setMemberOpenWorkWeb,
     transferOwnership,
     createTeam,
     updateTeam,
     deleteTeam,
-    createRole,
-    updateRole,
-    deleteRole,
     runReauthableAction,
   };
 
   return (
     <OrgDashboardContext.Provider value={value}>
-      {children}
-      <ReauthDialog
+      {setupOrganizationId && (orgContext?.organization.id !== setupOrganizationId
+        || activeOrgId !== setupOrganizationId || getRequestOrgScope() !== setupOrganizationId) ? (
+        <div className="grid min-h-[420px] place-content-center gap-3 px-6 text-sm text-gray-600" data-testid="setup-workspace-restoring">
+          <p role={orgError ? "alert" : "status"}>{orgError ?? "Restoring your setup workspace..."}</p>
+          {!orgBusy ? <button type="button" onClick={() => void refreshOrgData()} className="font-medium text-gray-900 underline underline-offset-4">Retry setup workspace</button> : null}
+        </div>
+      ) : children}
+      {!fixed ? <ReauthDialog
         open={reauthDialogOpen}
         user={user}
         orgContext={orgContext}
         onCancel={cancelReauth}
         onVerified={retryReauthMutation}
-      />
+        {...(reauthPrompt ?? {})}
+      /> : null}
     </OrgDashboardContext.Provider>
   );
 }

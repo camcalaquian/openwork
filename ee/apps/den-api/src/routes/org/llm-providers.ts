@@ -1,8 +1,13 @@
-import { and, desc, eq, inArray, isNotNull, isNull, or } from "@openwork-ee/den-db/drizzle"
+import { isDeepStrictEqual } from "node:util"
+import { declarativeDeleteSchema, declarativeResponses, externalKeyParamsSchema, isDuplicateEntry, type ResourceActionContext, type ResourceOrganizationContext } from "./declarative.js"
+import { MICROSOFT_FOUNDRY_PROVIDER_ID } from "@openwork-ee/gateway-catalog"
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "@openwork-ee/den-db/drizzle"
+import { ManagedModelsPolicyError } from "@openwork/types/den/managed-models-policy"
 import {
   AuthUserTable,
   InvitationTable,
   LlmProviderAccessTable,
+  LlmProviderMemberCredentialTable,
   LlmProviderModelTable,
   LlmProviderTable,
   MemberTable,
@@ -10,21 +15,27 @@ import {
 } from "@openwork-ee/den-db/schema"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import type { Hono } from "hono"
-import { describeRoute } from "hono-openapi"
+import { describeRoute, type DescribeRouteOptions } from "hono-openapi"
 import { z } from "zod"
+import { refuseMachineSecrets } from "../../middleware/refuse-machine-secrets.js"
 import { db } from "../../db.js"
 import { CustomProviderConfigError, normalizeCustomProviderConfig } from "../../llm/custom-provider.js"
 import { probeEndpoint, verifyModels } from "../../llm/endpoint-probe.js"
+import { viewOnlyLlmModelConfig, viewOnlyLlmProviderConfig } from "../../llm/llm-provider-config-redaction.js"
 import {
   ProviderCredentialError,
+  bedrockCredentialError,
   decodeProviderCredential,
   listConfiguredEnvKeys,
   readProviderEnvNames,
   resolveProviderCredential,
+  runtimeProviderEnvNames,
+  toRuntimeProviderEnv,
 } from "../../llm/provider-credentials.js"
 import {
   jsonValidator,
   orgMemberRoute,
+  orgPermissionRoute,
   paramValidator,
   queryValidator,
   resolveMemberTeamsMiddleware,
@@ -32,15 +43,22 @@ import {
 import { getModelsDevProvider, listModelsDevProviders } from "../../llm/models-dev.js"
 import type { MemberTeamsContext } from "../../middleware/member-teams.js"
 import { denTypeIdSchema, emptyResponse, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
-import { repairMemberInferenceAccessIfNeeded } from "../../inference.js"
+import { organizationAllowsManagedModels, repairMemberInferenceAccessIfNeeded } from "../../inference.js"
+import { assertOrganizationManagedModelsAllowed } from "../../organization-metadata.js"
+import { listAccessibleLlmProviderAccess, listGrantedLlmProviderMemberIds } from "./llm-provider-access.js"
 import type { OrgRouteVariables } from "./shared.js"
-import { ensureOrganizationAdmin, idParamSchema, memberHasRole, orgAccessFailureStatus } from "./shared.js"
+import { hasPermission, idParamSchema, memberPermissionsForRequest, orgAccessFailureStatus, permissionFailureHeaders, requirePermission } from "./shared.js"
+import { ensureFreshPrivilegedSession } from "../../privileged-session.js"
 
 type LlmProviderId = typeof LlmProviderTable.$inferSelect.id
 type LlmProviderAccessId = typeof LlmProviderAccessTable.$inferSelect.id
 type MemberId = typeof MemberTable.$inferSelect.id
 type TeamId = typeof TeamTable.$inferSelect.id
 type LlmProviderRow = typeof LlmProviderTable.$inferSelect
+type LlmProviderMemberCredentialRow = typeof LlmProviderMemberCredentialTable.$inferSelect
+
+type NonMcpDescribeRouteOptions = DescribeRouteOptions & { "x-mcp": false }
+const describeNonMcpRoute = (options: NonMcpDescribeRouteOptions) => describeRoute(options)
 
 type RouteFailure = {
   status: number
@@ -58,6 +76,9 @@ const providerCatalogParamsSchema = z.object({
 })
 
 const orgLlmProviderParamsSchema = idParamSchema("llmProviderId", "llmProvider")
+const orgLlmProviderMemberCredentialParamsSchema = orgLlmProviderParamsSchema.extend({
+  orgMembershipId: denTypeIdSchema("member"),
+})
 
 const llmProviderListQuerySchema = z.object({
   scope: z.enum(["usable", "manageable"]).optional().default("usable"),
@@ -70,12 +91,11 @@ const llmProviderWriteSchema = z.object({
   modelIds: z.array(z.string().trim().min(1).max(255)).min(1).optional(),
   customConfigText: z.string().trim().min(1).optional(),
   customConfig: z.unknown().optional(),
+  credentialMode: z.enum(["shared", "per_member"]).optional().default("shared"),
   apiKey: z.string().trim().max(65535).optional(),
   apiKeys: z.record(z.string().trim().min(1).max(255), z.string().trim().max(65535)).optional(),
   memberIds: z.array(denTypeIdSchema("member")).max(500).optional().default([]),
   teamIds: z.array(denTypeIdSchema("team")).max(500).optional().default([]),
-  // Grants the whole organization (current and future members) access via a
-  // single org-wide access row instead of materialized member ids.
   allMembers: z.boolean().optional().default(false),
 }).superRefine((value, ctx) => {
   if (value.source === "models_dev") {
@@ -104,6 +124,36 @@ const llmProviderWriteSchema = z.object({
     })
   }
 })
+
+const memberCredentialInputFields = {
+  apiKey: z.string().trim().min(1).max(65535).optional(),
+  apiKeys: z.record(
+    z.string().trim().min(1).max(255),
+    z.string().trim().min(1).max(65535),
+  ).refine((value) => Object.keys(value).length > 0, "Provide at least one credential.").optional(),
+}
+
+function requireExactlyOneCredential(
+  value: { apiKey?: string; apiKeys?: Record<string, string> },
+  ctx: z.RefinementCtx,
+) {
+  if ((value.apiKey === undefined) === (value.apiKeys === undefined)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Provide exactly one of apiKey or apiKeys.",
+    })
+  }
+}
+
+const memberCredentialWriteSchema = z.object(memberCredentialInputFields)
+  .superRefine(requireExactlyOneCredential)
+
+const adminMemberCredentialWriteSchema = z.object({
+  ...memberCredentialInputFields,
+  externalPrincipalId: z.string().trim().min(1).max(255).optional(),
+  externalCredentialId: z.string().trim().min(1).max(255).optional(),
+  expectedVersion: z.number().int().positive().optional(),
+}).superRefine(requireExactlyOneCredential)
 
 const endpointProbeRequestSchema = z.object({
   api: z.string().trim().min(1).max(2048),
@@ -137,12 +187,19 @@ const providerCatalogResponseSchema = z.object({
   provider: z.object({}).passthrough(),
 }).meta({ ref: "LlmProviderCatalogResponse" })
 
+const configRedactedSchema = z.boolean().optional().describe("True when the caller can't edit the provider and isn't granted it: providerConfig has only id, name and npm, model configs only id, name and limit, env key lists are empty and hasApiKey is false.")
 const llmProviderListResponseSchema = z.object({
-  llmProviders: z.array(z.object({}).passthrough()),
+  llmProviders: z.array(z.object({ configRedacted: configRedactedSchema }).passthrough()),
 }).meta({ ref: "LlmProviderListResponse" })
 
+const memberCredentialConnectionSchema = z.object({
+  state: z.enum(["missing", "active", "blocked", "stale", "error"]),
+})
 const llmProviderResponseSchema = z.object({
-  llmProvider: z.object({}).passthrough(),
+  llmProvider: z.object({
+    memberCredential: memberCredentialConnectionSchema.optional(),
+    configRedacted: configRedactedSchema,
+  }).passthrough(),
 }).meta({ ref: "LlmProviderResponse" })
 
 const providerCatalogUnavailableSchema = z.object({
@@ -155,6 +212,40 @@ const conflictSchema = z.object({
   message: z.string().optional(),
 }).meta({ ref: "ConflictError" })
 
+const memberCredentialStateSchema = z.enum(["active", "blocked", "stale", "error"])
+const memberCredentialSummarySchema = z.object({
+  state: memberCredentialStateSchema,
+  version: z.number().int().positive(),
+  updatedAt: z.string().datetime(),
+}).meta({ ref: "LlmProviderMemberCredentialSummary" })
+const memberCredentialListResponseSchema = z.object({
+  memberCredentials: z.array(z.object({
+    orgMembershipId: denTypeIdSchema("member"),
+    state: z.enum(["missing", "active", "blocked", "stale", "error"]),
+    externalPrincipalId: z.string().nullable(),
+    externalCredentialId: z.string().nullable(),
+    version: z.number().int().positive().nullable(),
+    updatedAt: z.string().datetime().nullable(),
+  })),
+}).meta({ ref: "LlmProviderMemberCredentialListResponse" })
+const memberCredentialDeleteResponseSchema = z.object({
+  ok: z.literal(true),
+}).meta({ ref: "LlmProviderMemberCredentialDeleteResponse" })
+const versionConflictSchema = z.object({
+  error: z.literal("version_conflict"),
+}).meta({ ref: "LlmProviderCredentialVersionConflictError" })
+const notPerMemberSchema = z.object({
+  error: z.literal("not_per_member"),
+}).meta({ ref: "LlmProviderNotPerMemberError" })
+const credentialBlockedSchema = z.object({
+  error: z.literal("credential_blocked"),
+}).meta({ ref: "LlmProviderCredentialBlockedError" })
+const memberCredentialBadRequestSchema = z.union([
+  invalidRequestSchema,
+  notPerMemberSchema,
+  z.object({ error: z.literal("invalid_api_keys"), message: z.string().optional() }),
+])
+
 function createFailure(status: number, error: string, message?: string): RouteFailure {
   return { status, error, message }
 }
@@ -163,15 +254,26 @@ function isRouteFailure(value: unknown): value is RouteFailure {
   return typeof value === "object" && value !== null && "status" in value && "error" in value
 }
 
-function isOrganizationAdmin(payload: { currentMember: { isOwner: boolean; role: string } }) {
-  return payload.currentMember.isOwner || memberHasRole(payload.currentMember.role, "admin")
-}
-
-function canManageLlmProvider(
-  payload: { currentMember: { id: MemberId; isOwner: boolean; role: string } },
+async function authorizeLlmProviderChange(
+  c: ResourceActionContext,
+  payload: ResourceOrganizationContext,
   provider: LlmProviderRow,
+  key: "llm_providers.update" | "llm_providers.delete",
+  message: string,
 ) {
-  return isOrganizationAdmin(payload) || provider.createdByOrgMembershipId === payload.currentMember.id
+  if (await hasPermission(c, key)) {
+    const permission = await requirePermission(c, key)
+    if (permission.ok) return null
+    return c.json(permission.response, orgAccessFailureStatus(permission.response), permissionFailureHeaders(permission.response))
+  }
+
+  if (provider.createdByOrgMembershipId !== payload.currentMember.id) return c.json({ error: "forbidden", message }, 403)
+  const permissions = await memberPermissionsForRequest(c)
+  if (permissions?.isAdmin || permissions?.isOwner) {
+    const fresh = ensureFreshPrivilegedSession(c)
+    if (!fresh.ok) return c.json(fresh.response, 403)
+  }
+  return null
 }
 
 async function canAccessLlmProvider(input: {
@@ -180,10 +282,10 @@ async function canAccessLlmProvider(input: {
   currentMemberId: MemberId
   memberTeams: Array<{ id: TeamId }>
 }) {
-  const access = await listAccessibleProviderAccess({
+  const access = await listAccessibleLlmProviderAccess({
     organizationId: input.organizationId,
     currentMemberId: input.currentMemberId,
-    memberTeams: input.memberTeams,
+    teamIds: input.memberTeams.map((team) => team.id),
   })
 
   return access.some((entry) => entry.llmProviderId === input.llmProviderId)
@@ -203,39 +305,6 @@ function parseMemberId(value: string) {
 
 function parseTeamId(value: string) {
   return normalizeDenTypeId("team", value)
-}
-
-async function listAccessibleProviderAccess(input: {
-  organizationId: typeof LlmProviderTable.$inferSelect.organizationId
-  currentMemberId: MemberId
-  memberTeams: Array<{ id: TeamId }>
-}) {
-  const teamIds = input.memberTeams.map((team) => team.id)
-  // A row with neither member nor team is an org-wide ("everyone") grant.
-  const everyoneGrant = and(
-    isNull(LlmProviderAccessTable.orgMembershipId),
-    isNull(LlmProviderAccessTable.teamId),
-  )
-  const accessWhere = and(
-    eq(LlmProviderTable.organizationId, input.organizationId),
-    or(
-      eq(LlmProviderAccessTable.orgMembershipId, input.currentMemberId),
-      ...(teamIds.length > 0 ? [inArray(LlmProviderAccessTable.teamId, teamIds)] : []),
-      everyoneGrant,
-    ),
-  )
-
-  return db
-    .select({
-      id: LlmProviderAccessTable.id,
-      llmProviderId: LlmProviderAccessTable.llmProviderId,
-      orgMembershipId: LlmProviderAccessTable.orgMembershipId,
-      teamId: LlmProviderAccessTable.teamId,
-      createdAt: LlmProviderAccessTable.createdAt,
-    })
-    .from(LlmProviderAccessTable)
-    .innerJoin(LlmProviderTable, eq(LlmProviderAccessTable.llmProviderId, LlmProviderTable.id))
-    .where(accessWhere)
 }
 
 async function resolveMemberIds(input: {
@@ -303,7 +372,7 @@ function resolveCredentialColumn(input: {
   apiKeys?: Record<string, string>
 }) {
   try {
-    return resolveProviderCredential({
+    const value = resolveProviderCredential({
       envNames: readProviderEnvNames(input.providerConfig),
       existing: input.existingProvider
         ? {
@@ -314,6 +383,10 @@ function resolveCredentialColumn(input: {
       apiKey: input.apiKey,
       apiKeys: input.apiKeys,
     })
+    const credentialChanged = input.apiKey !== undefined || input.apiKeys !== undefined
+    const settingsError = credentialChanged ? bedrockCredentialError(input.providerConfig, value) : null
+    if (settingsError) throw new ProviderCredentialError(settingsError)
+    return value
   } catch (error) {
     if (error instanceof ProviderCredentialError) {
       throw createFailure(400, "invalid_api_keys", error.message)
@@ -321,6 +394,130 @@ function resolveCredentialColumn(input: {
 
     throw error
   }
+}
+
+function resolveMemberCredentialSecret(
+  provider: Pick<LlmProviderRow, "providerConfig">,
+  input: z.infer<typeof memberCredentialWriteSchema>,
+) {
+  const secret = resolveCredentialColumn({
+    providerConfig: provider.providerConfig,
+    existingProvider: null,
+    apiKey: input.apiKey,
+    apiKeys: input.apiKeys,
+  })
+  if (!secret) {
+    throw createFailure(400, "invalid_api_keys", "Provide a non-empty credential.")
+  }
+  return secret
+}
+
+function memberCredentialSummary(credential: LlmProviderMemberCredentialRow) {
+  return {
+    state: credential.state,
+    version: credential.version,
+    updatedAt: credential.updatedAt.toISOString(),
+  }
+}
+
+type MemberCredentialWriteResult = {
+  status: "ok"
+  credential: LlmProviderMemberCredentialRow
+} | {
+  status: "version_conflict"
+} | {
+  status: "blocked"
+}
+
+async function upsertMemberCredential(input: {
+  organizationId: LlmProviderMemberCredentialRow["organizationId"]
+  llmProviderId: LlmProviderId
+  orgMembershipId: MemberId
+  secret: string
+  createdBy: LlmProviderMemberCredentialRow["createdBy"]
+  allowBlockedOverwrite: boolean
+  externalPrincipalId?: string
+  externalCredentialId?: string
+  expectedVersion?: number
+}): Promise<MemberCredentialWriteResult> {
+  return db.transaction(async (tx): Promise<MemberCredentialWriteResult> => {
+    const rows = await tx
+      .select()
+      .from(LlmProviderMemberCredentialTable)
+      .where(and(
+        eq(LlmProviderMemberCredentialTable.organizationId, input.organizationId),
+        eq(LlmProviderMemberCredentialTable.llmProviderId, input.llmProviderId),
+        eq(LlmProviderMemberCredentialTable.orgMembershipId, input.orgMembershipId),
+      ))
+      .limit(1)
+      .for("update")
+    const existing = rows[0]
+    if (existing?.state === "blocked" && !input.allowBlockedOverwrite) {
+      return { status: "blocked" }
+    }
+    if (input.expectedVersion !== undefined && existing?.version !== input.expectedVersion) {
+      return { status: "version_conflict" }
+    }
+
+    const updatedAt = new Date()
+    if (existing) {
+      const credential: LlmProviderMemberCredentialRow = {
+        ...existing,
+        secret: input.secret,
+        externalPrincipalId: input.externalPrincipalId ?? existing.externalPrincipalId,
+        externalCredentialId: input.externalCredentialId ?? existing.externalCredentialId,
+        state: "active",
+        version: existing.version + 1,
+        createdBy: input.createdBy,
+        updatedAt,
+      }
+      await tx
+        .update(LlmProviderMemberCredentialTable)
+        .set({
+          secret: credential.secret,
+          externalPrincipalId: credential.externalPrincipalId,
+          externalCredentialId: credential.externalCredentialId,
+          state: credential.state,
+          version: credential.version,
+          createdBy: credential.createdBy,
+          updatedAt,
+        })
+        .where(eq(LlmProviderMemberCredentialTable.id, existing.id))
+      return { status: "ok", credential }
+    }
+
+    const credential: LlmProviderMemberCredentialRow = {
+      id: createDenTypeId("llmProviderMemberCredential"),
+      organizationId: input.organizationId,
+      llmProviderId: input.llmProviderId,
+      orgMembershipId: input.orgMembershipId,
+      secret: input.secret,
+      externalPrincipalId: input.externalPrincipalId ?? null,
+      externalCredentialId: input.externalCredentialId ?? null,
+      state: "active",
+      version: 1,
+      createdBy: input.createdBy,
+      createdAt: updatedAt,
+      updatedAt,
+    }
+    await tx.insert(LlmProviderMemberCredentialTable).values(credential)
+    return { status: "ok", credential }
+  })
+}
+
+async function getLlmProvider(input: {
+  organizationId: LlmProviderRow["organizationId"]
+  llmProviderId: LlmProviderId
+}) {
+  const rows = await db
+    .select()
+    .from(LlmProviderTable)
+    .where(and(
+      eq(LlmProviderTable.organizationId, input.organizationId),
+      eq(LlmProviderTable.id, input.llmProviderId),
+    ))
+    .limit(1)
+  return rows[0] ?? null
 }
 
 async function normalizeLlmProviderInput(
@@ -332,12 +529,12 @@ async function normalizeLlmProviderInput(
     if (!provider) {
       throw createFailure(404, "provider_not_found", "The selected provider was not found in models.dev.")
     }
+    if (provider.npm === "@ai-sdk/amazon-bedrock/mantle" || provider.id === MICROSOFT_FOUNDRY_PROVIDER_ID) {
+      throw createFailure(400, "gateway_only_provider", `${provider.name} is available through AI Gateway, not Bring your own keys.`)
+    }
 
     const requestedModelIds = [...new Set(input.modelIds ?? [])]
     const modelsById = new Map(provider.models.map((model) => [model.id, model]))
-    // Azure model lists come from the resource's *deployments*, which admins
-    // can name anything — accept ids outside the models.dev catalog for
-    // Azure providers instead of rejecting the save.
     const allowDeploymentIds = provider.npm === "@ai-sdk/azure"
     const models = requestedModelIds.map((modelId) => {
       const model = modelsById.get(modelId)
@@ -402,12 +599,13 @@ async function loadLlmProviders(input: {
   currentMemberId: MemberId
   memberTeams: Array<{ id: TeamId }>
   isAdmin: boolean
+  canUpdateAll: boolean
   scope: "usable" | "manageable"
 }) {
-  const accessibleAccess = await listAccessibleProviderAccess({
+  const accessibleAccess = await listAccessibleLlmProviderAccess({
     organizationId: input.organizationId,
     currentMemberId: input.currentMemberId,
-    memberTeams: input.memberTeams,
+    teamIds: input.memberTeams.map((team) => team.id),
   })
 
   const accessibleProviderIds = [...new Set(accessibleAccess.map((entry) => entry.llmProviderId))]
@@ -427,10 +625,11 @@ async function loadLlmProviders(input: {
         inArray(LlmProviderTable.id, accessibleProviderIds),
       )
 
+  const managedModelsAllowed = await organizationAllowsManagedModels(input.organizationId)
   const providers = await db
     .select()
     .from(LlmProviderTable)
-    .where(providerWhere)
+    .where(and(providerWhere, managedModelsAllowed ? undefined : sql`${LlmProviderTable.source} <> 'openwork'`))
     .orderBy(desc(LlmProviderTable.updatedAt))
 
   if (providers.length === 0) {
@@ -438,10 +637,24 @@ async function loadLlmProviders(input: {
   }
 
   const providerIds = providers.map((provider) => provider.id)
-  const models = await db
-    .select()
-    .from(LlmProviderModelTable)
-    .where(inArray(LlmProviderModelTable.llmProviderId, providerIds))
+  const [models, myCredentials] = await Promise.all([
+    db
+      .select()
+      .from(LlmProviderModelTable)
+      .where(inArray(LlmProviderModelTable.llmProviderId, providerIds)),
+    input.scope === "usable"
+      ? db
+          .select({ llmProviderId: LlmProviderMemberCredentialTable.llmProviderId })
+          .from(LlmProviderMemberCredentialTable)
+          .where(and(
+            eq(LlmProviderMemberCredentialTable.organizationId, input.organizationId),
+            eq(LlmProviderMemberCredentialTable.orgMembershipId, input.currentMemberId),
+            eq(LlmProviderMemberCredentialTable.state, "active"),
+            inArray(LlmProviderMemberCredentialTable.llmProviderId, providerIds),
+          ))
+      : Promise.resolve([]),
+  ])
+  const myCredentialProviderIds = new Set(myCredentials.map((credential) => credential.llmProviderId))
 
   const memberAccessRows = await db
     .select({
@@ -509,7 +722,6 @@ async function loadLlmProviders(input: {
     teamAccessByProviderId.set(row.access.llmProviderId, existing)
   }
 
-  // Org-wide grants: one access row per provider with neither member nor team.
   const everyoneAccessRows = await db
     .select({
       llmProviderId: LlmProviderAccessTable.llmProviderId,
@@ -534,21 +746,36 @@ async function loadLlmProviders(input: {
     accessibleViaByProviderId.set(row.llmProviderId, existing)
   }
 
-  return providers.map((provider) => ({
+  const accessibleProviderIdSet = new Set(accessibleProviderIds)
+  const mayManage = (provider: LlmProviderRow) => input.canUpdateAll || provider.createdByOrgMembershipId === input.currentMemberId
+  const mayReadStoredConfig = (provider: LlmProviderRow) => mayManage(provider) || accessibleProviderIdSet.has(provider.id)
+
+  return providers.map((provider) => {
+    const storedConfig = mayReadStoredConfig(provider)
+    const identities = mayManage(provider)
+    return {
     ...provider,
-    hasApiKey: Boolean(provider.apiKey && provider.apiKey.trim().length > 0),
-    configuredEnvKeys: listConfiguredEnvKeys(provider.apiKey, readProviderEnvNames(provider.providerConfig ?? {})),
+    providerConfig: storedConfig ? provider.providerConfig : viewOnlyLlmProviderConfig(provider.providerConfig ?? {}),
+    configRedacted: !storedConfig,
+    ...(input.scope === "usable" ? {
+      hasMyCredential: provider.credentialMode === "per_member" && myCredentialProviderIds.has(provider.id),
+    } : {}),
+    hasApiKey: storedConfig && Boolean(provider.apiKey && provider.apiKey.trim().length > 0),
+    configuredEnvKeys: storedConfig ? listConfiguredEnvKeys(provider.apiKey, readProviderEnvNames(provider.providerConfig ?? {})) : [],
+    runtimeEnvKeys: storedConfig ? runtimeProviderEnvNames({ ...provider, providerConfig: provider.providerConfig ?? {} }) : [],
     models: (modelsByProviderId.get(provider.id) ?? [])
       .map((model) => ({
         id: model.modelId,
         name: model.name,
-        config: model.modelConfig,
+        config: storedConfig ? model.modelConfig : viewOnlyLlmModelConfig(model.modelConfig ?? {}),
         createdAt: model.createdAt,
       }))
       .sort((left, right) => left.name.localeCompare(right.name)),
     access: {
       allMembers: everyoneProviderIds.has(provider.id),
+      membersHidden: !identities,
       members: (memberAccessByProviderId.get(provider.id) ?? []).map((row) => {
+        if (!identities) return { id: row.access.id, orgMembershipId: row.member.id, createdAt: row.access.createdAt }
         const email = row.user?.email ?? row.invitation?.email ?? "invited@example.com"
         return {
           id: row.access.id,
@@ -572,13 +799,420 @@ async function loadLlmProviders(input: {
       })),
     },
     accessibleVia: accessibleViaByProviderId.get(provider.id) ?? { orgMembershipIds: [], teamIds: [] },
-  }))
+    }
+  })
+}
+
+export type LlmProviderWriteInput = z.infer<typeof llmProviderWriteSchema>
+
+export async function createLlmProvider(c: ResourceActionContext, payload: ResourceOrganizationContext, input: z.infer<typeof llmProviderWriteSchema>, externalKey?: string, preferredId?: LlmProviderId) {
+
+  try {
+    const normalized = await normalizeLlmProviderInput(input)
+    const memberIds = await resolveMemberIds({
+      organizationId: payload.organization.id,
+      values: input.memberIds,
+    })
+    const teamIds = await resolveTeamIds({
+      organizationId: payload.organization.id,
+      values: input.teamIds,
+    })
+
+    const llmProviderId = preferredId ?? createDenTypeId("llmProvider")
+    const protectedMemberIds = [...new Set([payload.currentMember.id, ...memberIds])]
+    const now = new Date()
+
+    await db.transaction(async (tx) => {
+      await tx.insert(LlmProviderTable).values({
+        externalKey,
+        id: llmProviderId,
+        organizationId: payload.organization.id,
+        createdByOrgMembershipId: payload.currentMember.id,
+        source: normalized.source,
+        providerId: normalized.providerId,
+        name: normalized.name,
+        providerConfig: normalized.providerConfig,
+        credentialMode: input.credentialMode,
+        apiKey: normalized.apiKey,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      if (normalized.models.length > 0) {
+        await tx.insert(LlmProviderModelTable).values(
+          normalized.models.map((model) => ({
+            id: createDenTypeId("llmProviderModel"),
+            llmProviderId,
+            modelId: model.id,
+            name: model.name,
+            modelConfig: model.config,
+            createdAt: now,
+          })),
+        )
+      }
+
+      const accessRows = input.allMembers
+        ? [
+            {
+              id: createDenTypeId("llmProviderAccess"),
+              llmProviderId,
+              orgMembershipId: null,
+              teamId: null,
+              createdAt: now,
+            },
+            {
+              id: createDenTypeId("llmProviderAccess"),
+              llmProviderId,
+              orgMembershipId: payload.currentMember.id,
+              teamId: null,
+              createdAt: now,
+            },
+          ]
+        : [
+        ...protectedMemberIds.map((orgMembershipId) => ({
+          id: createDenTypeId("llmProviderAccess"),
+          llmProviderId,
+          orgMembershipId,
+          teamId: null,
+          createdAt: now,
+        })),
+        ...teamIds.map((teamId) => ({
+          id: createDenTypeId("llmProviderAccess"),
+          llmProviderId,
+          orgMembershipId: null,
+          teamId,
+          createdAt: now,
+        })),
+      ]
+
+      if (accessRows.length > 0) {
+        await tx.insert(LlmProviderAccessTable).values(accessRows)
+      }
+    })
+
+    return c.json({
+      llmProvider: {
+        id: llmProviderId,
+        externalKey: externalKey ?? null,
+        organizationId: payload.organization.id,
+        createdByOrgMembershipId: payload.currentMember.id,
+        source: normalized.source,
+        providerId: normalized.providerId,
+        name: normalized.name,
+        providerConfig: normalized.providerConfig,
+        credentialMode: input.credentialMode,
+        hasApiKey: Boolean(normalized.apiKey),
+        configuredEnvKeys: listConfiguredEnvKeys(normalized.apiKey, readProviderEnvNames(normalized.providerConfig)),
+        runtimeEnvKeys: runtimeProviderEnvNames({ id: llmProviderId, ...normalized }),
+        createdAt: now,
+        updatedAt: now,
+      },
+    }, 201)
+  } catch (error) {
+    if (isRouteFailure(error)) {
+      return c.json(
+        { error: error.error, message: error.message },
+        { status: error.status as 400 | 404 },
+      )
+    }
+
+    throw error
+  }
+}
+
+export async function updateLlmProvider(c: ResourceActionContext, payload: ResourceOrganizationContext, rawId: string, input: z.infer<typeof llmProviderWriteSchema>, scope: { models?: boolean; access?: boolean } = {}) {
+  const writeModels = scope.models ?? true
+  const writeAccess = scope.access ?? true
+
+  let llmProviderId: LlmProviderId
+  try {
+    llmProviderId = parseLlmProviderId(rawId)
+  } catch {
+    return c.json({ error: "llm_provider_not_found" }, 404)
+  }
+
+  const providerRows = await db
+    .select()
+    .from(LlmProviderTable)
+    .where(and(eq(LlmProviderTable.id, llmProviderId), eq(LlmProviderTable.organizationId, payload.organization.id)))
+    .limit(1)
+
+  const provider = providerRows[0]
+  if (!provider) {
+    return c.json({ error: "llm_provider_not_found" }, 404)
+  }
+
+  const denied = await authorizeLlmProviderChange(c, payload, provider, "llm_providers.update", "Only the provider creator or a workspace admin can update providers.")
+  if (denied) return denied
+
+  try {
+    const normalized = await normalizeLlmProviderInput(input, provider)
+    const memberIds = await resolveMemberIds({
+      organizationId: payload.organization.id,
+      values: input.memberIds,
+    })
+    const teamIds = await resolveTeamIds({
+      organizationId: payload.organization.id,
+      values: input.teamIds,
+    })
+    const protectedMemberIds = [...new Set([provider.createdByOrgMembershipId, ...memberIds])]
+    const updatedAt = new Date()
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(LlmProviderTable)
+        .set({
+          source: normalized.source,
+          providerId: normalized.providerId,
+          name: normalized.name,
+          providerConfig: normalized.providerConfig,
+          credentialMode: input.credentialMode,
+          apiKey: normalized.apiKey,
+          updatedAt,
+        })
+        .where(eq(LlmProviderTable.id, provider.id))
+
+      if (provider.credentialMode !== input.credentialMode) {
+        await tx
+          .delete(LlmProviderMemberCredentialTable)
+          .where(eq(LlmProviderMemberCredentialTable.llmProviderId, provider.id))
+      }
+
+      const storedModels = writeModels ? await tx.select().from(LlmProviderModelTable).where(eq(LlmProviderModelTable.llmProviderId, provider.id)) : []
+      const wantedModels = new Map((writeModels ? normalized.models : []).map((model) => [model.id, model]))
+      const keptModels = new Set<string>()
+      const removedModels: Array<(typeof storedModels)[number]["id"]> = []
+      for (const row of storedModels) {
+        const model = wantedModels.get(row.modelId)
+        if (!model || keptModels.has(row.modelId)) {
+          removedModels.push(row.id)
+          continue
+        }
+        keptModels.add(row.modelId)
+        if (row.name !== model.name || !isDeepStrictEqual(row.modelConfig, model.config)) {
+          await tx.update(LlmProviderModelTable).set({ name: model.name, modelConfig: model.config }).where(eq(LlmProviderModelTable.id, row.id))
+        }
+      }
+      if (removedModels.length > 0) await tx.delete(LlmProviderModelTable).where(inArray(LlmProviderModelTable.id, removedModels))
+      const addedModels = writeModels ? normalized.models.filter((model) => !keptModels.has(model.id)) : []
+      if (addedModels.length > 0) {
+        await tx.insert(LlmProviderModelTable).values(
+          addedModels.map((model) => ({
+            id: createDenTypeId("llmProviderModel"),
+            llmProviderId: provider.id,
+            modelId: model.id,
+            name: model.name,
+            modelConfig: model.config,
+            createdAt: updatedAt,
+          })),
+        )
+      }
+
+      const wantedAccess = !writeAccess ? [] : input.allMembers
+        ? [{ orgMembershipId: null, teamId: null }, { orgMembershipId: provider.createdByOrgMembershipId, teamId: null }]
+        : [
+            ...protectedMemberIds.map((orgMembershipId) => ({ orgMembershipId, teamId: null })),
+            ...teamIds.map((teamId) => ({ orgMembershipId: null, teamId })),
+          ]
+      const accessKey = (row: { orgMembershipId: string | null; teamId: string | null }) => row.orgMembershipId ? `member:${row.orgMembershipId}` : row.teamId ? `team:${row.teamId}` : "org"
+      const wantedAccessKeys = new Set(wantedAccess.map(accessKey))
+      const storedAccess = writeAccess ? await tx.select().from(LlmProviderAccessTable).where(eq(LlmProviderAccessTable.llmProviderId, provider.id)) : []
+      const keptAccess = new Set<string>()
+      const removedAccess = storedAccess.filter((row) => {
+        const key = accessKey(row)
+        if (!wantedAccessKeys.has(key) || keptAccess.has(key)) return true
+        keptAccess.add(key)
+        return false
+      }).map((row) => row.id)
+      if (removedAccess.length > 0) await tx.delete(LlmProviderAccessTable).where(inArray(LlmProviderAccessTable.id, removedAccess))
+      const accessRows = wantedAccess.filter((row) => !keptAccess.has(accessKey(row))).map((row) => ({
+        id: createDenTypeId("llmProviderAccess"),
+        llmProviderId: provider.id,
+        orgMembershipId: row.orgMembershipId,
+        teamId: row.teamId,
+        createdAt: updatedAt,
+      }))
+      if (accessRows.length > 0) {
+        await tx.insert(LlmProviderAccessTable).values(accessRows)
+      }
+    })
+
+    return c.json({
+      llmProvider: {
+        ...provider,
+        source: normalized.source,
+        providerId: normalized.providerId,
+        name: normalized.name,
+        providerConfig: normalized.providerConfig,
+        credentialMode: input.credentialMode,
+        apiKey: undefined,
+        hasApiKey: Boolean(normalized.apiKey),
+        configuredEnvKeys: listConfiguredEnvKeys(normalized.apiKey, readProviderEnvNames(normalized.providerConfig)),
+        runtimeEnvKeys: runtimeProviderEnvNames({ id: provider.id, ...normalized }),
+        updatedAt,
+      },
+    })
+  } catch (error) {
+    if (isRouteFailure(error)) {
+      return c.json(
+        { error: error.error, message: error.message },
+        { status: error.status as 400 | 404 },
+      )
+    }
+
+    throw error
+  }
+}
+
+export async function deleteLlmProvider(c: ResourceActionContext, payload: ResourceOrganizationContext, rawId: string) {
+
+  let llmProviderId: LlmProviderId
+  try {
+    llmProviderId = parseLlmProviderId(rawId)
+  } catch {
+    return c.json({ error: "llm_provider_not_found" }, 404)
+  }
+
+  const providerRows = await db
+    .select()
+    .from(LlmProviderTable)
+    .where(and(eq(LlmProviderTable.id, llmProviderId), eq(LlmProviderTable.organizationId, payload.organization.id)))
+    .limit(1)
+
+  const provider = providerRows[0]
+  if (!provider) {
+    return c.json({ error: "llm_provider_not_found" }, 404)
+  }
+
+  const denied = await authorizeLlmProviderChange(c, payload, provider, "llm_providers.delete", "Only the provider creator or a workspace admin can delete providers.")
+  if (denied) return denied
+
+  await db.transaction(async (tx) => {
+    await tx.delete(LlmProviderMemberCredentialTable).where(eq(LlmProviderMemberCredentialTable.llmProviderId, provider.id))
+    await tx.delete(LlmProviderAccessTable).where(eq(LlmProviderAccessTable.llmProviderId, provider.id))
+    await tx.delete(LlmProviderModelTable).where(eq(LlmProviderModelTable.llmProviderId, provider.id))
+    await tx.delete(LlmProviderTable).where(eq(LlmProviderTable.id, provider.id))
+  })
+
+  return c.body(null, 204)
 }
 
 export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVariables & Partial<MemberTeamsContext> }>(app: Hono<T>) {
+
+  app.get(
+    "/v1/llm-providers/by-key/:externalKey",
+    describeRoute({ "x-mcp": true, tags: ["LLM Providers"], summary: "Read llm-providers by stable key", description: "Reads the LLM provider identified by the stable externalKey assigned through declarative provisioning. Requires the View all providers permission. Callers who can't edit the provider (no Edit any provider permission, not its creator) and aren't granted it get configRedacted: true, providerConfig with only id, name and npm, model configs with only id, name and limit, empty configuredEnvKeys and runtimeEnvKeys, and hasApiKey false. People's names and emails in access are only returned to callers who can edit the provider; others get access.membersHidden: true and member entries without identities.", responses: {
+      200: jsonResponse("Resource configuration.", llmProviderResponseSchema),
+      404: jsonResponse("Resource not found.", notFoundSchema),
+    } }),
+    orgPermissionRoute("llm_providers.view"),
+    paramValidator(externalKeyParamsSchema),
+    resolveMemberTeamsMiddleware,
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const [row] = await db.select().from(LlmProviderTable).where(and(eq(LlmProviderTable.organizationId, payload.organization.id), eq(LlmProviderTable.externalKey, c.req.valid("param").externalKey))).limit(1)
+      if (!row) return c.json({ error: "llm_provider_not_found" }, 404)
+      const providers = await loadLlmProviders({ organizationId: payload.organization.id, currentMemberId: payload.currentMember.id, memberTeams: c.get("memberTeams") ?? [], isAdmin: true, canUpdateAll: await hasPermission(c, "llm_providers.update"), scope: "manageable" })
+      const value = providers.find((provider) => provider.id === row.id)
+      if (!value) return c.json({ error: "llm_provider_not_found" }, 404)
+      return c.json({ llmProvider: { ...value, apiKey: undefined } })
+    },
+  )
+
+  app.get(
+    "/v1/llm-providers/:llmProviderId",
+    describeRoute({ "x-mcp": true, tags: ["LLM Providers"], summary: "Read llm-providers by id", description: "Reads a single LLM provider by id. Requires the View all providers permission. Callers who can't edit the provider (no Edit any provider permission, not its creator) and aren't granted it get configRedacted: true, providerConfig with only id, name and npm, model configs with only id, name and limit, empty configuredEnvKeys and runtimeEnvKeys, and hasApiKey false. People's names and emails in access are only returned to callers who can edit the provider; others get access.membersHidden: true and member entries without identities.", responses: {
+      200: jsonResponse("Resource configuration.", llmProviderResponseSchema),
+      404: jsonResponse("Resource not found.", notFoundSchema),
+    } }),
+    orgPermissionRoute("llm_providers.view"),
+    paramValidator(orgLlmProviderParamsSchema),
+    resolveMemberTeamsMiddleware,
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const [row] = await db.select().from(LlmProviderTable).where(and(eq(LlmProviderTable.organizationId, payload.organization.id), eq(LlmProviderTable.id, parseLlmProviderId(c.req.valid("param").llmProviderId)))).limit(1)
+      if (!row) return c.json({ error: "llm_provider_not_found" }, 404)
+      const providers = await loadLlmProviders({ organizationId: payload.organization.id, currentMemberId: payload.currentMember.id, memberTeams: c.get("memberTeams") ?? [], isAdmin: true, canUpdateAll: await hasPermission(c, "llm_providers.update"), scope: "manageable" })
+      const value = providers.find((provider) => provider.id === row.id)
+      if (!value) return c.json({ error: "llm_provider_not_found" }, 404)
+      return c.json({ llmProvider: { ...value, apiKey: undefined } })
+    },
+  )
+
+  app.put(
+    "/v1/llm-providers/by-key/:externalKey",
+    describeRoute({
+      "x-mcp": true,
+      tags: ["LLM Providers"],
+      summary: "Apply llm-providers by stable key",
+      description: "Creates or replaces an organization-scoped resource. Names do not identify resources; existing unkeyed resources are never adopted automatically. Assignments are replaced. Omitted write-only secrets are preserved. Concurrent writes are last-write-wins; conditional headers are not supported on this route.",
+      responses: declarativeResponses(llmProviderResponseSchema),
+    }),
+    orgPermissionRoute("llm_providers.update"),
+    refuseMachineSecrets(["apiKey", "apiKeys"]),
+    paramValidator(externalKeyParamsSchema),
+    jsonValidator(llmProviderWriteSchema),
+    async (c) => {
+      const payload = c.get("organizationContext")
+      if (c.req.header("If-Match") || c.req.header("If-None-Match")) {
+        return c.json({ error: "unsupported_precondition", message: "This endpoint uses last-write-wins. Serialize configuration writers." }, 400)
+      }
+      const { externalKey } = c.req.valid("param")
+      const input = c.req.valid("json")
+      if (input.apiKey === "") {
+        return c.json({
+          error: "invalid_api_keys",
+          message: "apiKey is blank. Omit apiKey to keep the stored credential, or clear it explicitly with apiKeys.",
+        }, 400)
+      }
+      const [existing] = await db.select().from(LlmProviderTable).where(and(
+        eq(LlmProviderTable.organizationId, payload.organization.id),
+        eq(LlmProviderTable.externalKey, externalKey),
+      )).limit(1)
+      try {
+        if (existing) return await updateLlmProvider(c, payload, existing.id, input)
+        return await createLlmProvider(c, payload, input, externalKey)
+      } catch (error) {
+        if (!isDuplicateEntry(error)) throw error
+        const [winner] = await db.$primary.select().from(LlmProviderTable).where(and(
+        eq(LlmProviderTable.organizationId, payload.organization.id),
+        eq(LlmProviderTable.externalKey, externalKey),
+      )).limit(1)
+        if (winner) return updateLlmProvider(c, payload, winner.id, input)
+        return c.json({ error: "resource_conflict", message: "The resource name is already in use by another identity." }, 409)
+      }
+    },
+  )
+
+  app.delete(
+    "/v1/llm-providers/by-key/:externalKey",
+    describeRoute({
+      "x-mcp": true,
+      tags: ["LLM Providers"],
+      summary: "Delete llm-providers by stable key",
+      description: "Deletes the LLM provider identified by its stable externalKey. Idempotent: deleting a key that does not exist is reported as already removed.",
+      responses: { 200: jsonResponse("Idempotent deletion result.", declarativeDeleteSchema) },
+    }),
+    orgPermissionRoute("llm_providers.delete"),
+    paramValidator(externalKeyParamsSchema),
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const { externalKey } = c.req.valid("param")
+      const [existing] = await db.select().from(LlmProviderTable).where(and(
+        eq(LlmProviderTable.organizationId, payload.organization.id),
+        eq(LlmProviderTable.externalKey, externalKey),
+      )).limit(1)
+      if (!existing) return c.json({ ok: true, deleted: false })
+      const result = await deleteLlmProvider(c, payload, existing.id)
+      if (result.status !== 204) return result
+      return c.json({ ok: true, deleted: true })
+    },
+  )
   app.post(
     "/v1/llm-providers/test-connection",
     describeRoute({
+      "x-mcp": false,
+      "x-mcp-reason": "private_credential_probe",
       tags: ["LLM Providers"],
       summary: "Test a custom LLM provider endpoint",
       description: "Probes an OpenAI-compatible endpoint (Azure AI Foundry, LiteLLM, vLLM, gateways) with the given credential: normalizes common base-URL mistakes, calls GET /models, and returns the model ids the endpoint actually serves — on Azure these are the deployment names. Nothing is stored.",
@@ -589,6 +1223,7 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
       },
     }),
     orgMemberRoute(),
+    refuseMachineSecrets(["apiKey"]),
     jsonValidator(endpointProbeRequestSchema),
     async (c) => {
       const input = c.req.valid("json")
@@ -608,6 +1243,7 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
   app.get(
     "/v1/llm-provider-catalog",
     describeRoute({
+      "x-mcp": true,
       tags: ["LLM Providers"],
       summary: "List LLM provider catalog",
       description: "Lists the provider catalog from models.dev so an organization can choose which LLM providers to configure.",
@@ -635,6 +1271,7 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
   app.get(
     "/v1/llm-provider-catalog/:providerId",
     describeRoute({
+      "x-mcp": true,
       tags: ["LLM Providers"],
       summary: "Get LLM provider catalog entry",
       description: "Returns the full models.dev catalog record for one provider, including its config template and model list.",
@@ -681,9 +1318,10 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
   app.get(
     "/v1/llm-providers",
     describeRoute({
+      "x-mcp": true,
       tags: ["LLM Providers"],
       summary: "List organization LLM providers",
-      description: "Lists usable providers by default. Pass scope=manageable to list providers the current member can administer in Den.",
+      description: "Lists usable providers by default. Pass scope=manageable to list providers the current member can administer in Den. Providers the caller can't edit (no Edit any provider permission, not its creator) and isn't granted are returned with configRedacted: true, providerConfig with only id, name and npm, model configs with only id, name and limit, empty configuredEnvKeys and runtimeEnvKeys, and hasApiKey false. People's names and emails in access are only returned for providers the caller can edit; for the others access.membersHidden is true and member entries carry no identities.",
       responses: {
         200: jsonResponse("Accessible organization LLM providers returned successfully.", llmProviderListResponseSchema),
         400: jsonResponse("The provider list path parameters were invalid.", invalidRequestSchema),
@@ -698,9 +1336,6 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
       const payload = c.get("organizationContext")
       const memberTeams = c.get("memberTeams") ?? []
 
-      // Desktop entitlement is based on this list. If org inference is enabled
-      // but this member's OpenWork provider/key was deleted, re-provision before
-      // listing so Subscribe CTAs don't lie about an already-enabled org.
       if (query.scope === "usable") {
         try {
           await repairMemberInferenceAccessIfNeeded({
@@ -708,15 +1343,19 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
             memberId: payload.currentMember.id,
           })
         } catch {
-          // Keep listing other providers even if OpenWork re-provision fails.
         }
       }
 
+      const [canViewAll, canUpdateAll] = await Promise.all([
+        hasPermission(c, "llm_providers.view"),
+        hasPermission(c, "llm_providers.update"),
+      ])
       const providers = await loadLlmProviders({
         organizationId: payload.organization.id,
         currentMemberId: payload.currentMember.id,
         memberTeams,
-        isAdmin: isOrganizationAdmin(payload),
+        isAdmin: canViewAll,
+        canUpdateAll,
         scope: query.scope,
       })
 
@@ -724,7 +1363,7 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
         llmProviders: providers.map((provider) => ({
           ...provider,
           apiKey: undefined,
-          canManage: canManageLlmProvider(payload, provider),
+          canManage: canUpdateAll || provider.createdByOrgMembershipId === payload.currentMember.id,
         })),
       })
     },
@@ -732,15 +1371,16 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
 
   app.get(
     "/v1/llm-providers/:llmProviderId/connect",
-    describeRoute({
+    describeNonMcpRoute({
       tags: ["LLM Providers"],
+      "x-mcp": false,
       summary: "Get LLM provider connect payload",
       description: "Returns one accessible organization LLM provider with the concrete model configuration needed to connect to it.",
       responses: {
         200: jsonResponse("Provider connection payload returned successfully.", llmProviderResponseSchema),
         400: jsonResponse("The provider connect path parameters were invalid.", invalidRequestSchema),
         401: jsonResponse("The caller must be signed in to connect to an organization LLM provider.", unauthorizedSchema),
-        403: jsonResponse("Only members with explicit member or team access grants can connect to this provider.", forbiddenSchema),
+        403: jsonResponse("Only members with access can connect to this provider.", forbiddenSchema),
         404: jsonResponse("The provider could not be found.", notFoundSchema),
       },
     }),
@@ -784,22 +1424,55 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
         }, 403)
       }
 
+      if (provider.source === "openwork") {
+        try {
+          await assertOrganizationManagedModelsAllowed(payload.organization.id)
+        } catch (error) {
+          if (!(error instanceof ManagedModelsPolicyError)) throw error
+          return c.json({
+            llmProvider: {
+              ...provider,
+              apiKey: null,
+              apiKeys: null,
+              models: [],
+              memberCredential: { state: "blocked" },
+              managedModelsPolicy: { allowed: false, code: error.code, message: error.message },
+            },
+          })
+        }
+      }
+
       const models = await db
         .select()
         .from(LlmProviderModelTable)
         .where(eq(LlmProviderModelTable.llmProviderId, llmProviderId))
 
-      // Decode the stored credential so the wire format stays additive: legacy
-      // single-secret providers keep returning `apiKey`, multi-env providers
-      // return `apiKeys` with `apiKey: null` so old clients fail with their
-      // missing-credential error instead of applying a JSON blob as the key.
-      const credential = decodeProviderCredential(provider.apiKey)
+      let credential = decodeProviderCredential(provider.apiKey)
+      let memberCredential: z.infer<typeof memberCredentialConnectionSchema> | null = null
+      if (provider.credentialMode === "per_member") {
+        const bindingRows = await db
+          .select()
+          .from(LlmProviderMemberCredentialTable)
+          .where(and(
+            eq(LlmProviderMemberCredentialTable.organizationId, payload.organization.id),
+            eq(LlmProviderMemberCredentialTable.llmProviderId, llmProviderId),
+            eq(LlmProviderMemberCredentialTable.orgMembershipId, payload.currentMember.id),
+          ))
+          .limit(1)
+        const binding = bindingRows[0]
+        const credentialState = binding?.state ?? "missing"
+        memberCredential = { state: credentialState }
+        credential = credentialState === "active" && binding
+          ? decodeProviderCredential(binding.secret)
+          : { apiKey: null, apiKeys: null }
+      }
 
+      const runtime = toRuntimeProviderEnv({ ...provider, apiKeys: credential.apiKeys })
       return c.json({
         llmProvider: {
-          ...provider,
+          ...runtime,
           apiKey: credential.apiKey,
-          apiKeys: credential.apiKeys,
+          ...(memberCredential ? { memberCredential } : {}),
           models: models
             .map((model) => ({
               id: model.modelId,
@@ -813,9 +1486,322 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
     },
   )
 
+  app.put(
+    "/v1/llm-providers/:llmProviderId/my-credential",
+    describeRoute({
+      "x-mcp": false,
+      "x-mcp-reason": "requires_private_secret",
+      tags: ["LLM Providers"],
+      summary: "Set the calling member's LLM provider credential",
+      description: "Stores a write-only credential for the calling member on a granted per-member provider.",
+      responses: {
+        200: jsonResponse("Member credential stored.", memberCredentialSummarySchema),
+        400: jsonResponse("The provider is not per-member or the credential is invalid.", memberCredentialBadRequestSchema),
+        401: jsonResponse("The caller must be signed in.", unauthorizedSchema),
+        403: jsonResponse("The caller has not been granted this provider.", forbiddenSchema),
+        404: jsonResponse("The provider could not be found.", notFoundSchema),
+        409: jsonResponse("The credential is blocked and only an admin can replace it.", credentialBlockedSchema),
+      },
+    }),
+    orgMemberRoute(),
+    refuseMachineSecrets(["apiKey", "apiKeys"], { requiredByValidation: true }),
+    paramValidator(orgLlmProviderParamsSchema),
+    jsonValidator(memberCredentialWriteSchema),
+    resolveMemberTeamsMiddleware,
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const params = c.req.valid("param")
+      const input = c.req.valid("json")
+      const memberTeams = c.get("memberTeams") ?? []
+      const llmProviderId = parseLlmProviderId(params.llmProviderId)
+      const provider = await getLlmProvider({ organizationId: payload.organization.id, llmProviderId })
+      if (!provider) return c.json({ error: "llm_provider_not_found" }, 404)
+
+      const accessible = await canAccessLlmProvider({
+        organizationId: payload.organization.id,
+        llmProviderId,
+        currentMemberId: payload.currentMember.id,
+        memberTeams,
+      })
+      if (!accessible) {
+        return c.json({ error: "forbidden", message: "You do not have access to this provider." }, 403)
+      }
+      if (provider.credentialMode !== "per_member") {
+        return c.json({ error: "not_per_member" }, 400)
+      }
+
+      let secret: string
+      try {
+        secret = resolveMemberCredentialSecret(provider, input)
+      } catch (error) {
+        if (isRouteFailure(error)) return c.json({ error: error.error, message: error.message }, 400)
+        throw error
+      }
+      const result = await upsertMemberCredential({
+        organizationId: payload.organization.id,
+        llmProviderId,
+        orgMembershipId: payload.currentMember.id,
+        secret,
+        createdBy: "member",
+        allowBlockedOverwrite: false,
+      })
+      if (result.status === "blocked") {
+        return c.json({ error: "credential_blocked" }, 409)
+      }
+      if (result.status !== "ok") {
+        throw new Error("member_credential_write_unexpected_conflict")
+      }
+      return c.json(memberCredentialSummary(result.credential))
+    },
+  )
+
+  app.delete(
+    "/v1/llm-providers/:llmProviderId/my-credential",
+    describeRoute({
+      "x-mcp": true,
+      tags: ["LLM Providers"],
+      summary: "Delete the calling member's LLM provider credential",
+      description: "Removes the calling member's own stored credential on a granted per-member provider. Answers 200 even when no credential was stored. A credential an admin has blocked is admin-owned and cannot be removed by the member (409 credential_blocked).",
+      responses: {
+        200: jsonResponse("Member credential deleted.", memberCredentialDeleteResponseSchema),
+        400: jsonResponse("The provider is not per-member.", z.union([invalidRequestSchema, notPerMemberSchema])),
+        401: jsonResponse("The caller must be signed in.", unauthorizedSchema),
+        403: jsonResponse("The caller has not been granted this provider.", forbiddenSchema),
+        404: jsonResponse("The provider could not be found.", notFoundSchema),
+        409: jsonResponse("The credential is blocked and only an admin can remove it.", credentialBlockedSchema),
+      },
+    }),
+    orgMemberRoute(),
+    paramValidator(orgLlmProviderParamsSchema),
+    resolveMemberTeamsMiddleware,
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const params = c.req.valid("param")
+      const memberTeams = c.get("memberTeams") ?? []
+      const llmProviderId = parseLlmProviderId(params.llmProviderId)
+      const provider = await getLlmProvider({ organizationId: payload.organization.id, llmProviderId })
+      if (!provider) return c.json({ error: "llm_provider_not_found" }, 404)
+
+      const accessible = await canAccessLlmProvider({
+        organizationId: payload.organization.id,
+        llmProviderId,
+        currentMemberId: payload.currentMember.id,
+        memberTeams,
+      })
+      if (!accessible) {
+        return c.json({ error: "forbidden", message: "You do not have access to this provider." }, 403)
+      }
+      if (provider.credentialMode !== "per_member") {
+        return c.json({ error: "not_per_member" }, 400)
+      }
+
+      const deleted = await db.transaction(async (tx) => {
+        const rows = await tx
+          .select({ id: LlmProviderMemberCredentialTable.id, state: LlmProviderMemberCredentialTable.state })
+          .from(LlmProviderMemberCredentialTable)
+          .where(and(
+            eq(LlmProviderMemberCredentialTable.organizationId, payload.organization.id),
+            eq(LlmProviderMemberCredentialTable.llmProviderId, llmProviderId),
+            eq(LlmProviderMemberCredentialTable.orgMembershipId, payload.currentMember.id),
+          ))
+          .limit(1)
+          .for("update")
+        const existing = rows[0]
+        if (!existing) return { status: "ok" as const }
+        if (existing.state === "blocked") return { status: "blocked" as const }
+        await tx.delete(LlmProviderMemberCredentialTable).where(eq(LlmProviderMemberCredentialTable.id, existing.id))
+        return { status: "ok" as const }
+      })
+      if (deleted.status === "blocked") {
+        return c.json({ error: "credential_blocked" }, 409)
+      }
+      return c.json({ ok: true })
+    },
+  )
+
+  app.get(
+    "/v1/llm-providers/:llmProviderId/member-credentials",
+    describeRoute({
+      "x-mcp": true,
+      tags: ["LLM Providers"],
+      summary: "List member credential states for an LLM provider",
+      description: "Requires the Manage people's provider keys permission. Lists credential state and external identifiers for every granted member without returning secret material.",
+      responses: {
+        200: jsonResponse("Granted member credential states returned.", memberCredentialListResponseSchema),
+        400: jsonResponse("The provider id is invalid.", invalidRequestSchema),
+        401: jsonResponse("The caller must be signed in.", unauthorizedSchema),
+        403: jsonResponse("The caller lacks the Manage people's provider keys permission.", forbiddenSchema),
+        404: jsonResponse("The provider could not be found.", notFoundSchema),
+      },
+    }),
+    orgPermissionRoute("llm_provider_credentials.manage"),
+    paramValidator(orgLlmProviderParamsSchema),
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const params = c.req.valid("param")
+      const llmProviderId = parseLlmProviderId(params.llmProviderId)
+      const provider = await getLlmProvider({ organizationId: payload.organization.id, llmProviderId })
+      if (!provider) return c.json({ error: "llm_provider_not_found" }, 404)
+
+      const memberIds = await listGrantedLlmProviderMemberIds({
+        organizationId: payload.organization.id,
+        llmProviderId,
+      })
+      const credentials = memberIds.length > 0
+        ? await db
+            .select()
+            .from(LlmProviderMemberCredentialTable)
+            .where(and(
+              eq(LlmProviderMemberCredentialTable.organizationId, payload.organization.id),
+              eq(LlmProviderMemberCredentialTable.llmProviderId, llmProviderId),
+              inArray(LlmProviderMemberCredentialTable.orgMembershipId, memberIds),
+            ))
+        : []
+      const credentialsByMemberId = new Map(credentials.map((credential) => [credential.orgMembershipId, credential]))
+
+      return c.json({
+        memberCredentials: memberIds.sort().map((orgMembershipId) => {
+          const credential = credentialsByMemberId.get(orgMembershipId)
+          return {
+            orgMembershipId,
+            state: credential?.state ?? "missing",
+            externalPrincipalId: credential?.externalPrincipalId ?? null,
+            externalCredentialId: credential?.externalCredentialId ?? null,
+            version: credential?.version ?? null,
+            updatedAt: credential?.updatedAt.toISOString() ?? null,
+          }
+        }),
+      })
+    },
+  )
+
+  app.put(
+    "/v1/llm-providers/:llmProviderId/member-credentials/:orgMembershipId",
+    describeRoute({
+      "x-mcp": false,
+      "x-mcp-reason": "requires_private_secret",
+      tags: ["LLM Providers"],
+      summary: "Set one member's LLM provider credential",
+      description: "Requires the Manage people's provider keys permission. Stores write-only credential material and optional external provisioner identifiers. This is the provisioning route: an organization API key may call it (a script that mints each member's key upstream, for example in LiteLLM or TrueFoundry, and pushes it here). The agent may not.",
+      responses: {
+        200: jsonResponse("Member credential stored.", memberCredentialSummarySchema),
+        400: jsonResponse("The provider is not per-member or the credential is invalid.", memberCredentialBadRequestSchema),
+        401: jsonResponse("The caller must be signed in.", unauthorizedSchema),
+        403: jsonResponse("The caller lacks the Manage people's provider keys permission.", forbiddenSchema),
+        404: jsonResponse("The provider or member could not be found.", notFoundSchema),
+        409: jsonResponse("The member credential version changed.", versionConflictSchema),
+      },
+    }),
+    orgPermissionRoute("llm_provider_credentials.manage"),
+    refuseMachineSecrets(["apiKey", "apiKeys"], { allowApiKeys: true, requiredByValidation: true }),
+    paramValidator(orgLlmProviderMemberCredentialParamsSchema),
+    jsonValidator(adminMemberCredentialWriteSchema),
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const params = c.req.valid("param")
+      const input = c.req.valid("json")
+      const llmProviderId = parseLlmProviderId(params.llmProviderId)
+      const orgMembershipId = parseMemberId(params.orgMembershipId)
+      const provider = await getLlmProvider({ organizationId: payload.organization.id, llmProviderId })
+      if (!provider) return c.json({ error: "llm_provider_not_found" }, 404)
+      if (provider.credentialMode !== "per_member") {
+        return c.json({ error: "not_per_member" }, 400)
+      }
+
+      const memberRows = await db
+        .select({ id: MemberTable.id })
+        .from(MemberTable)
+        .where(and(
+          eq(MemberTable.organizationId, payload.organization.id),
+          eq(MemberTable.id, orgMembershipId),
+          isNull(MemberTable.removedAt),
+        ))
+        .limit(1)
+      if (!memberRows[0]) return c.json({ error: "member_not_found" }, 404)
+
+      let secret: string
+      try {
+        secret = resolveMemberCredentialSecret(provider, input)
+      } catch (error) {
+        if (isRouteFailure(error)) return c.json({ error: error.error, message: error.message }, 400)
+        throw error
+      }
+      const result = await upsertMemberCredential({
+        organizationId: payload.organization.id,
+        llmProviderId,
+        orgMembershipId,
+        secret,
+        createdBy: "admin",
+        allowBlockedOverwrite: true,
+        externalPrincipalId: input.externalPrincipalId,
+        externalCredentialId: input.externalCredentialId,
+        expectedVersion: input.expectedVersion,
+      })
+      if (result.status === "version_conflict") {
+        return c.json({ error: "version_conflict" }, 409)
+      }
+      if (result.status !== "ok") {
+        throw new Error("member_credential_admin_write_unexpected_conflict")
+      }
+      return c.json(memberCredentialSummary(result.credential))
+    },
+  )
+
+  app.post(
+    "/v1/llm-providers/:llmProviderId/member-credentials/:orgMembershipId/block",
+    describeRoute({
+      "x-mcp": true,
+      tags: ["LLM Providers"],
+      summary: "Block one member's LLM provider credential",
+      description: "Requires the Manage people's provider keys permission. Marks one member's credential on the provider as blocked: it is no longer used for inference and the member can neither delete nor overwrite it. Storing a new credential for that member through the admin PUT endpoint is the unblock path.",
+      responses: {
+        200: jsonResponse("Member credential blocked.", memberCredentialSummarySchema),
+        400: jsonResponse("The provider or member id is invalid.", invalidRequestSchema),
+        401: jsonResponse("The caller must be signed in.", unauthorizedSchema),
+        403: jsonResponse("The caller lacks the Manage people's provider keys permission.", forbiddenSchema),
+        404: jsonResponse("The provider or member credential could not be found.", notFoundSchema),
+      },
+    }),
+    orgPermissionRoute("llm_provider_credentials.manage"),
+    paramValidator(orgLlmProviderMemberCredentialParamsSchema),
+    async (c) => {
+      const payload = c.get("organizationContext")
+      const params = c.req.valid("param")
+      const llmProviderId = parseLlmProviderId(params.llmProviderId)
+      const orgMembershipId = parseMemberId(params.orgMembershipId)
+      const provider = await getLlmProvider({ organizationId: payload.organization.id, llmProviderId })
+      if (!provider) return c.json({ error: "llm_provider_not_found" }, 404)
+
+      const rows = await db.$primary
+        .select()
+        .from(LlmProviderMemberCredentialTable)
+        .where(and(
+          eq(LlmProviderMemberCredentialTable.organizationId, payload.organization.id),
+          eq(LlmProviderMemberCredentialTable.llmProviderId, llmProviderId),
+          eq(LlmProviderMemberCredentialTable.orgMembershipId, orgMembershipId),
+        ))
+        .limit(1)
+      const existing = rows[0]
+      if (!existing) return c.json({ error: "member_credential_not_found" }, 404)
+
+      const credential: LlmProviderMemberCredentialRow = {
+        ...existing,
+        state: "blocked",
+        version: existing.version + 1,
+        updatedAt: new Date(),
+      }
+      await db
+        .update(LlmProviderMemberCredentialTable)
+        .set({ state: credential.state, version: credential.version, updatedAt: credential.updatedAt })
+        .where(eq(LlmProviderMemberCredentialTable.id, existing.id))
+      return c.json(memberCredentialSummary(credential))
+    },
+  )
+
   app.post(
     "/v1/llm-providers",
     describeRoute({
+      "x-mcp": true,
       tags: ["LLM Providers"],
       summary: "Create organization LLM provider",
       description: "Creates a new organization-scoped LLM provider from either a models.dev provider template, pasted JSON/JSONC custom configuration, or MCP-supplied customConfig object.",
@@ -827,124 +1813,15 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
       },
     }),
     orgMemberRoute(),
+    refuseMachineSecrets(["apiKey", "apiKeys"]),
     jsonValidator(llmProviderWriteSchema),
-    async (c) => {
-      const payload = c.get("organizationContext")
-      const input = c.req.valid("json")
-
-      try {
-        const normalized = await normalizeLlmProviderInput(input)
-        const memberIds = await resolveMemberIds({
-          organizationId: payload.organization.id,
-          values: input.memberIds,
-        })
-        const teamIds = await resolveTeamIds({
-          organizationId: payload.organization.id,
-          values: input.teamIds,
-        })
-
-        const llmProviderId = createDenTypeId("llmProvider")
-        const protectedMemberIds = [...new Set([payload.currentMember.id, ...memberIds])]
-        const now = new Date()
-
-        await db.transaction(async (tx) => {
-          await tx.insert(LlmProviderTable).values({
-            id: llmProviderId,
-            organizationId: payload.organization.id,
-            createdByOrgMembershipId: payload.currentMember.id,
-            source: normalized.source,
-            providerId: normalized.providerId,
-            name: normalized.name,
-            providerConfig: normalized.providerConfig,
-            apiKey: normalized.apiKey,
-            createdAt: now,
-            updatedAt: now,
-          })
-
-          if (normalized.models.length > 0) {
-            await tx.insert(LlmProviderModelTable).values(
-              normalized.models.map((model) => ({
-                id: createDenTypeId("llmProviderModel"),
-                llmProviderId,
-                modelId: model.id,
-                name: model.name,
-                modelConfig: model.config,
-                createdAt: now,
-              })),
-            )
-          }
-
-          const accessRows = input.allMembers
-            ? [
-                // One org-wide grant plus the creator's protected direct row.
-                {
-                  id: createDenTypeId("llmProviderAccess"),
-                  llmProviderId,
-                  orgMembershipId: null,
-                  teamId: null,
-                  createdAt: now,
-                },
-                {
-                  id: createDenTypeId("llmProviderAccess"),
-                  llmProviderId,
-                  orgMembershipId: payload.currentMember.id,
-                  teamId: null,
-                  createdAt: now,
-                },
-              ]
-            : [
-            ...protectedMemberIds.map((orgMembershipId) => ({
-              id: createDenTypeId("llmProviderAccess"),
-              llmProviderId,
-              orgMembershipId,
-              teamId: null,
-              createdAt: now,
-            })),
-            ...teamIds.map((teamId) => ({
-              id: createDenTypeId("llmProviderAccess"),
-              llmProviderId,
-              orgMembershipId: null,
-              teamId,
-              createdAt: now,
-            })),
-          ]
-
-          if (accessRows.length > 0) {
-            await tx.insert(LlmProviderAccessTable).values(accessRows)
-          }
-        })
-
-        return c.json({
-          llmProvider: {
-            id: llmProviderId,
-            organizationId: payload.organization.id,
-            createdByOrgMembershipId: payload.currentMember.id,
-            source: normalized.source,
-            providerId: normalized.providerId,
-            name: normalized.name,
-            providerConfig: normalized.providerConfig,
-            hasApiKey: Boolean(normalized.apiKey),
-            configuredEnvKeys: listConfiguredEnvKeys(normalized.apiKey, readProviderEnvNames(normalized.providerConfig)),
-            createdAt: now,
-            updatedAt: now,
-          },
-        }, 201)
-      } catch (error) {
-        if (isRouteFailure(error)) {
-          return c.json(
-            { error: error.error, message: error.message },
-            { status: error.status as 400 | 404 },
-          )
-        }
-
-        throw error
-      }
-    },
+    async (c) => createLlmProvider(c, c.get("organizationContext"), c.req.valid("json")),
   )
 
   app.patch(
     "/v1/llm-providers/:llmProviderId",
     describeRoute({
+      "x-mcp": true,
       tags: ["LLM Providers"],
       summary: "Update organization LLM provider",
       description: "Updates an existing organization LLM provider, including its provider config, selected models, secret, and access grants. Custom providers accept JSON/JSONC text or an MCP-supplied customConfig object.",
@@ -957,156 +1834,16 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
       },
     }),
     orgMemberRoute(),
+    refuseMachineSecrets(["apiKey", "apiKeys"]),
     paramValidator(orgLlmProviderParamsSchema),
     jsonValidator(llmProviderWriteSchema),
-    async (c) => {
-      const payload = c.get("organizationContext")
-      const params = c.req.valid("param")
-      const input = c.req.valid("json")
-
-      let llmProviderId: LlmProviderId
-      try {
-        llmProviderId = parseLlmProviderId(params.llmProviderId)
-      } catch {
-        return c.json({ error: "llm_provider_not_found" }, 404)
-      }
-
-      const providerRows = await db
-        .select()
-        .from(LlmProviderTable)
-        .where(and(eq(LlmProviderTable.id, llmProviderId), eq(LlmProviderTable.organizationId, payload.organization.id)))
-        .limit(1)
-
-      const provider = providerRows[0]
-      if (!provider) {
-        return c.json({ error: "llm_provider_not_found" }, 404)
-      }
-
-      if (!canManageLlmProvider(payload, provider)) {
-        return c.json({
-          error: "forbidden",
-          message: "Only the provider creator or a workspace admin can update providers.",
-        }, 403)
-      }
-
-      if (isOrganizationAdmin(payload)) {
-        const permission = ensureOrganizationAdmin(c, "Only the provider creator or a workspace admin can update providers.")
-        if (!permission.ok) {
-          return c.json(permission.response, orgAccessFailureStatus(permission.response))
-        }
-      }
-
-      try {
-        const normalized = await normalizeLlmProviderInput(input, provider)
-        const memberIds = await resolveMemberIds({
-          organizationId: payload.organization.id,
-          values: input.memberIds,
-        })
-        const teamIds = await resolveTeamIds({
-          organizationId: payload.organization.id,
-          values: input.teamIds,
-        })
-        const protectedMemberIds = [...new Set([provider.createdByOrgMembershipId, ...memberIds])]
-        const updatedAt = new Date()
-
-        await db.transaction(async (tx) => {
-          await tx
-            .update(LlmProviderTable)
-            .set({
-              source: normalized.source,
-              providerId: normalized.providerId,
-              name: normalized.name,
-              providerConfig: normalized.providerConfig,
-              apiKey: normalized.apiKey,
-              updatedAt,
-            })
-            .where(eq(LlmProviderTable.id, provider.id))
-
-          await tx.delete(LlmProviderModelTable).where(eq(LlmProviderModelTable.llmProviderId, provider.id))
-          await tx.delete(LlmProviderAccessTable).where(eq(LlmProviderAccessTable.llmProviderId, provider.id))
-
-          if (normalized.models.length > 0) {
-            await tx.insert(LlmProviderModelTable).values(
-              normalized.models.map((model) => ({
-                id: createDenTypeId("llmProviderModel"),
-                llmProviderId: provider.id,
-                modelId: model.id,
-                name: model.name,
-                modelConfig: model.config,
-                createdAt: updatedAt,
-              })),
-            )
-          }
-
-          const accessRows = input.allMembers
-            ? [
-                // One org-wide grant plus the creator's protected direct row.
-                {
-                  id: createDenTypeId("llmProviderAccess"),
-                  llmProviderId: provider.id,
-                  orgMembershipId: null,
-                  teamId: null,
-                  createdAt: updatedAt,
-                },
-                {
-                  id: createDenTypeId("llmProviderAccess"),
-                  llmProviderId: provider.id,
-                  orgMembershipId: provider.createdByOrgMembershipId,
-                  teamId: null,
-                  createdAt: updatedAt,
-                },
-              ]
-            : [
-            ...protectedMemberIds.map((orgMembershipId) => ({
-              id: createDenTypeId("llmProviderAccess"),
-              llmProviderId: provider.id,
-              orgMembershipId,
-              teamId: null,
-              createdAt: updatedAt,
-            })),
-            ...teamIds.map((teamId) => ({
-              id: createDenTypeId("llmProviderAccess"),
-              llmProviderId: provider.id,
-              orgMembershipId: null,
-              teamId,
-              createdAt: updatedAt,
-            })),
-          ]
-
-          if (accessRows.length > 0) {
-            await tx.insert(LlmProviderAccessTable).values(accessRows)
-          }
-        })
-
-        return c.json({
-          llmProvider: {
-            ...provider,
-            source: normalized.source,
-            providerId: normalized.providerId,
-            name: normalized.name,
-            providerConfig: normalized.providerConfig,
-            apiKey: undefined,
-            hasApiKey: Boolean(normalized.apiKey),
-            configuredEnvKeys: listConfiguredEnvKeys(normalized.apiKey, readProviderEnvNames(normalized.providerConfig)),
-            updatedAt,
-          },
-        })
-      } catch (error) {
-        if (isRouteFailure(error)) {
-          return c.json(
-            { error: error.error, message: error.message },
-            { status: error.status as 400 | 404 },
-          )
-        }
-
-        throw error
-      }
-    },
+    async (c) => updateLlmProvider(c, c.get("organizationContext"), c.req.valid("param").llmProviderId, c.req.valid("json")),
   )
 
   app.delete(
     "/v1/llm-providers/:llmProviderId",
     describeRoute({
+      "x-mcp": true,
       tags: ["LLM Providers"],
       summary: "Delete organization LLM provider",
       description: "Deletes an organization LLM provider and removes its models and access rules.",
@@ -1120,55 +1857,13 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
     }),
     orgMemberRoute(),
     paramValidator(orgLlmProviderParamsSchema),
-    async (c) => {
-      const payload = c.get("organizationContext")
-      const params = c.req.valid("param")
-
-      let llmProviderId: LlmProviderId
-      try {
-        llmProviderId = parseLlmProviderId(params.llmProviderId)
-      } catch {
-        return c.json({ error: "llm_provider_not_found" }, 404)
-      }
-
-      const providerRows = await db
-        .select()
-        .from(LlmProviderTable)
-        .where(and(eq(LlmProviderTable.id, llmProviderId), eq(LlmProviderTable.organizationId, payload.organization.id)))
-        .limit(1)
-
-      const provider = providerRows[0]
-      if (!provider) {
-        return c.json({ error: "llm_provider_not_found" }, 404)
-      }
-
-      if (!canManageLlmProvider(payload, provider)) {
-        return c.json({
-          error: "forbidden",
-          message: "Only the provider creator or a workspace admin can delete providers.",
-        }, 403)
-      }
-
-      if (isOrganizationAdmin(payload)) {
-        const permission = ensureOrganizationAdmin(c, "Only the provider creator or a workspace admin can delete providers.")
-        if (!permission.ok) {
-          return c.json(permission.response, orgAccessFailureStatus(permission.response))
-        }
-      }
-
-      await db.transaction(async (tx) => {
-        await tx.delete(LlmProviderAccessTable).where(eq(LlmProviderAccessTable.llmProviderId, provider.id))
-        await tx.delete(LlmProviderModelTable).where(eq(LlmProviderModelTable.llmProviderId, provider.id))
-        await tx.delete(LlmProviderTable).where(eq(LlmProviderTable.id, provider.id))
-      })
-
-      return c.body(null, 204)
-    },
+    async (c) => deleteLlmProvider(c, c.get("organizationContext"), c.req.valid("param").llmProviderId),
   )
 
   app.delete(
     "/v1/llm-providers/:llmProviderId/access/:accessId",
     describeRoute({
+      "x-mcp": true,
       tags: ["LLM Providers"],
       summary: "Remove LLM provider access grant",
       description: "Removes one explicit member or team access grant from an organization LLM provider.",
@@ -1207,16 +1902,8 @@ export function registerOrgLlmProviderRoutes<T extends { Variables: OrgRouteVari
         return c.json({ error: "llm_provider_not_found" }, 404)
       }
 
-      if (!canManageLlmProvider(payload, provider)) {
-        return c.json({ error: "forbidden", message: "Only the provider creator or a workspace admin can manage access." }, 403)
-      }
-
-      if (isOrganizationAdmin(payload)) {
-        const permission = ensureOrganizationAdmin(c, "Only the provider creator or a workspace admin can manage access.")
-        if (!permission.ok) {
-          return c.json(permission.response, orgAccessFailureStatus(permission.response))
-        }
-      }
+      const denied = await authorizeLlmProviderChange(c, payload, provider, "llm_providers.update", "Only the provider creator or a workspace admin can manage access.")
+      if (denied) return denied
 
       const accessRows = await db
         .select()

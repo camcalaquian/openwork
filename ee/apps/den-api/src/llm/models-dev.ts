@@ -1,3 +1,5 @@
+import { withBedrockMantleProvider, withMicrosoftFoundryProvider } from "@openwork-ee/gateway-catalog"
+
 const MODELS_DEV_API_URL = "https://models.openworklabs.com/api.json"
 const MODELS_DEV_CACHE_TTL_MS = 1000 * 60 * 10
 
@@ -30,13 +32,13 @@ export type ModelsDevProvider = {
   models: ModelsDevModel[]
 }
 
-let modelsDevCache:
-  | {
-      expiresAt: number
-      providers: ModelsDevProvider[]
-      providersById: Map<string, ModelsDevProvider>
-    }
-  | null = null
+type ModelsDevCatalog = {
+  expiresAt: number
+  providers: ModelsDevProvider[]
+  providersById: Map<string, ModelsDevProvider>
+}
+
+let modelsDevCache: ModelsDevCatalog | null = null
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -52,41 +54,34 @@ function asStringList(value: unknown): string[] {
     : []
 }
 
-async function loadModelsDevCatalog() {
-  if (modelsDevCache && modelsDevCache.expiresAt > Date.now()) {
-    return modelsDevCache
-  }
+export function hasModelsDevPrice(cost: unknown): boolean {
+  return isRecord(cost) && [cost.input, cost.output].every((rate) => typeof rate === "number" && Number.isFinite(rate) && rate >= 0)
+}
 
-  const response = await fetch(MODELS_DEV_API_URL, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "OpenWork Den API",
-    },
-  })
+export function hasModelsDevPricing(providers: readonly ModelsDevProvider[]): boolean {
+  return providers.some(({ models }) => models.some(({ config }) => hasModelsDevPrice(config.cost)))
+}
 
-  if (!response.ok) {
-    throw new Error(`models.dev returned ${response.status}`)
-  }
-
-  const payload = await response.json()
+export function parseModelsDevCatalogProviders(payload: unknown): ModelsDevProvider[] {
   if (!isRecord(payload)) {
     throw new Error("models.dev returned an invalid payload")
   }
 
-  const providers = Object.entries(payload)
+  return Object.entries(withMicrosoftFoundryProvider(withBedrockMantleProvider(payload)))
     .map(([providerKey, rawProvider]) => {
       if (!isRecord(rawProvider)) {
-        return null
+        throw new Error("models.dev returned an invalid provider")
       }
 
       const providerId = asString(rawProvider.id) ?? providerKey
       const name = asString(rawProvider.name) ?? providerId
-      const modelsRecord = isRecord(rawProvider.models) ? rawProvider.models : {}
+      if (!isRecord(rawProvider.models)) throw new Error("models.dev returned an invalid model catalog")
+      const modelsRecord = rawProvider.models
       const { models: _models, ...providerConfig } = rawProvider
       const models = Object.entries(modelsRecord)
         .map(([modelKey, rawModel]) => {
           if (!isRecord(rawModel)) {
-            return null
+            throw new Error("models.dev returned an invalid model")
           }
 
           const modelId = asString(rawModel.id) ?? modelKey
@@ -97,7 +92,6 @@ async function loadModelsDevCatalog() {
             config: rawModel,
           } satisfies ModelsDevModel
         })
-        .filter((entry): entry is ModelsDevModel => entry !== null)
         .sort((left, right) => left.name.localeCompare(right.name))
 
       return {
@@ -111,17 +105,32 @@ async function loadModelsDevCatalog() {
         models,
       } satisfies ModelsDevProvider
     })
-    .filter((entry): entry is ModelsDevProvider => entry !== null)
     .sort((left, right) => left.name.localeCompare(right.name))
+}
 
+async function fetchModelsDevCatalog() {
+  const response = await fetch(MODELS_DEV_API_URL, {
+    signal: AbortSignal.timeout(10_000),
+    headers: { Accept: "application/json", "User-Agent": "OpenWork Den API" },
+  })
+  if (!response.ok) throw new Error(`models.dev returned ${response.status}`)
+  const providers = parseModelsDevCatalogProviders(await response.json())
   const nextCache = {
     expiresAt: Date.now() + MODELS_DEV_CACHE_TTL_MS,
     providers,
     providersById: new Map(providers.map((provider) => [provider.id, provider])),
   }
 
-  modelsDevCache = nextCache
+  if (hasModelsDevPricing(providers)) modelsDevCache = nextCache
   return nextCache
+}
+
+let modelsDevInflight: Promise<ModelsDevCatalog> | null = null
+
+async function loadModelsDevCatalog() {
+  if (modelsDevCache && modelsDevCache.expiresAt > Date.now()) return modelsDevCache
+  modelsDevInflight ??= fetchModelsDevCatalog().finally(() => { modelsDevInflight = null })
+  return modelsDevInflight
 }
 
 export async function listModelsDevProviders(): Promise<ModelsDevProviderSummary[]> {
@@ -140,4 +149,16 @@ export async function listModelsDevProviders(): Promise<ModelsDevProviderSummary
 export async function getModelsDevProvider(providerId: string): Promise<ModelsDevProvider | null> {
   const catalog = await loadModelsDevCatalog()
   return catalog.providersById.get(providerId) ?? null
+}
+
+export async function getModelsDevCatalogProviders(): Promise<readonly ModelsDevProvider[]> {
+  return (await loadModelsDevCatalog()).providers
+}
+
+export async function getModelsDevProviders(providerIds: readonly string[]): Promise<ModelsDevProvider[]> {
+  const catalog = await loadModelsDevCatalog()
+  return [...new Set(providerIds)].flatMap((id) => {
+    const provider = catalog.providersById.get(id)
+    return provider ? [provider] : []
+  })
 }

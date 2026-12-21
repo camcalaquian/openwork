@@ -1,4 +1,12 @@
+import { denBrowserEndpoint } from "./den-api-origin";
+
 export type InstallPlatform = "mac-arm64" | "mac-x64" | "win-x64" | "linux-x64" | "linux-arm64";
+export type DetectedInstallerOs = "macos" | "windows" | "linux";
+export type DetectedInstallerArch = "arm64" | "x64";
+export type DetectedInstallerPlatform = {
+  os: DetectedInstallerOs;
+  arch: DetectedInstallerArch | null;
+};
 
 export function installerFileName(platform: InstallPlatform | null, version: string) {
   if (!platform || !version.trim()) return null;
@@ -18,11 +26,27 @@ export function cloudInstallerFileName(platform: InstallPlatform | null, version
   return installerFileName(platform, version)?.replace(/^openwork-enterprise-/, "openwork-cloud-") ?? null;
 }
 
-export function buildInstallDownloadHref(apiUrl: string, platform: InstallPlatform, token: string) {
-  const url = new URL(apiUrl);
-  const basePath = url.pathname.replace(/\/+$/, "");
-  url.pathname = `${basePath}/v1/install/${platform}`;
-  url.search = `?token=${encodeURIComponent(token)}`;
-  url.hash = "";
-  return url.toString();
+export function installPageUrl() {
+  return new URL("/install", window.location.origin).toString();
+}
+
+export function installDownloadHref(platform: InstallPlatform) {
+  return denBrowserEndpoint(`/v1/me/install/${platform}`);
+}
+
+export function detectedInstallPlatform(detected: DetectedInstallerPlatform | null): InstallPlatform | null {
+  if (!detected) return null;
+  if (detected.os === "windows") return "win-x64";
+  if (detected.os === "macos" && detected.arch === "arm64") return "mac-arm64";
+  if (detected.os === "macos" && detected.arch === "x64") return "mac-x64";
+  if (detected.os === "linux" && detected.arch === "arm64") return "linux-arm64";
+  if (detected.os === "linux") return "linux-x64";
+  if (detected.os === "macos") return "mac-arm64";
+  return null;
+}
+
+export function downloadCtaLabel(os: DetectedInstallerOs | null) {
+  if (os === "windows") return "Download for Windows";
+  if (os === "linux") return "Download for Linux";
+  return "Download for macOS";
 }

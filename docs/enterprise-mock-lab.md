@@ -6,7 +6,7 @@ The Enterprise MCP Mock Lab gives developers a safe, repeatable place to reprodu
 
 ```text
 enterprise-mock-lab
-  -> enterprise-mcp-mock-server
+  -> mcp-enterprise-mock-server
        -> MCP, OAuth, HTTP, and JSON-RPC contracts only
 ```
 
@@ -36,14 +36,14 @@ It does **not**:
 
 ## Package-first boundary
 
-The reusable package is [`packages/enterprise-mcp-mock-server`](../packages/enterprise-mcp-mock-server). It owns declarative contracts, provider profiles, the fault catalog, protocol behavior, the in-memory runtime, safe traces, and the probe. It must remain usable without Den or the EE app.
+The reusable package is [`packages/mcp-enterprise-mock-server`](../packages/mcp-enterprise-mock-server). It owns declarative contracts, provider profiles, the fault catalog, protocol behavior, the in-memory runtime, safe traces, and the probe. It must remain usable without Den or the EE app.
 
 The local admin application is [`ee/apps/enterprise-mock-lab`](../ee/apps/enterprise-mock-lab). It owns process configuration, authentication, CSRF/origin enforcement, instance lifecycle, the HTML interface, and the control-plane API. It consumes the package only through its public exports.
 
 Dependency rules:
 
-1. `enterprise-mock-lab` may depend on `enterprise-mcp-mock-server`.
-2. `enterprise-mcp-mock-server` must not import Den, an EE app, OpenWork's MCP client, or a provider SDK.
+1. `enterprise-mock-lab` may depend on `mcp-enterprise-mock-server`.
+2. `mcp-enterprise-mock-server` must not import Den, an EE app, OpenWork's MCP client, or a provider SDK.
 3. Den must not import the EE app. A future Den test connects to a lab data-plane URL like any other remote MCP client.
 4. Provider differences belong in named, sourced profiles or faults—not hidden environment checks.
 5. Runtime secrets and ports belong to the app or test harness, never to package fixtures.
@@ -349,41 +349,20 @@ No single test is allowed to stand in for all the others.
 
 | Layer | What it proves | Command or owner |
 | --- | --- | --- |
-| Contract/unit | Scenario schema, profile provenance, fault applicability, revisions, redaction, deterministic state | `pnpm --filter @openwork/enterprise-mcp-mock-server test` |
-| Package quality | Public TypeScript surface and distributable build | `pnpm --filter @openwork/enterprise-mcp-mock-server check` |
+| Contract/unit | Scenario schema, profile provenance, fault applicability, revisions, redaction, deterministic state | `pnpm --filter @openwork/mcp-enterprise-mock-server test` |
+| Package quality | Public TypeScript surface and distributable build | `pnpm --filter @openwork/mcp-enterprise-mock-server check` |
 | Protocol integration | OAuth discovery/token path, MCP initialize/lifecycle, pagination, tool calls, JSON/SSE, exact injected failures | Package integration tests |
 | Control-plane security | Loopback configuration, login/rate limit, session cookie, Origin/CSRF, write-only secrets, safe errors | `pnpm --filter @openwork-ee/enterprise-mock-lab test` |
 | App build | EE app imports only the public package contract and compiles as a standalone process | `pnpm --filter @openwork-ee/enterprise-mock-lab build` |
-| Standalone journey | Real lab process and browser: create, start, inject fault, match first phase, reset, recover, delete | `pnpm fraimz --flow enterprise-mock-lab --cdp-url <disposable-cdp-url>` |
+| Browser journey | Real lab process and browser: create, start, inject fault, match first phase, reset, recover, delete | The legacy flow runner was removed; executable coverage lives in `evals/specs/`. |
 | Future Den consumer | Den connects over the instance URL and renders the same phase/category without importing the lab | Separate follow-up PR and Den-specific tests |
 | Live-provider conformance | Target tenant, product, patch, permissions, policy, schemas, and provider IDs match reality | Approved Microsoft/ServiceNow test tenant; never silently run by this lab |
-
-The standalone fraimz flow launches its own lab with generated synthetic secrets and random loopback ports. It does not start Den or modify a Den connection. Use a disposable Chrome/CDP profile because the flow navigates the selected page target to the lab UI.
-
-For example, on macOS:
-
-```bash
-export PROOF_CDP_PORT=9927
-export PROOF_BROWSER_PROFILE="$(mktemp -d)"
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-  --headless=new \
-  --remote-debugging-address=127.0.0.1 \
-  --remote-debugging-port="$PROOF_CDP_PORT" \
-  --user-data-dir="$PROOF_BROWSER_PROFILE" \
-  about:blank >/dev/null 2>&1 &
-export PROOF_BROWSER_PID=$!
-trap 'kill "$PROOF_BROWSER_PID" 2>/dev/null || true; rm -rf "$PROOF_BROWSER_PROFILE"' EXIT
-
-pnpm fraimz --flow enterprise-mock-lab --cdp-url "http://127.0.0.1:$PROOF_CDP_PORT"
-```
-
-Review the generated `evals/results/<run-id>/fraimz.html`. A valid run contains separate frames for the empty private lab, running ServiceNow endpoint, matched provider-authorization failure, explicit reset, matched healthy recovery, and clean deletion.
 
 ## Extension rules for `enterprise-*`
 
 New enterprise development packages and apps should follow these rules:
 
-1. Use kebab-case folder and package names that state one concern, such as `enterprise-mcp-mock-server` or `enterprise-mock-lab`.
+1. Use kebab-case folder and package names that state one concern, such as `mcp-enterprise-mock-server` or `enterprise-mock-lab`.
 2. Put reusable, browser-safe or runtime-neutral contracts in a package; put listeners, secrets, storage, and operator UI in an app.
 3. Export a small deliberate public API from the package root. Internal files are not consumer contracts.
 4. Make provider behavior declarative. Every new profile/fault includes an ID, phase, category, applicability, operator action, source URL, verified date, fidelity, limitation, and positive/negative tests.

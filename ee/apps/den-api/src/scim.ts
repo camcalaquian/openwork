@@ -1,17 +1,23 @@
-import { Buffer } from "node:buffer"
 import { and, count, desc, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from "@openwork-ee/den-db/drizzle"
-import { AuthAccountTable, AuthUserTable, ExternalIdentityTable, MemberTable, ScimGroupMemberTable, ScimGroupTable, ScimProviderTable, ScimSyncEventTable, ScimUserTombstoneTable } from "@openwork-ee/den-db/schema"
+import { AuthAccountTable, AuthUserTable, ExternalIdentityTable, MemberTable, ScimGroupMemberTable, ScimGroupTable, ScimProviderTable, ScimSyncEventTable, ScimUserTombstoneTable, TeamTable } from "@openwork-ee/den-db/schema"
+import { withOrganizationTeamMutation } from "./organization-team-roles.js"
+import { archiveTeamPermissionSets } from "./permissions/team-set-archive.js"
+import { requireHeldInTransaction } from "./permissions/in-transaction.js"
+import { appendDomainChanges } from "./audit/domain/legacy.js"
+import { scimConnectionDeletedEvent } from "./audit/domain/scim.js"
+import type { AuditChangeCapture } from "./audit/request-capture.js"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import { auth } from "./auth.js"
+import { cache } from "./cache.js"
 import { db } from "./db.js"
 import { env } from "./env.js"
 import { appLogger } from "./observability/logger.js"
 import { SCIM_SYNC_FAILURE_RECORDED_OPERATIONAL_MARKER } from "./operational-log-markers.js"
 import { removeOrganizationMember } from "./orgs.js"
-import { verifyStoredScimToken } from "./scim-token-storage.js"
+import { resolveStoredScimProvider } from "./scim-token-storage.js"
 import { reconcileScimGroupsForUser } from "./scim-groups.js"
 import { deleteGlobalAuthUser } from "./user-deletion.js"
-import { shouldDeleteGlobalUser } from "./scim-deprovisioning.js"
+import { recordScimUserTombstone, shouldDeleteGlobalUser } from "./scim-deprovisioning.js"
 
 type OrganizationId = typeof MemberTable.$inferSelect.organizationId
 type UserId = typeof AuthUserTable.$inferSelect.id
@@ -32,12 +38,6 @@ type ScimUserResource = {
   name?: unknown
   emails?: unknown
   active?: unknown
-}
-
-function decodeBase64Url(value: string) {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/")
-  const padding = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4))
-  return Buffer.from(`${normalized}${padding}`, "base64").toString("utf8")
 }
 
 export function buildOrganizationScimProviderId(organizationId: OrganizationId) {
@@ -67,31 +67,14 @@ function nextScimRetryAt(attempts: number, now = new Date()) {
 }
 
 export async function resolveScimProviderFromBearerToken(bearerToken: string) {
-  let decoded: string
-  try {
-    decoded = decodeBase64Url(bearerToken)
-  } catch {
-    return null
-  }
-
-  const [rawToken, providerId, ...organizationParts] = decoded.split(":")
-  const organizationId = organizationParts.join(":")
-  if (!rawToken || !providerId || !organizationId) {
-    return null
-  }
-
-  const providerRows = await db
-    .select()
-    .from(ScimProviderTable)
-    .where(and(eq(ScimProviderTable.providerId, providerId), eq(ScimProviderTable.organizationId, organizationId as OrganizationId)))
-    .limit(1)
-
-  const provider = providerRows[0] ?? null
-  if (!provider || !verifyStoredScimToken({ storedToken: provider.scimToken, rawToken })) {
-    return null
-  }
-
-  return provider
+  return resolveStoredScimProvider(bearerToken, async (providerId, organizationId) => {
+    const providerRows = await db.$primary
+      .select()
+      .from(ScimProviderTable)
+      .where(and(eq(ScimProviderTable.providerId, providerId), eq(ScimProviderTable.organizationId, organizationId as OrganizationId)))
+      .limit(1)
+    return providerRows[0] ?? null
+  })
 }
 
 export async function clearRemovedMemberMemoryForScimReactivation(input: {
@@ -128,7 +111,7 @@ async function syncExternalIdentityForProvider(input: {
     return deleted.ok
   }
 
-  const existingRows = await db
+  const existingRows = await db.$primary
     .select()
     .from(ExternalIdentityTable)
     .where(and(eq(ExternalIdentityTable.organizationId, input.provider.organizationId), eq(ExternalIdentityTable.userId, userId)))
@@ -149,8 +132,6 @@ async function syncExternalIdentityForProvider(input: {
         email ? eq(ScimUserTombstoneTable.email, email.toLowerCase()) : eq(ScimUserTombstoneTable.deprovisionedUserId, userId),
       ),
     ))
-  // SCIM reactivation is the IdP-authoritative path back in; clear the
-  // removal memory so SSO JIT can create a fresh active membership.
   await clearRemovedMemberMemoryForScimReactivation({
     organizationId: input.provider.organizationId,
     userId,
@@ -180,6 +161,7 @@ async function syncExternalIdentityForProvider(input: {
       .set(payload)
       .where(eq(ExternalIdentityTable.id, existing.id))
     await reconcileScimGroupsForUser({ provider: input.provider, userId })
+    await cache.org.deleteMemberList(input.provider.organizationId)
     return true
   }
 
@@ -188,6 +170,7 @@ async function syncExternalIdentityForProvider(input: {
     ...payload,
   })
   await reconcileScimGroupsForUser({ provider: input.provider, userId })
+  await cache.org.deleteMemberList(input.provider.organizationId)
   return true
 }
 
@@ -207,7 +190,7 @@ async function syncExternalIdentityFromScimUserIdForProvider(input: {
   provider: ScimProvider
   userId: UserId
 }) {
-  const userRows = await db
+  const userRows = await db.$primary
     .select()
     .from(AuthUserTable)
     .where(eq(AuthUserTable.id, input.userId))
@@ -217,7 +200,7 @@ async function syncExternalIdentityFromScimUserIdForProvider(input: {
     return false
   }
 
-  const accountRows = await db
+  const accountRows = await db.$primary
     .select()
     .from(AuthAccountTable)
     .where(and(eq(AuthAccountTable.userId, input.userId), eq(AuthAccountTable.providerId, input.provider.providerId)))
@@ -254,7 +237,7 @@ async function deactivateExternalIdentityForScimUserForProvider(input: {
   provider: ScimProvider
   userId: UserId
 }) {
-  const rows = await db
+  const rows = await db.$primary
     .select()
     .from(ExternalIdentityTable)
     .where(and(eq(ExternalIdentityTable.organizationId, input.provider.organizationId), eq(ExternalIdentityTable.userId, input.userId)))
@@ -292,8 +275,8 @@ export function getScimBaseUrl() {
   return `${env.betterAuthUrl}/api/auth/scim/v2`
 }
 
-export async function getOrganizationScimConnection(organizationId: OrganizationId) {
-  const rows = await db
+export async function getOrganizationScimConnection(organizationId: OrganizationId, reader: Pick<typeof db.$primary, "select"> = db) {
+  const rows = await reader
     .select()
     .from(ScimProviderTable)
     .where(eq(ScimProviderTable.organizationId, organizationId))
@@ -311,7 +294,6 @@ export async function rotateOrganizationScimToken(input: {
 
   if (existing && existing.providerId !== providerId) {
     await cleanupExternalIdentitiesForDeletedScimConnection(existing)
-    await db.delete(ScimProviderTable).where(eq(ScimProviderTable.id, existing.id))
   }
 
   const generated = await auth.api.generateSCIMToken({
@@ -322,89 +304,103 @@ export async function rotateOrganizationScimToken(input: {
     headers: input.headers,
   })
 
-  const connection = await getOrganizationScimConnection(input.organizationId)
+  const connection = await getOrganizationScimConnection(input.organizationId, db.$primary)
   if (!connection) {
     throw new Error("SCIM connection was created, but could not be loaded.")
   }
 
   return {
+    previous: existing,
     connection,
     scimToken: generated.scimToken,
   }
 }
 
-export async function deleteOrganizationScimConnection(organizationId: OrganizationId) {
+export async function deleteOrganizationScimConnection(organizationId: OrganizationId, capture: AuditChangeCapture | null = null, actorMemberId?: typeof MemberTable.$inferSelect.id) {
   const connection = await getOrganizationScimConnection(organizationId)
   if (!connection) {
-    return false
+    return null
   }
 
-  await cleanupExternalIdentitiesForDeletedScimConnection(connection)
-  await db.delete(ScimProviderTable).where(eq(ScimProviderTable.id, connection.id))
-  return true
+  return { auditEventIds: await cleanupExternalIdentitiesForDeletedScimConnection(connection, capture, actorMemberId) }
 }
 
-async function cleanupExternalIdentitiesForDeletedScimConnection(connection: typeof ScimProviderTable.$inferSelect) {
-  const groupRows = await db
-    .select({ id: ScimGroupTable.id })
-    .from(ScimGroupTable)
-    .where(eq(ScimGroupTable.providerId, connection.providerId))
-  if (groupRows.length > 0) {
+async function cleanupExternalIdentitiesForDeletedScimConnection(connection: typeof ScimProviderTable.$inferSelect, capture: AuditChangeCapture | null = null, actorMemberId?: typeof MemberTable.$inferSelect.id): Promise<string[]> {
+  return withOrganizationTeamMutation(connection.organizationId, async (db) => {
+    if (actorMemberId) await requireHeldInTransaction(db, { organizationId: connection.organizationId, memberId: actorMemberId, key: "scim.manage" })
+    const providers = await db.select().from(ScimProviderTable)
+      .where(and(eq(ScimProviderTable.id, connection.id), eq(ScimProviderTable.organizationId, connection.organizationId), eq(ScimProviderTable.providerId, connection.providerId))).limit(1)
+    const provider = providers[0]
+    if (!provider) return []
+    const groupRows = await db
+      .select({ id: ScimGroupTable.id, teamId: ScimGroupTable.teamId })
+      .from(ScimGroupTable)
+      .where(eq(ScimGroupTable.providerId, connection.providerId))
+    if (groupRows.length > 0) {
+      const teamIds = groupRows.flatMap((group) => group.teamId ? [group.teamId] : [])
+      if (teamIds.length > 0 && provider.groupMappingMode === "create_teams") {
+        await db.update(TeamTable).set({ grantsOrganizationAdmin: false })
+          .where(and(eq(TeamTable.organizationId, connection.organizationId), inArray(TeamTable.id, teamIds)))
+        await archiveTeamPermissionSets(db, { organizationId: connection.organizationId, teamIds, actorMemberId: null, at: new Date() })
+      }
+      await db
+        .delete(ScimGroupMemberTable)
+        .where(inArray(ScimGroupMemberTable.groupId, groupRows.map((group) => group.id)))
+    }
+    await db.delete(ScimGroupTable).where(eq(ScimGroupTable.providerId, connection.providerId))
+    await db.delete(ScimUserTombstoneTable).where(eq(ScimUserTombstoneTable.providerId, connection.providerId))
+
     await db
-      .delete(ScimGroupMemberTable)
-      .where(inArray(ScimGroupMemberTable.groupId, groupRows.map((group) => group.id)))
-  }
-  await db.delete(ScimGroupTable).where(eq(ScimGroupTable.providerId, connection.providerId))
-  await db.delete(ScimUserTombstoneTable).where(eq(ScimUserTombstoneTable.providerId, connection.providerId))
+      .update(ExternalIdentityTable)
+      .set({
+        source: "sso",
+        scimProviderId: null,
+        externalId: null,
+        nameJson: null,
+        emailsJson: null,
+        lastScimSyncAt: null,
+      })
+      .where(and(
+        eq(ExternalIdentityTable.organizationId, connection.organizationId),
+        eq(ExternalIdentityTable.scimProviderId, connection.providerId),
+        isNotNull(ExternalIdentityTable.ssoProviderId),
+      ))
 
-  await db
-    .update(ExternalIdentityTable)
-    .set({
-      source: "sso",
-      scimProviderId: null,
-      externalId: null,
-      nameJson: null,
-      emailsJson: null,
-      lastScimSyncAt: null,
-    })
-    .where(and(
-      eq(ExternalIdentityTable.organizationId, connection.organizationId),
-      eq(ExternalIdentityTable.scimProviderId, connection.providerId),
-      isNotNull(ExternalIdentityTable.ssoProviderId),
-    ))
+    await db
+      .update(ExternalIdentityTable)
+      .set({
+        active: false,
+        scimProviderId: null,
+        externalId: null,
+        nameJson: null,
+        emailsJson: null,
+        lastScimSyncAt: null,
+      })
+      .where(and(
+        eq(ExternalIdentityTable.organizationId, connection.organizationId),
+        eq(ExternalIdentityTable.scimProviderId, connection.providerId),
+        isNull(ExternalIdentityTable.ssoProviderId),
+      ))
 
-  await db
-    .update(ExternalIdentityTable)
-    .set({
-      active: false,
-      scimProviderId: null,
-      externalId: null,
-      nameJson: null,
-      emailsJson: null,
-      lastScimSyncAt: null,
-    })
-    .where(and(
-      eq(ExternalIdentityTable.organizationId, connection.organizationId),
-      eq(ExternalIdentityTable.scimProviderId, connection.providerId),
-      isNull(ExternalIdentityTable.ssoProviderId),
-    ))
-
-  await db
-    .delete(AuthAccountTable)
-    .where(eq(AuthAccountTable.providerId, connection.providerId))
+    await db
+      .delete(AuthAccountTable)
+      .where(eq(AuthAccountTable.providerId, connection.providerId))
+    await db.delete(ScimProviderTable).where(eq(ScimProviderTable.id, provider.id))
+    return appendDomainChanges(db, capture, [scimConnectionDeletedEvent(connection.organizationId, provider)])
+  })
 }
 
 export async function deleteScimProvisionedAccessForProvider(input: {
   provider: ScimProvider
   userId: UserId
 }) {
-  const accountRows = await db
+  const accountRows = await db.$primary
     .select()
     .from(AuthAccountTable)
     .where(and(eq(AuthAccountTable.userId, input.userId), eq(AuthAccountTable.providerId, input.provider.providerId)))
     .limit(1)
 
-  const memberRows = await db
+  const memberRows = await db.$primary
     .select()
     .from(MemberTable)
     .where(and(eq(MemberTable.userId, input.userId), eq(MemberTable.organizationId, input.provider.organizationId), isNull(MemberTable.removedAt)))
@@ -412,9 +408,9 @@ export async function deleteScimProvisionedAccessForProvider(input: {
 
   const account = accountRows[0] ?? null
   const member = memberRows[0] ?? null
-  const [userRows, identityRows] = await Promise.all([
-    db.select().from(AuthUserTable).where(eq(AuthUserTable.id, input.userId)).limit(1),
-    db
+  const [userRows, identityRows, tombstoneRows] = await Promise.all([
+    db.$primary.select().from(AuthUserTable).where(eq(AuthUserTable.id, input.userId)).limit(1),
+    db.$primary
       .select()
       .from(ExternalIdentityTable)
       .where(and(
@@ -422,49 +418,56 @@ export async function deleteScimProvisionedAccessForProvider(input: {
         eq(ExternalIdentityTable.userId, input.userId),
       ))
       .limit(1),
+    db.$primary
+      .select({ id: ScimUserTombstoneTable.id })
+      .from(ScimUserTombstoneTable)
+      .where(and(
+        eq(ScimUserTombstoneTable.organizationId, input.provider.organizationId),
+        eq(ScimUserTombstoneTable.deprovisionedUserId, input.userId),
+      ))
+      .limit(1),
   ])
   const user = userRows[0] ?? null
   const identity = identityRows[0] ?? null
-  const tombstoneEmail = (identity?.email ?? user?.email ?? "").trim().toLowerCase() || null
+
+  if (!account && !member && !identity) {
+    if (tombstoneRows[0]) return { ok: true as const, userDeleted: false }
+    return { ok: false as const, status: 404, body: { detail: "User not found" } }
+  }
 
   if (member) {
     const removed = await removeOrganizationMember({
       organizationId: input.provider.organizationId,
       memberId: member.id,
+      actorlessAuthorityUserId: input.provider.userId,
     })
     if (!removed.ok) {
       return { ok: false as const, status: 409, body: { detail: removed.message } }
     }
   }
 
-  await db
-    .insert(ScimUserTombstoneTable)
-    .values({
-      id: createDenTypeId("scimUserTombstone"),
-      organizationId: input.provider.organizationId,
-      providerId: input.provider.providerId,
-      deprovisionedUserId: input.userId,
-      externalId: identity?.externalId ?? account?.accountId ?? null,
-      email: tombstoneEmail,
-      deprovisionedAt: new Date(),
-    })
-    .onDuplicateKeyUpdate({
-      set: {
-        providerId: input.provider.providerId,
-        externalId: identity?.externalId ?? account?.accountId ?? null,
-        email: tombstoneEmail,
-        deprovisionedAt: new Date(),
-      },
-    })
+  await recordScimUserTombstone({
+    organizationId: input.provider.organizationId,
+    providerId: input.provider.providerId,
+    userId: input.userId,
+    externalId: maybeString(identity?.externalId) ?? maybeString(account?.accountId),
+    email: maybeString(identity?.email) ?? maybeString(user?.email),
+  })
+
+  const otherActiveMembershipRows = await db.$primary
+    .select({ value: count() })
+    .from(MemberTable)
+    .where(and(eq(MemberTable.userId, input.userId), isNull(MemberTable.removedAt)))
+  const deleteUser = Boolean(account) && Boolean(user) && shouldDeleteGlobalUser(Number(otherActiveMembershipRows[0]?.value ?? 0))
+  if (deleteUser) {
+    await deleteGlobalAuthUser(input.userId)
+    return { ok: true as const, userDeleted: true }
+  }
 
   await db.transaction(async (tx) => {
-    if (account) {
-      await tx.delete(AuthAccountTable).where(eq(AuthAccountTable.id, account.id))
-    } else {
-      await tx
-        .delete(AuthAccountTable)
-        .where(and(eq(AuthAccountTable.userId, input.userId), eq(AuthAccountTable.providerId, input.provider.providerId)))
-    }
+    await tx
+      .delete(AuthAccountTable)
+      .where(and(eq(AuthAccountTable.userId, input.userId), eq(AuthAccountTable.providerId, input.provider.providerId)))
     await tx
       .update(ExternalIdentityTable)
       .set({
@@ -474,22 +477,9 @@ export async function deleteScimProvisionedAccessForProvider(input: {
         lastScimSyncAt: new Date(),
       })
       .where(and(eq(ExternalIdentityTable.organizationId, input.provider.organizationId), eq(ExternalIdentityTable.userId, input.userId)))
-    await tx
-      .update(ScimGroupMemberTable)
-      .set({ userId: null, orgMembershipId: null, teamMemberId: null, updatedAt: new Date() })
-      .where(eq(ScimGroupMemberTable.userId, input.userId))
   })
 
-  const otherActiveMembershipRows = await db
-    .select({ value: count() })
-    .from(MemberTable)
-    .where(and(eq(MemberTable.userId, input.userId), isNull(MemberTable.removedAt)))
-  const deleteUser = shouldDeleteGlobalUser(Number(otherActiveMembershipRows[0]?.value ?? 0))
-  if (deleteUser && user) {
-    await deleteGlobalAuthUser(input.userId)
-  }
-
-  return { ok: true as const, userDeleted: deleteUser && Boolean(user) }
+  return { ok: true as const, userDeleted: false }
 }
 
 export async function deleteScimProvisionedAccess(input: {

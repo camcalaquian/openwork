@@ -59,10 +59,10 @@ function decryptDatabaseValue(value: string) {
     throw new Error("Encrypted value is missing a supported prefix")
   }
 
-  const [ivBase64, authTagBase64, encrypted] = value
+  const [ivBase64, authTagBase64, encrypted, ...unexpected] = value
     .slice(ENCRYPTION_VERSION_PREFIX.length)
     .split(".")
-  if (!ivBase64 || !authTagBase64 || !encrypted) {
+  if (!ivBase64 || !authTagBase64 || encrypted === undefined || unexpected.length > 0) {
     throw new Error("Encrypted value is malformed")
   }
 
@@ -76,6 +76,33 @@ function decryptDatabaseValue(value: string) {
   let decrypted = decipher.update(encrypted, "base64", "utf8")
   decrypted += decipher.final("utf8")
   return decrypted
+}
+
+const ENCRYPTED_BYTES_PREFIX = new Uint8Array(Buffer.from("enc:b1:", "utf8"))
+
+export function encryptDatabaseBytes(value: Uint8Array): Uint8Array {
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv(ENCRYPTION_ALGORITHM, getDatabaseEncryptionKey(), new Uint8Array(iv))
+  const encrypted = [cipher.update(value), cipher.final()]
+  const parts = [ENCRYPTED_BYTES_PREFIX, iv, cipher.getAuthTag(), ...encrypted]
+  return new Uint8Array(Buffer.concat(parts.map((part) => new Uint8Array(part))))
+}
+
+export function decryptDatabaseBytes(value: Uint8Array): Uint8Array {
+  const buffer = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  const headerLength = ENCRYPTED_BYTES_PREFIX.length + 12 + 16
+  if (buffer.length < headerLength || !buffer.subarray(0, ENCRYPTED_BYTES_PREFIX.length).equals(ENCRYPTED_BYTES_PREFIX)) {
+    throw new Error("Encrypted bytes are missing a supported prefix")
+  }
+  const ivStart = ENCRYPTED_BYTES_PREFIX.length
+  const decipher = crypto.createDecipheriv(
+    ENCRYPTION_ALGORITHM,
+    getDatabaseEncryptionKey(),
+    new Uint8Array(buffer.subarray(ivStart, ivStart + 12)),
+  )
+  decipher.setAuthTag(new Uint8Array(buffer.subarray(ivStart + 12, headerLength)))
+  const parts = [decipher.update(new Uint8Array(buffer.subarray(headerLength))), decipher.final()]
+  return new Uint8Array(Buffer.concat(parts.map((part) => new Uint8Array(part))))
 }
 
 type EncryptedColumnOptions<TData> = {
@@ -144,6 +171,20 @@ export const mediumBlobColumn = (columnName: string) =>
     },
     fromDriver(value) {
       return Uint8Array.from(value)
+    },
+  })(columnName)
+
+/** Binary data encrypted at rest; holds up to 16 MiB less 35 bytes of encryption header. */
+export const encryptedMediumBlobColumn = (columnName: string) =>
+  customType<{ data: Uint8Array; driverData: Uint8Array }>({
+    dataType() {
+      return "mediumblob"
+    },
+    toDriver(value) {
+      return encryptDatabaseBytes(value)
+    },
+    fromDriver(value) {
+      return decryptDatabaseBytes(Uint8Array.from(value))
     },
   })(columnName)
 

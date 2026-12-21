@@ -14,6 +14,17 @@
 
 :root {
   color-scheme: light;
+  --lp-ink: #011627;
+  --lp-page: #fcfdfe;
+  --lp-tonal: #f0f4f9;
+  --lp-body: #4b5563;
+  --lp-muted: #5e6877;
+  --lp-faint: #5b6b80;
+  --lp-border: #e5e7eb;
+  --lp-blue: #2563eb;
+  --lp-status: #059669;
+  --lp-status-dot: #10b981;
+  --lp-terminal: #0b1e30;
 }
 
 html {
@@ -24,10 +35,100 @@ body {
   min-height: 100vh;
   font-family: var(--font-sans), ui-sans-serif, system-ui, -apple-system,
     BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background-color: #f6f9fc;
-  color: #011627;
+  background-color: var(--lp-page);
+  color: var(--lp-ink);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: var(--lp-ink);
+  color: #fff;
+}
+
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--lp-ink);
+  outline-offset: 4px;
+}
+
+.lp-pill-primary,
+.lp-pill-secondary,
+.lp-pill-sm {
+  display: inline-flex;
+  height: 44px;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  white-space: nowrap;
+  border-radius: 9999px;
+  padding: 0 20px;
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1;
+  transition:
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 150ms;
+}
+
+.lp-pill-primary {
+  border: 1px solid var(--lp-ink);
+  background: var(--lp-ink);
+  color: #fff;
+}
+
+.lp-pill-primary:hover {
+  opacity: 0.9;
+}
+
+.lp-pill-secondary {
+  border: 1px solid var(--lp-border);
+  background: #fff;
+  color: var(--lp-ink);
+}
+
+.lp-pill-secondary:hover {
+  background: #F8FAFC;
+}
+
+.lp-pill-primary:focus-visible,
+.lp-pill-secondary:focus-visible,
+.lp-pill-sm:focus-visible {
+  outline: 2px solid var(--lp-ink);
+  outline-offset: 2px;
+}
+
+.lp-pill-primary:active,
+.lp-pill-secondary:active {
+  transform: scale(0.97);
+}
+
+.lp-pill-sm,
+.lp-pill-primary.lp-pill-sm,
+.lp-pill-secondary.lp-pill-sm {
+  height: 36px;
+  padding-right: 16px;
+  padding-left: 16px;
+  font-size: 14px;
+}
+
+/* Governance editorial pages share the landing palette and control system. */
+.governance-hero { padding-top: 64px; padding-bottom: 12px; }
+.governance-title { font-size: clamp(2.4rem, 5.3vw, 4.5rem); font-weight: 500; line-height: 1.06; letter-spacing: -0.045em; text-wrap: balance; }
+.governance-heading { font-size: clamp(1.8rem, 3.1vw, 2.65rem); font-weight: 500; line-height: 1.16; letter-spacing: -0.035em; text-wrap: balance; }
+.governance-label { font-size: 14px; line-height: 1.5; color: var(--lp-muted); }
+.governance-section { margin-top: 88px; border-top: 1px solid var(--lp-border); padding-top: 32px; }
+.governance-split { display: grid; gap: 28px; }
+.governance-prose { font-size: 16px; line-height: 1.75; color: var(--lp-body); }
+.governance-prose > * + * { margin-top: 20px; }
+.governance-prose strong { color: var(--lp-ink); font-weight: 500; }
+.governance-link, .governance-prose a { color: var(--lp-ink); text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
+.governance-link:hover, .governance-prose a:hover { text-decoration-thickness: 2px; }
+summary:focus-visible { outline: 2px solid var(--lp-ink); outline-offset: 4px; border-radius: 4px; }
+@media (min-width: 768px) {
+  .governance-hero { padding-top: 88px; }
+  .governance-section { margin-top: 112px; padding-top: 40px; }
+  .governance-split { grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr); gap: 80px; }
 }
 
 .mono {
@@ -121,6 +222,36 @@ body {
   margin-right: auto;
 }
 
+/* Pixel wordmark with "Work" set in the body face. */
+.lp-wordmark-sans {
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  font-weight: 500;
+  letter-spacing: -0.05em;
+}
+
+/* Keep the existing dither to the right of the wider copy column and fade it
+   before the next section. Narrow layouts leave the reading surface clear.
+   Layer order: radial, then (below-band intersect right-half). */
+.lp-hero-dither {
+  opacity: 0.65;
+  -webkit-mask-image:
+    radial-gradient(1100px 800px at calc(50% + 1000px) 157px, #000 0, #000 20%, rgba(0, 0, 0, 0.5) 32%, rgba(0, 0, 0, 0.15) 40%, transparent 46%),
+    linear-gradient(to bottom, transparent 0, transparent 395px, rgba(0, 0, 0, 0.45) 455px, #000 525px, #000 620px, rgba(0, 0, 0, 0.25) 780px, transparent 850px),
+    linear-gradient(to right, transparent 0, transparent calc(50% + 90px), rgba(0, 0, 0, 0.6) calc(50% + 170px), #000 calc(50% + 260px), #000 100%);
+  mask-image:
+    radial-gradient(1100px 800px at calc(50% + 1000px) 157px, #000 0, #000 20%, rgba(0, 0, 0, 0.5) 32%, rgba(0, 0, 0, 0.15) 40%, transparent 46%),
+    linear-gradient(to bottom, transparent 0, transparent 395px, rgba(0, 0, 0, 0.45) 455px, #000 525px, #000 620px, rgba(0, 0, 0, 0.25) 780px, transparent 850px),
+    linear-gradient(to right, transparent 0, transparent calc(50% + 90px), rgba(0, 0, 0, 0.6) calc(50% + 170px), #000 calc(50% + 260px), #000 100%);
+  -webkit-mask-composite: source-over, source-in, source-over;
+  mask-composite: add, intersect, add;
+}
+
+@media (max-width: 1023px) {
+  .lp-hero-dither {
+    display: none;
+  }
+}
+
 .landing-shell {
   background: rgba(255, 255, 255, 0.8);
   border: 1px solid rgba(255, 255, 255, 0.8);
@@ -144,11 +275,69 @@ body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
 }
 
+/* Hero buttons: 43px pill, 16px regular text, trailing glyph icon. */
+.lp-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 43px;
+  padding: 0 22px;
+  border-radius: 9999px;
+  background-color: var(--lp-ink);
+  color: #f7f7f4;
+  border: 1px solid var(--lp-ink);
+  font-size: 16px;
+  line-height: 16px;
+  font-weight: 400;
+  white-space: nowrap;
+  text-decoration: none;
+  transition:
+    color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lp-btn:hover {
+  background-color: #102638;
+  border-color: #102638;
+}
+
+.lp-btn:active {
+  transform: scale(0.98);
+}
+
+.lp-btn-icon {
+  display: flex;
+  padding-left: 4px;
+  font-size: 16px;
+  line-height: 16px;
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lp-btn:hover .lp-btn-icon {
+  transform: translateY(1px);
+}
+
+.lp-btn--secondary {
+  background-color: #e9edf2;
+  color: var(--lp-ink);
+  border-color: rgba(1, 22, 39, 0.04);
+}
+
+.lp-btn--secondary:hover {
+  background-color: #dfe5ec;
+  border-color: rgba(1, 22, 39, 0.06);
+}
+
+.lp-btn--secondary:hover .lp-btn-icon {
+  transform: translateX(2px);
+}
+
 .doc-button {
-  background-color: #011627;
+  background-color: var(--lp-ink);
   color: #ffffff;
-  min-height: 48px;
-  padding: 0.75rem 1.5rem;
+  height: 44px;
+  padding: 0 20px;
   border-radius: 9999px;
   font-size: 16px;
   font-weight: 400;
@@ -156,27 +345,22 @@ body {
   align-items: center;
   justify-content: center;
   gap: 0.5rem;
-  box-shadow: 0 14px 32px -16px rgba(1, 22, 39, 0.55);
   transition:
-    color 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    background-color 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    border-color 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    box-shadow 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    transform 0.3s cubic-bezier(0.31, 0.325, 0, 0.92);
-  will-change: transform, background-color, box-shadow;
+    color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .doc-button:hover {
-  background-color: rgb(110, 110, 110);
-  transform: translateY(-1px);
-  box-shadow:
-    rgba(0, 0, 0, 0.06) 0px 0px 0px 1px,
-    rgba(0, 0, 0, 0.04) 0px 1px 2px 0px,
-    rgba(0, 0, 0, 0.04) 0px 2px 4px 0px;
+  background-color: #102638;
+}
+
+.doc-button:active {
+  transform: scale(0.97);
 }
 
 .secondary-button {
-  min-height: 48px;
+  height: 44px;
   padding-left: 20px;
   padding-right: 20px;
   border-radius: 9999px;
@@ -186,25 +370,25 @@ body {
   align-items: center;
   justify-content: center;
   white-space: nowrap;
-  border: 0;
-  box-shadow:
-    rgba(0, 0, 0, 0.06) 0px 0px 0px 1px,
-    rgba(0, 0, 0, 0.04) 0px 1px 2px 0px;
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1;
+  border: 1px solid var(--lp-border);
   transition:
-    color 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    background-color 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    border-color 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    box-shadow 0.3s cubic-bezier(0.31, 0.325, 0, 0.92),
-    transform 0.3s cubic-bezier(0.31, 0.325, 0, 0.92);
+    color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .secondary-button:hover {
   background-color: rgb(242, 242, 242);
   color: rgb(0, 0, 0);
-  box-shadow:
-    rgba(0, 0, 0, 0.06) 0px 0px 0px 1px,
-    rgba(0, 0, 0, 0.04) 0px 1px 2px 0px,
-    rgba(0, 0, 0, 0.04) 0px 2px 4px 0px;
+  border-color: #d1d5db;
+}
+
+.secondary-button:active {
+  transform: scale(0.97);
 }
 
 .step-circle {
@@ -388,6 +572,26 @@ hr {
   animation: hero-prompt-caret-blink 1s steps(1, end) infinite;
 }
 
+.lp-draw-icon path,
+.lp-draw-icon line,
+.lp-draw-icon rect,
+.lp-draw-icon circle {
+  stroke-dasharray: 40;
+  stroke-dashoffset: 0;
+}
+
+.group:hover .lp-draw-icon path,
+.group:hover .lp-draw-icon line,
+.group:hover .lp-draw-icon rect,
+.group:hover .lp-draw-icon circle {
+  animation: lp-icon-draw 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes lp-icon-draw {
+  from { stroke-dashoffset: 40; }
+  to { stroke-dashoffset: 0; }
+}
+
 @keyframes hero-prompt-caret-blink {
   0%,
   45% {
@@ -406,11 +610,66 @@ hr {
   .hero-prompt-caret,
   .doc-button,
   .secondary-button,
-  .feature-card {
+    .feature-card {
     animation: none;
     transition: none;
   }
+  .lp-pill-primary,
+  .lp-pill-secondary,
+  .lp-arrow,
+  .lp-logo,
+  .lp-toggle-knob,
+  .lp-toggle-track,
+  .lp-copy-button,
+  .lp-icon-chip {
+    animation: none !important;
+    transition: none !important;
+  }
+  .group:hover .lp-draw-icon path,
+  .group:hover .lp-draw-icon line,
+  .group:hover .lp-draw-icon rect,
+  .group:hover .lp-draw-icon circle {
+    animation: none !important;
+  }
+  .lp-pill-primary:active,
+  .lp-pill-secondary:active,
+  .doc-button:active,
+  .secondary-button:active,
+  .lp-copy-button:active,
+  .group:hover .lp-arrow,
+  .group:hover .lp-icon-chip {
+    transform: none !important;
+  }
   html {
     scroll-behavior: auto;
+  }
+}
+
+.lp-products-menu {
+  box-shadow:
+    0 1px 2px rgba(1, 22, 39, 0.06),
+    0 12px 32px -8px rgba(1, 22, 39, 0.16),
+    0 0 0 1px rgba(1, 22, 39, 0.05);
+}
+
+/* Product previews: shimmer only on the step that is running (DESIGN.md V6). */
+.lp-demo-shimmer {
+  background: linear-gradient(90deg, currentColor 0%, #c4cad3 50%, currentColor 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: lp-demo-shimmer 1.2s linear infinite;
+}
+
+@keyframes lp-demo-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lp-demo-shimmer {
+    animation: none;
+    -webkit-text-fill-color: currentColor;
   }
 }

@@ -1,22 +1,28 @@
 /** @jsxImportSource react */
+import { agentDisplayName } from "../kernel/capability-draft";
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type ReactNode,
 } from "react";
 import type { Agent } from "@opencode-ai/sdk/v2/client";
 
+import type { OpenworkServerClient } from "@/app/lib/openwork-server";
+import { useOpencodeEngineControls } from "./opencode-engine-controls";
 import { t } from "@/i18n";
 import {
   Command,
+  CommandCollection,
   CommandDialog,
   CommandDialogPopup,
   CommandDialogTitle,
   CommandEmpty,
   CommandFooter,
   CommandHeader,
+  CommandGroup,
+  CommandGroupLabel,
   CommandInput,
   CommandItem,
   CommandList,
@@ -24,22 +30,46 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { Button } from "@/components/ui/button";
-import { BrainCircuit, Check, ChevronLeftIcon, FileText, FolderInput, Globe, Zap } from "lucide-react";
+import { ChevronLeftIcon } from "lucide-react";
+import type { ModelOption, ModelRef } from "@/app/types";
+import { useModelChoice } from "@/react-app/domains/models/use-model-catalog";
+import { useCheckDesktopRestriction } from "../domains/cloud/desktop-config-provider";
 import { usePlatform } from "../kernel/platform";
+import { formatChord, resolveShortcutOs } from "@/react-app/domains/shortcuts/shortcut-keys";
+import { ModelPickerList } from "@/react-app/domains/models/model-picker-list";
+import { modelTitle, publicModelTitle } from "@/react-app/domains/models/model-catalog";
+import { useModelCollectionsStore } from "../domains/session/models/model-collections-store";
 import {
-  resolveSessionNumberShortcutOs,
-  sessionNumberShortcutHelp,
-} from "./session-number-shortcuts";
+  commandPaletteBackMode,
+  createCommandPaletteModelControls,
+  type CommandPaletteMode,
+} from "./command-palette-models";
+import { buildCommandPaletteSplitSessions, type CommandPaletteSessionRef } from "./command-palette-sessions";
+import { loadPaletteRecents, recordPaletteRecent } from "./command-palette-recents";
+import {
+  rankPaletteItems,
+  type PaletteGroup,
+  type PaletteItem,
+  type PaletteResultGroup,
+} from "./command-palette-search";
+import { useOrganizationNavigation } from "@/react-app/infra/organization-navigation";
+import { buildCommandPaletteSettingsItems } from "./command-palette-settings";
+import { assignmentLabel, buildSessionGroupActions, type AssignmentKind } from "@/react-app/domains/session/sidebar/session-menu-actions";
+import { sessionGroupActionsToPalette } from "./command-palette-session-actions";
 
-export type PaletteItem = {
-  id: string;
-  title: string;
-  detail?: string;
-  meta?: string;
-  icon?: ReactNode;
-  searchText?: string;
-  action: () => void;
-};
+export type { PaletteItem } from "./command-palette-search";
+
+const ACTIONS_GROUP: PaletteGroup = "actions";
+
+function paletteItemSearchValue(item: unknown) {
+  if (!item || typeof item !== "object") return "";
+  const title = Reflect.get(item, "title");
+  const detail = Reflect.get(item, "detail");
+  const searchText = Reflect.get(item, "searchText");
+  return [title, detail, searchText]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ");
+}
 
 export type AccessibleTargetOption = {
   id: string;
@@ -48,8 +78,6 @@ export type AccessibleTargetOption = {
   name: string;
   preview: string;
 };
-
-type PaletteMode = "root" | "sessions" | "accessible-items" | "agents" | "groups";
 
 export type SessionOption = {
   workspaceId: string;
@@ -66,76 +94,80 @@ export type SessionGroupOption = {
   label: string;
 };
 
-function targetIcon(target: AccessibleTargetOption) {
-  if (target.kind === "url") return <Globe className="size-4 text-primary" />;
-  if (target.preview === "sheet") {
-    return (
-      <span className="inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[4px] border border-emerald-500/30 bg-emerald-500/10 px-0.5 text-[7px] font-bold leading-none text-emerald-700">
-        XLS
-      </span>
-    );
-  }
-  if (target.preview === "markdown") {
-    return (
-      <span className="inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-primary/25 bg-primary/10 text-[8px] font-bold leading-none text-primary">
-        MD
-      </span>
-    );
-  }
-  return <FileText className="size-4 text-primary" />;
-}
-
 export type CommandPaletteProps = {
+  engineClient?: OpenworkServerClient | null;
   open: boolean;
   onClose: () => void;
-  /** Called when a session row is chosen. */
+  developerMode: boolean;
   onOpenSession: (workspaceId: string, sessionId: string) => void;
-  /** Called when "New session" is chosen. */
+  onOpenSessionInSplit?: (workspaceId: string, sessionId: string) => void;
+  currentSession?: CommandPaletteSessionRef | null;
+  secondarySession?: CommandPaletteSessionRef | null;
+  onCloseSplitSession?: () => void;
   onCreateNewSession: () => void;
-  /** Called when "Open settings" is chosen. Accepts an optional route to jump straight to a tab. */
+  projects?: boolean;
+  onCreateNewSplitSession?: () => void;
+  newSplitDisabledReason?: string;
   onOpenSettings: (route?: string) => void;
-  /** Called when the first-class Extensions page is chosen. */
-  onOpenExtensions: () => void;
-  /** Optional: open the full default-model picker. */
+  onOpenExtensions: (section?: string) => void;
+  onToggleSidebar?: () => void;
+  onOpenAutomations?: () => void;
+  onOpenDashboard?: () => void;
+  dashboardLabel?: string;
+  onCreateWorkspace?: () => void;
   onOpenModelPicker?: () => void;
-  selectedModelLabel?: string;
-  /** Optional — open a URL in the user's browser. Falls back to window.open. */
+  modelOptions?: ModelOption[];
+  selectedModel?: ModelRef;
+  selectedModelBehavior?: string | null;
+  onSelectModel?: (model: ModelRef, behavior?: string | null) => void;
+  onNextPinnedModel?: () => void;
+  onCycleModelSource?: () => void;
   onOpenUrl?: (url: string) => void;
-  /** Optional: current session servers/artifacts exposed through Cmd/Ctrl+K. */
   accessibleTargets?: AccessibleTargetOption[];
   onOpenAccessibleTarget?: (target: AccessibleTargetOption) => void;
   onHideAccessibleTarget?: (target: AccessibleTargetOption) => void;
-  /** Optional: sessions for the second mode. */
   sessions: SessionOption[];
   sessionGroups?: SessionGroupOption[];
+  assignmentKind?: AssignmentKind;
   currentSessionForGroupMove?: { title: string } | null;
   currentSessionGroupId?: string | null;
-  onMoveCurrentSessionToGroup?: (groupId: string) => void;
+  onMoveCurrentSessionToGroup?: (groupId: string | null) => void;
+  onCreateGroup?: () => void;
   extraItems?: PaletteItem[];
-  /** Optional: agent picker submode (Switch agent). */
   listAgents?: () => Promise<Agent[]>;
   selectedAgent?: string | null;
   onSelectAgent?: (agent: string | null) => void;
 };
 
-/**
- * React command palette (Cmd/Ctrl+K).
- *
- * - Root mode: "New session", "Open settings", and a link into the Sessions submode.
- * - Sessions submode: fuzzy list of every session across workspaces.
- */
 export function CommandPalette(props: CommandPaletteProps) {
   const platform = usePlatform();
-  const [mode, setMode] = useState<PaletteMode>("root");
+  const shortcutOs = resolveShortcutOs(platform.os, typeof navigator === "undefined" ? "" : navigator.platform);
+  const engine = useOpencodeEngineControls(props.engineClient, props.open);
+  const [mode, setMode] = useState<CommandPaletteMode>("root");
+  const [query, setQuery] = useState("");
+  const [recents, setRecents] = useState(loadPaletteRecents);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!props.open) {
       setMode("root");
+      setQuery("");
     }
   }, [props.open]);
 
-  // Fetch agents lazily when the submode opens so the palette stays instant.
+  useEffect(() => {
+    if (mode !== "root") setQuery("");
+  }, [mode]);
+
+  useEffect(() => {
+    if (!props.open) return;
+    const frame = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => searchInputRef.current?.focus());
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [mode, props.open]);
+
   const listAgents = props.listAgents;
   useEffect(() => {
     if (mode !== "agents" || !listAgents) return;
@@ -163,53 +195,83 @@ export function CommandPalette(props: CommandPaletteProps) {
   const accessibleTargetCount = props.accessibleTargets?.length ?? 0;
   const sessionGroupCount = props.sessionGroups?.length ?? 0;
   const canMoveCurrentSessionToGroup = Boolean(props.currentSessionForGroupMove && props.onMoveCurrentSessionToGroup);
-  const sessionNumberOs = resolveSessionNumberShortcutOs(
-    platform.os,
-    typeof navigator === "undefined" ? "" : navigator.platform,
-  );
-  const sessionNumberHelp = useMemo(
-    () => sessionNumberShortcutHelp(sessionNumberOs),
-    [sessionNumberOs],
-  );
+  const hasNestedModelPicker = props.modelOptions !== undefined && props.onSelectModel !== undefined;
+  const favorites = useModelCollectionsStore((state) => state.favorites);
+  const choice = useModelChoice(JSON.stringify([props.selectedModel, props.selectedModelBehavior]));
+  const modelControls = createCommandPaletteModelControls({ options: props.modelOptions ?? [], current: props.selectedModel,
+    behavior: props.selectedModelBehavior, favorites, onSelect: (model, behavior, option) => {
+      choice.choose(option, () => props.onSelectModel?.(model, behavior));
+    } });
+  const currentModelOption = props.modelOptions?.find((option) => option.providerID === props.selectedModel?.providerID && option.modelID === props.selectedModel.modelID);
+  const currentModelTitle = currentModelOption ? publicModelTitle(currentModelOption) : undefined;
+  const checkDesktopRestriction = useCheckDesktopRestriction();
 
   const rootItems = useMemo<PaletteItem[]>(() => [
     {
       id: "new-session",
-      title: t("session.cmd_new_session_title"),
-      detail: t("session.cmd_new_session_detail"),
+      title: props.projects ? t("projects.new_chat") : t("session.cmd_new_session_title"),
+      detail: props.projects ? t("projects.none") : t("session.cmd_new_session_detail"),
       meta: t("session.cmd_new_session_meta"),
+      keywords: ["new task", "new chat", "conversation", "start"],
+      group: ACTIONS_GROUP,
       action: () => {
         props.onClose();
         props.onCreateNewSession();
       },
     },
-    {
-      id: "sessions",
-      title: t("session.cmd_sessions_title"),
-      detail: t("session.cmd_sessions_detail", undefined, {
-        count: props.sessions.length.toLocaleString(),
-      }),
-      meta: t("session.cmd_sessions_meta"),
-      action: () => {
-        setMode("sessions");
-      },
-    },
-    {
-      id: "session-number-shortcuts",
-      ...sessionNumberHelp,
-      action: () => {
-        setMode("sessions");
-      },
-    },
-    ...(props.onOpenModelPicker
+    ...(props.onOpenSessionInSplit && props.currentSession
+      ? [{
+          id: "open-in-split-view",
+          title: `${t("session_management.open_in_split_view")}…`,
+          detail: "Choose any session, including one from another workspace",
+          meta: "Workbench",
+          searchText: "side chat split view side by side session workspace",
+          group: ACTIONS_GROUP,
+          action: () => {
+            setMode("split-sessions");
+          },
+        }]
+      : []),
+    ...(props.onCreateNewSplitSession && props.currentSession
+      ? [{
+          id: "new-split",
+          title: t("session_management.new_split"),
+          detail: props.newSplitDisabledReason ?? "Start an empty session beside this one",
+          disabled: Boolean(props.newSplitDisabledReason),
+          meta: "Workbench",
+          searchText: "new side chat new split empty session side by side pane",
+          action: () => {
+            if (props.newSplitDisabledReason) return;
+            props.onClose();
+            props.onCreateNewSplitSession?.();
+          },
+        }]
+      : []),
+    ...(props.onCloseSplitSession ? [{
+      id: "close-split", title: t("session_management.close_split_view"), meta: "Workbench",
+      searchText: "close side chat split view pane keep conversation",
+      action: () => { props.onClose(); props.onCloseSplitSession?.(); },
+    }] : []),
+    ...(hasNestedModelPicker || props.onNextPinnedModel ? [{ id: "models.next-pinned", title: "Next pinned model", shortcut: formatChord(shortcutOs === "macos" ? "Ctrl+Shift+M" : "Mod+Shift+M", shortcutOs), group: ACTIONS_GROUP,
+      detail: modelControls.nextPinnedOption ? [currentModelTitle, modelTitle(modelControls.nextPinnedOption)].filter(Boolean).join(" → ") : "No alternative pinned model",
+      disabled: !modelControls.nextPinnedOption,
+      action: () => { (props.onNextPinnedModel ?? modelControls.onNextPinnedModel)(); props.onClose(); } }] : []),
+    ...(hasNestedModelPicker || props.onCycleModelSource ? [{ id: "models.next-source", title: "Cycle model source", shortcut: formatChord(shortcutOs === "macos" ? "Ctrl+Alt+M" : "Mod+Alt+M", shortcutOs), group: ACTIONS_GROUP,
+      detail: modelControls.sourceCycleDetail || "No accessible model sources", disabled: !modelControls.nextSourceOption,
+      action: () => { (props.onCycleModelSource ?? modelControls.onCycleModelSource)(); props.onClose(); } }] : []),
+    ...(hasNestedModelPicker || props.onOpenModelPicker
       ? [{
           id: "models",
-          title: "Switch model",
+          title: "Models",
+          meta: currentModelTitle,
           detail: "Choose the LLM that runs your next prompts",
-          meta: props.selectedModelLabel ?? t("session.default_model"),
-          icon: <BrainCircuit className="size-4 text-primary" />,
           searchText: "model models llm provider openai anthropic claude gpt gemini switch pick select default",
+          group: ACTIONS_GROUP,
           action: () => {
+            if (hasNestedModelPicker) {
+              setMode("models");
+              return;
+            }
             props.onClose();
             props.onOpenModelPicker?.();
           },
@@ -224,6 +286,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             ? props.selectedAgent.charAt(0).toUpperCase() + props.selectedAgent.slice(1)
             : t("session.default_agent"),
           searchText: "agent agents switch pick select default build plan",
+          group: ACTIONS_GROUP,
           action: () => {
             setMode("agents");
           },
@@ -232,13 +295,11 @@ export function CommandPalette(props: CommandPaletteProps) {
     ...(canMoveCurrentSessionToGroup
       ? [{
           id: "move-to-group",
-          title: "Move to Group",
-          detail: props.currentSessionForGroupMove
-            ? `Add ${props.currentSessionForGroupMove.title} to an existing group`
-            : "Add the selected task to an existing group",
-          meta: sessionGroupCount > 0 ? `${sessionGroupCount.toLocaleString()} groups` : "No groups",
-          icon: <FolderInput className="size-4 text-primary" />,
+          title: assignmentLabel(props.assignmentKind),
+          detail: props.currentSessionForGroupMove?.title,
+          meta: props.assignmentKind ? undefined : sessionGroupCount > 0 ? `${sessionGroupCount.toLocaleString()} groups` : "No groups",
           searchText: "move to group add task session folder organize",
+          group: ACTIONS_GROUP,
           action: () => {
             setMode("groups");
           },
@@ -251,29 +312,18 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? `Open ${accessibleTargetCount.toLocaleString()} servers and artifacts detected in this session`
         : "No servers or artifacts detected in this session yet",
       meta: "Session",
+      keywords: ["servers", "artifacts", "files", "urls", "open"],
+      group: ACTIONS_GROUP,
       action: () => {
         setMode("accessible-items");
       },
     },
-    ...(props.extraItems ?? []),
-    {
-      id: "open-settings",
-      title: t("settings.tab_general"),
-      detail: t("settings.tab_description_general"),
-      meta: t("session.cmd_settings_meta"),
-      action: () => {
-        props.onClose();
-        props.onOpenSettings();
-      },
-    },
-    // Top-bar shortcuts — these used to be selectable via Cmd+K and were
-    // missing after the React port. Each one mirrors one of the icons at
-    // the bottom-right of the session surface (documentation / feedback)
-    // plus every settings tab the user is likely to reach for.
     {
       id: "open-docs",
       title: t("session.support_docs"),
       meta: t("session.cmd_settings_meta"),
+      keywords: ["help", "documentation", "guides", "support"],
+      group: ACTIONS_GROUP,
       action: () => {
         props.onClose();
         openUrl("https://openwork.dev/docs");
@@ -283,69 +333,135 @@ export function CommandPalette(props: CommandPaletteProps) {
       id: "open-feedback",
       title: t("session.support_feedback"),
       meta: t("session.cmd_settings_meta"),
+      keywords: ["feedback", "issue", "bug", "support"],
+      group: ACTIONS_GROUP,
       action: () => {
         props.onClose();
         openUrl("https://openwork.dev/feedback");
       },
     },
-    {
-      id: "open-extensions",
-      title: t("settings.tab_extensions"),
-      detail: t("settings.tab_description_extensions"),
-      meta: t("settings.tab_extensions"),
-      action: () => {
-        props.onClose();
-        props.onOpenExtensions();
-      },
-    },
-    {
-      id: "settings-appearance",
-      title: t("settings.tab_appearance"),
-      detail: t("settings.tab_description_appearance"),
-      meta: t("session.cmd_settings_meta"),
-      action: () => {
-        props.onClose();
-        props.onOpenSettings("/settings/appearance");
-      },
-    },
-    {
-      id: "settings-recovery",
-      title: t("settings.tab_recovery"),
-      detail: t("settings.tab_description_recovery"),
-      meta: t("session.cmd_settings_meta"),
-      action: () => {
-        props.onClose();
-        props.onOpenSettings("/settings/recovery");
-      },
-    },
-    {
-      id: "settings-updates",
-      title: t("settings.tab_updates"),
-      detail: t("settings.tab_description_updates"),
-      meta: t("session.cmd_settings_meta"),
-      action: () => {
-        props.onClose();
-        props.onOpenSettings("/settings/updates");
-      },
-    },
-  ], [accessibleTargetCount, canMoveCurrentSessionToGroup, props, sessionGroupCount, sessionNumberHelp]);
+  ], [accessibleTargetCount, canMoveCurrentSessionToGroup, hasNestedModelPicker, props, sessionGroupCount, currentModelTitle, modelControls, shortcutOs]);
 
-  const sessionItems = useMemo<PaletteItem[]>(
-    () =>
-      props.sessions.map((item) => ({
-        id: `session:${item.workspaceId}:${item.sessionId}`,
-        title: item.title,
-        detail: item.workspaceTitle,
-        meta: item.isActive
-          ? t("session.cmd_current_workspace")
-          : t("session.cmd_switch"),
-        searchText: item.searchText,
-        action: () => {
-          props.onClose();
-          props.onOpenSession(item.workspaceId, item.sessionId);
-        },
-      })),
-    [props],
+  const organization = useOrganizationNavigation();
+  const settingsItems = useMemo(
+    () => buildCommandPaletteSettingsItems({
+      onOpenOrganization: organization ? () => {
+        props.onClose();
+        organization.open();
+      } : undefined,
+      developerMode: props.developerMode,
+      capabilities: platform.capabilities,
+      checkRestriction: checkDesktopRestriction,
+      onOpenSettings: (route) => {
+        props.onClose();
+        props.onOpenSettings(route);
+      },
+      onOpenExtensions: (section) => {
+        props.onClose();
+        props.onOpenExtensions(section);
+      },
+    }),
+    [
+      organization,
+      checkDesktopRestriction,
+      platform.capabilities,
+      props.developerMode,
+      props.onClose,
+      props.onOpenExtensions,
+      props.onOpenSettings,
+    ],
+  );
+
+  const coreActionItems = useMemo<PaletteItem[]>(() => [
+    ...(props.onToggleSidebar
+      ? [{
+          id: "sidebar.toggle",
+          title: "Toggle sidebar",
+          keywords: ["hide", "show", "sidebar", "collapse", "expand"],
+          group: ACTIONS_GROUP,
+          action: () => {
+            props.onClose();
+            props.onToggleSidebar?.();
+          },
+        }]
+      : []),
+    ...(props.onOpenAutomations
+      ? [{
+          id: "automations.open",
+          title: "Automations",
+          keywords: ["schedule", "scheduled", "recurring", "cron", "daily", "weekly"],
+          group: ACTIONS_GROUP,
+          action: () => {
+            props.onClose();
+            props.onOpenAutomations?.();
+          },
+        }]
+      : []),
+    ...(props.onOpenDashboard
+      ? [{
+          id: "dashboard.open",
+          title: props.dashboardLabel ?? "Dashboard",
+          keywords: ["home", "overview", "apps", "artifacts", "dashboard"],
+          group: ACTIONS_GROUP,
+          action: () => {
+            props.onClose();
+            props.onOpenDashboard?.();
+          },
+        }]
+      : []),
+    ...(props.onCreateWorkspace
+      ? [{
+          id: "workspace.create",
+          title: props.projects ? t("projects.new_project") : "New workspace…",
+          keywords: ["open folder", "add project", "directory"],
+          group: ACTIONS_GROUP,
+          action: () => {
+            props.onClose();
+            props.onCreateWorkspace?.();
+          },
+        }]
+      : []),
+    {
+      id: "cloud.sign_in",
+      title: "Sign in to OpenWork Cloud",
+      keywords: ["login", "account", "organization", "org", "den", "cloud"],
+      group: ACTIONS_GROUP,
+      action: () => {
+        props.onClose();
+        props.onOpenSettings("/settings/cloud-account");
+      },
+    },
+  ], [props]);
+
+  const allRootItems = useMemo(
+    () => [
+      ...rootItems,
+      ...coreActionItems,
+      ...settingsItems,
+      ...engine.items.map((item) => ({ ...item, action: () => { props.onClose(); item.action(); } })),
+      ...(props.extraItems ?? []),
+    ],
+    [coreActionItems, engine.items, props.extraItems, props.onClose, rootItems, settingsItems],
+  );
+
+  const rootGroups = useMemo(
+    () => rankPaletteItems(query, allRootItems, recents),
+    [allRootItems, query, recents],
+  );
+
+  const splitSessionItems = useMemo<PaletteItem[]>(
+    () => buildCommandPaletteSplitSessions(props.sessions, props.currentSession, props.secondarySession).map((item) => ({
+      id: `split-session:${item.workspaceId}:${item.sessionId}`,
+      title: item.title,
+      detail: item.workspaceTitle,
+      meta: item.isActive ? t("session.cmd_current_workspace") : "Other workspace",
+      searchText: `${item.searchText} split side by side`,
+      action: () => {
+        props.onOpenSessionInSplit?.(item.workspaceId, item.sessionId);
+        props.onClose();
+      },
+    })),
+    [props.currentSession, props.secondarySession, props.onClose, props.onOpenSessionInSplit, props.sessions],
   );
 
   const accessibleItems = useMemo<PaletteItem[]>(() => {
@@ -356,7 +472,6 @@ export function CommandPalette(props: CommandPaletteProps) {
         title: target.name || target.value,
         detail: target.value,
         meta: target.kind === "url" ? "Server" : "Artifact",
-        icon: targetIcon(target),
         searchText: `${target.name} ${target.value} ${target.preview}`.toLowerCase(),
         action: () => {
           props.onClose();
@@ -368,7 +483,6 @@ export function CommandPalette(props: CommandPaletteProps) {
         title: `Stop tracking ${target.name || target.value}`,
         detail: target.value,
         meta: "Hide",
-        icon: targetIcon(target),
         searchText: `stop tracking hide ${target.name} ${target.value} ${target.preview}`.toLowerCase(),
         action: () => {
           props.onClose();
@@ -389,47 +503,41 @@ export function CommandPalette(props: CommandPaletteProps) {
         title: t("session.default_agent"),
         detail: t("session.cmd_agent_default_detail"),
         meta: props.selectedAgent == null ? t("session.cmd_agent_active") : undefined,
-        icon: props.selectedAgent == null
-          ? <Check className="size-4 text-primary" />
-          : <Zap className="size-4 text-muted-foreground" />,
         action: () => selectAgent(null),
       },
       ...agents.map((agent) => ({
         id: `agent:${agent.name}`,
-        title: agent.name.charAt(0).toUpperCase() + agent.name.slice(1),
+        title: agentDisplayName(agent),
         detail: agent.description,
         meta: props.selectedAgent === agent.name ? t("session.cmd_agent_active") : undefined,
-        icon: props.selectedAgent === agent.name
-          ? <Check className="size-4 text-primary" />
-          : <Zap className="size-4 text-muted-foreground" />,
         searchText: `agent ${agent.name} ${agent.description ?? ""}`.toLowerCase(),
         action: () => selectAgent(agent.name),
       })),
     ];
   }, [agents, props]);
 
-  const groupItems = useMemo<PaletteItem[]>(() => (
-    (props.sessionGroups ?? []).map((group) => ({
-      id: `group:${group.id}`,
-      title: group.label,
-      meta: props.currentSessionGroupId === group.id ? "Current" : undefined,
-      icon: props.currentSessionGroupId === group.id
-        ? <Check className="size-4 text-primary" />
-        : <FolderInput className="size-4 text-muted-foreground" />,
-      searchText: `group ${group.label}`.toLowerCase(),
-      action: () => {
-        props.onClose();
-        props.onMoveCurrentSessionToGroup?.(group.id);
-      },
-    }))
-  ), [props]);
+  const groupItems = useMemo<PaletteItem[]>(() => sessionGroupActionsToPalette(buildSessionGroupActions({
+    assignmentKind: props.assignmentKind,
+    groups: props.sessionGroups ?? [],
+    assignedGroupId: props.currentSessionGroupId ?? null,
+    onAssignGroup: (groupId) => props.onMoveCurrentSessionToGroup?.(groupId),
+    onCreateGroup: props.onCreateGroup,
+  }), props.onClose), [props]);
+
+  const navigateBack = () => {
+    const nextMode = commandPaletteBackMode(mode);
+    if (!nextMode) return;
+    setMode(nextMode);
+  };
 
   const handleEscape = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (choice.loginOpen) return;
+    if (event.target instanceof Element && event.target.closest('[data-slot="select-content"]')) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       if (mode !== "root") {
-        setMode("root");
+        navigateBack();
         return;
       }
       props.onClose();
@@ -443,7 +551,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       mode !== "root"
     ) {
       event.preventDefault();
-      setMode("root");
+      navigateBack();
     }
   };
 
@@ -453,87 +561,151 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
   };
 
-  const items = mode === "sessions"
-    ? sessionItems
+  const submodeItems = mode === "split-sessions"
+      ? splitSessionItems
     : mode === "accessible-items"
       ? accessibleItems
       : mode === "agents"
         ? agentItems
         : mode === "groups"
           ? groupItems
-          : rootItems;
+          : [];
+
+  const renderPaletteItem = (item: PaletteItem) => {
+    return <CommandItem
+      key={item.id}
+      value={mode === "root" ? item.id : item}
+      data-command-palette-item={item.id}
+      className="gap-2.5"
+      disabled={item.disabled}
+      onClick={() => {
+        if (item.disabled) return;
+        setRecents(recordPaletteRecent(item.id));
+        item.action();
+      }}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-medium">{item.title}</div>
+        {item.breadcrumb || item.detail ? (
+          <div data-slot="command-item-detail" className="truncate text-muted-foreground text-xs">
+            {item.breadcrumb ? (
+              <span className="text-muted-foreground/72">
+                {item.breadcrumb}{item.detail ? " › " : ""}
+              </span>
+            ) : null}
+            {item.detail}
+          </div>
+        ) : null}
+        {item.searchText ? (
+          <span className="sr-only">{item.searchText}</span>
+        ) : null}
+      </div>
+      {item.shortcut || item.meta ? (
+        <CommandShortcut className="tracking-normal">{item.shortcut ?? item.meta}</CommandShortcut>
+      ) : null}
+    </CommandItem>;
+  };
 
   return (
+    <>
     <CommandDialog open={props.open} onOpenChange={handleOpenChange}>
       <CommandDialogPopup onKeyDownCapture={handleEscape}>
         <CommandDialogTitle>
-          {mode === "sessions"
-            ? t("session.palette_title_sessions")
+          {mode === "split-sessions"
+              ? t("session_management.open_in_split_view")
             : mode === "accessible-items"
               ? "Accessible items"
               : mode === "agents"
                 ? t("session.cmd_agents_title")
                 : mode === "groups"
-                  ? "Move to Group"
+                  ? assignmentLabel(props.assignmentKind)
+                  : mode === "models"
+                    ? "Models"
                   : t("session.palette_title_actions")
           }
         </CommandDialogTitle>
-        <Command key={mode} items={items}>
-          <CommandHeader className="flex items-center gap-0">
-            {mode !== "root" && (
-              <Button variant="outline" size="icon-sm" className="rounded-xl" onClick={() => setMode("root")}>
+        {mode === "models" ? (
+          <div data-testid="palette-model-picker" className="flex min-h-0 flex-1 flex-col"
+            onKeyDownCapture={(event) => {
+              if (event.key === "Backspace" && event.target instanceof HTMLInputElement && event.target.value === "") {
+                event.preventDefault();
+                navigateBack();
+              }
+            }}>
+            <ModelPickerList searchInputRef={searchInputRef} autoFocusSearch={false}
+              options={props.modelOptions ?? []} current={props.selectedModel ?? { providerID: "", modelID: "" }}
+              currentBehaviorValue={props.selectedModelBehavior} query={query} onQueryChange={setQuery}
+              leading={<Button variant="outline" size="icon-sm" className="mr-2 rounded-xl" onClick={navigateBack}>
                 <ChevronLeftIcon className="size-4" />
                 <span className="sr-only">{t("common.back")}</span>
-              </Button>
-            )}
-            <CommandInput
-              className="w-full"
-              placeholder={
-                mode === "sessions"
-                  ? t("session.palette_placeholder_sessions")
-                  : mode === "accessible-items"
-                    ? "Search servers and artifacts..."
-                    : mode === "agents"
-                      ? t("session.palette_placeholder_agents")
-                      : mode === "groups"
-                        ? "Search groups..."
-                        : t("session.palette_placeholder_actions")
-              }
-              onKeyDown={handleBackspace}
-            />
-          </CommandHeader>
-          <CommandPanel>
-            <CommandEmpty>{mode === "accessible-items" ? "No accessible items found for this session." : mode === "groups" ? "No groups found for this workspace." : t("session.palette_no_matches")}</CommandEmpty>
-            <CommandList>
-              {(item: PaletteItem) => (
-                <CommandItem
-                  key={item.id}
-                  value={item.id}
-                  onClick={item.action}
-                >
-                  {item.icon ? <span className="mr-2 shrink-0">{item.icon}</span> : null}
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium">{item.title}</div>
-                    {item.detail ? (
-                      <div className="truncate text-muted-foreground text-xs">
-                        {item.detail}
-                      </div>
-                    ) : null}
-                    {item.searchText ? (
-                      <span className="sr-only">{item.searchText}</span>
-                    ) : null}
-                  </div>
-                  {item.meta ? <CommandShortcut>{item.meta}</CommandShortcut> : null}
-                </CommandItem>
+              </Button>}
+              onSelect={(option, behavior) => choice.choose(option, () => {
+                props.onSelectModel?.({ providerID: option.providerID, modelID: option.modelID }, behavior?.variant);
+                props.onClose();
+              })} />
+          </div>
+        ) : (
+          <Command
+            key={mode}
+            items={mode === "root" ? rootGroups : submodeItems}
+            {...(mode === "root"
+              ? { filter: null, value: query, onValueChange: setQuery }
+              : { itemToStringValue: paletteItemSearchValue })}
+          >
+            <CommandHeader className="flex items-center gap-0">
+              {mode !== "root" && (
+                <Button variant="outline" size="icon-sm" className="rounded-xl" onClick={navigateBack}>
+                  <ChevronLeftIcon className="size-4" />
+                  <span className="sr-only">{t("common.back")}</span>
+                </Button>
               )}
-            </CommandList>
-          </CommandPanel>
-          <CommandFooter>
-            <span>{t("session.palette_hint_navigate")}</span>
-            <span>{t("session.palette_hint_run")}</span>
-          </CommandFooter>
-        </Command>
+              <CommandInput
+                ref={searchInputRef}
+                data-command-palette-input
+                className="w-full"
+                placeholder={
+                  mode === "root"
+                    ? "Search actions and settings…"
+                    : mode === "split-sessions"
+                      ? "Search sessions and workspaces..."
+                    : mode === "accessible-items"
+                      ? "Search servers and artifacts..."
+                      : mode === "agents"
+                        ? t("session.palette_placeholder_agents")
+                        : mode === "groups"
+                          ? props.assignmentKind === "project" ? t("projects.find") : "Search groups..."
+                          : t("session.palette_placeholder_actions")
+                }
+                onKeyDown={handleBackspace}
+              />
+            </CommandHeader>
+            <CommandPanel>
+              <CommandEmpty>{mode === "root" ? "No matches. Try a different word, or type > for actions only." : mode === "accessible-items" ? "No accessible items found for this session." : mode === "groups" ? "No groups found for this workspace." : t("session.palette_no_matches")}</CommandEmpty>
+              <CommandList>
+                {mode === "root"
+                  ? (group: PaletteResultGroup) => (
+                      <CommandGroup
+                        key={group.value}
+                        items={group.items}
+                        data-command-palette-group={group.value}
+                      >
+                        <CommandGroupLabel>{group.label}</CommandGroupLabel>
+                        <CommandCollection>
+                          {renderPaletteItem}
+                        </CommandCollection>
+                      </CommandGroup>
+                    )
+                  : renderPaletteItem}
+              </CommandList>
+            </CommandPanel>
+            <CommandFooter>
+              <span>{t("session.palette_hint_navigate")}</span>
+              <span>{t("session.palette_hint_run")}</span>
+            </CommandFooter>
+          </Command>
+        )}
       </CommandDialogPopup>
     </CommandDialog>
+    </>
   );
 }

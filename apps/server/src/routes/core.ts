@@ -4,36 +4,37 @@ import type { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 import {
   type ConnectSnapshotOptions,
   getConnectSnapshot,
-  googleWorkspaceStatusConnectExtra,
   writeConnectState,
 } from "../connect-state.js";
 import type { CloudMcpLiveStatusObserver } from "../cloud-mcp-health.js";
-import { readOpenWorkConnectSkillCatalog, renderOpenWorkConnectSkillInstruction } from "../connect-skill-catalog.js";
+import { readOpenWorkConnectAgents, readOpenWorkConnectSkillContent, readOpenWorkConnectSkillContents, readOpenWorkConnectSkillIndex, readOpenWorkConnectSkillSource, renderOpenWorkConnectSkillInstruction } from "../connect-skill-catalog.js";
+import { cloudSkillFoldersRoot } from "../cloud-skill-folders-root.js";
+import { managedDesktopPolicy } from "../managed-desktop-policy.js";
+import { MCP_SERVER_SKILL_ID_PREFIX, readMcpServerSkillCatalog, readMcpServerSkillContent } from "../mcp-server-skill-catalog.js";
+import { ensureCloudSkillFolder } from "../cloud-skill-folders.js";
+import { readOpenWorkAutomationCatalog, renderOpenWorkAutomationInstruction } from "../connect-automation-catalog.js";
 import { EnvStoreReadError, InvalidEnvKeyError, isValidEnvKey, type EnvService } from "../env-file.js";
-import { syncManagedProviderAuth } from "../managed-provider-auth.js";
+import { syncManagedProviderAuth, type ManagedProviderAuthResult } from "../managed-provider-auth.js";
 import { ApiError } from "../errors.js";
-import {
-  createGoogleWorkspaceConnectFlowManager,
-  googleWorkspaceDisconnect,
-  googleWorkspaceRunScopeSmokeTest,
-  googleWorkspaceSetActiveAccount,
-  googleWorkspaceStatus,
-  googleWorkspaceTestConnection,
-} from "../extensions/google-workspace.js";
+import { readDiskSpace } from "../disk-space.js";
+import { runtimeStorageDir } from "../runtime-db.js";
 import { callExperimentalExtensionAction, listExperimentalExtensionActions } from "../extensions/index.js";
+import { takeApprovedDriveUpload } from "../extensions/approved-drive-upload.js";
+import { callDriveFileAction } from "../extensions/drive-files.js";
+import { takeFileSendApproved } from "../file-send-approval.js";
 import type { TokenService } from "../tokens.js";
-import {
-  TOY_UI_CSS,
-  TOY_UI_FAVICON_SVG,
-  TOY_UI_HTML,
-  TOY_UI_JS,
-  cssResponse,
-  htmlResponse,
-  jsResponse,
-  svgResponse,
-} from "../toy-ui.js";
 import type { Capabilities, ServerConfig, WorkspaceInfo } from "../types.js";
 import { addRoute, type Route } from "./registry.js";
+
+let installedOpencodeVersion: string | null = null;
+
+export function setInstalledOpencodeVersion(version: string | null): void {
+  installedOpencodeVersion = version;
+}
+
+export function readInstalledOpencodeVersion(): string | null {
+  return installedOpencodeVersion;
+}
 
 type JsonResponse = (data: unknown, status?: number) => Response;
 type ReadJsonBody = (request: Request) => Promise<Record<string, unknown>>;
@@ -42,12 +43,14 @@ type FetchRuntimeControl = (path: string, init?: { method?: string; body?: unkno
 type WorkspaceOpencodeClient = ReturnType<typeof createOpencodeClient>;
 
 interface RegisterCoreRoutesOptions {
+  nativeEngineForWorkspace?: ConnectSnapshotOptions["nativeEngineForWorkspace"];
   routes: Route[];
   config: ServerConfig;
   tokens: TokenService;
   env: EnvService;
   serverVersion: string;
   opencodeVersion: string;
+  isReady?: () => boolean;
   jsonResponse: JsonResponse;
   readJsonBody: ReadJsonBody;
   readOptionalJsonBody: ReadJsonBody;
@@ -60,9 +63,8 @@ interface RegisterCoreRoutesOptions {
   createWorkspaceOpencodeClient: (config: ServerConfig, workspace: WorkspaceInfo) => WorkspaceOpencodeClient;
   refreshRegistrationFromLiveStatus?: CloudMcpLiveStatusObserver;
   serializeWorkspace: (workspace: ServerConfig["workspaces"][number]) => unknown;
-  resolveToyUiEnabled: () => boolean;
   resolveDevLogPath: () => string | null;
-  createOpenAiRealtimeVoiceSession: (env: EnvService, input: unknown) => Promise<unknown>;
+  onManagedProviderAuthChanged?: (result: ManagedProviderAuthResult) => Promise<void>;
   managedProviderAuthLogger?: {
     warn: (message: string, attributes?: Record<string, unknown>) => void;
     error: (message: string, attributes?: Record<string, unknown>) => void;
@@ -122,36 +124,35 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
     createWorkspaceOpencodeClient,
     refreshRegistrationFromLiveStatus,
     serializeWorkspace,
-    resolveToyUiEnabled,
     resolveDevLogPath,
-    createOpenAiRealtimeVoiceSession,
+    onManagedProviderAuthChanged,
     managedProviderAuthLogger,
   } = options;
-  const googleWorkspaceConnectFlows = createGoogleWorkspaceConnectFlowManager(config);
   const envPendingChangesByRuntime = new Map<string, boolean>();
 
   const connectSnapshotBaseOptions = {
+    nativeEngineForWorkspace: options.nativeEngineForWorkspace,
     resolveOpencodeDirectory,
     createWorkspaceOpencodeClient,
     refreshRegistrationFromLiveStatus,
     serverMetadata: { serverVersion, expectedOpencodeVersion: opencodeVersion },
   };
 
-  const healthResponse = () => jsonResponse({
-    ok: true,
-    version: serverVersion,
-    opencodeVersion,
-    uptimeMs: Date.now() - config.startedAt,
-  });
+  const healthResponse = () => {
+    const ok = options.isReady?.() ?? true;
+    return jsonResponse({
+      ok,
+      version: serverVersion,
+      opencodeVersion,
+      opencodeInstalledVersion: installedOpencodeVersion,
+      uptimeMs: Date.now() - config.startedAt,
+    }, ok ? 200 : 503);
+  };
 
   addRoute(routes, "GET", "/health", "none", async () => healthResponse());
 
   addRoute(routes, "GET", "/w/:id/health", "none", async () => healthResponse());
 
-  // Dev log sink: append browser console + error events to a file that an
-  // operator (or an AI driver) can tail. Unauth on purpose because this is
-  // scoped to the dev host and needs to work before clients finish wiring
-  // tokens; it is also a no-op when OPENWORK_DEV_LOG_FILE is unset.
   addRoute(routes, "POST", "/dev/log", "none", async (ctx) => {
     const target = resolveDevLogPath();
     if (!target) {
@@ -184,50 +185,11 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
   });
 
   addRoute(routes, "GET", "/dev/log", "none", async () => {
-    // Probe response: always 200 so the client's capability probe doesn't
-    // log a noisy "Failed to load resource: 404" in the browser console
-    // when the sink is simply disabled. Clients should key on `ok` + `reason`
-    // in the body, not on HTTP status.
     const target = resolveDevLogPath();
     if (!target) {
       return jsonResponse({ ok: false, reason: "dev_log_disabled" });
     }
     return jsonResponse({ ok: true, path: target });
-  });
-
-  addRoute(routes, "GET", "/ui", "none", async () => {
-    if (!resolveToyUiEnabled()) {
-      throw new ApiError(404, "ui_disabled", "Toy UI is disabled");
-    }
-    return htmlResponse(TOY_UI_HTML);
-  });
-
-  addRoute(routes, "GET", "/w/:id/ui", "none", async () => {
-    if (!resolveToyUiEnabled()) {
-      throw new ApiError(404, "ui_disabled", "Toy UI is disabled");
-    }
-    return htmlResponse(TOY_UI_HTML);
-  });
-
-  addRoute(routes, "GET", "/ui/assets/toy.css", "none", async () => {
-    if (!resolveToyUiEnabled()) {
-      throw new ApiError(404, "ui_disabled", "Toy UI is disabled");
-    }
-    return cssResponse(TOY_UI_CSS);
-  });
-
-  addRoute(routes, "GET", "/ui/assets/toy.js", "none", async () => {
-    if (!resolveToyUiEnabled()) {
-      throw new ApiError(404, "ui_disabled", "Toy UI is disabled");
-    }
-    return jsResponse(TOY_UI_JS);
-  });
-
-  addRoute(routes, "GET", "/ui/assets/openwork-mark.svg", "none", async () => {
-    if (!resolveToyUiEnabled()) {
-      throw new ApiError(404, "ui_disabled", "Toy UI is disabled");
-    }
-    return svgResponse(TOY_UI_FAVICON_SVG);
   });
 
   addRoute(routes, "GET", "/w/:id/status", "client", async (ctx) => {
@@ -291,6 +253,10 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
     });
   });
 
+  addRoute(routes, "GET", "/disk-space", "client", async () => {
+    return jsonResponse(await readDiskSpace(runtimeStorageDir(config)));
+  });
+
   addRoute(routes, "GET", "/runtime/versions", "client", async () => {
     const snapshot = await fetchRuntimeControl("/runtime/versions");
     return jsonResponse(snapshot);
@@ -329,14 +295,79 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
     });
   });
 
-  addRoute(routes, "GET", "/experimental/connect/skills", "client", async (_ctx) => {
-    // Connect skills are server/account-scoped (openwork-cloud on the host), not per-workspace.
-    const skills = await readOpenWorkConnectSkillCatalog(config);
+  addRoute(routes, "GET", "/experimental/connect/agents", "client", async () => {
+    return jsonResponse(await readOpenWorkConnectAgents(config));
+  });
+
+  addRoute(routes, "GET", "/experimental/connect/skills", "client", async (ctx) => {
+    const force = ctx.url.searchParams.get("force") === "1";
+    const { skills, delivery } = await readOpenWorkConnectSkillIndex(config, undefined, { force });
     return jsonResponse({
       ok: true,
       schemaVersion: 1,
       skills,
+      ...(delivery ? { delivery } : {}),
       instruction: renderOpenWorkConnectSkillInstruction(skills),
+    });
+  });
+
+  addRoute(routes, "POST", "/experimental/connect/skills/read", "client", async (ctx) => {
+    const body = await readJsonBody(ctx.request);
+    const validUrl = (url: unknown): url is string => typeof url === "string" && url.startsWith("skill://") && url.length <= 2_048;
+    if (Array.isArray(body.urls)) {
+      if (body.urls.length === 0 || body.urls.length > 150 || !body.urls.every(validUrl)) {
+        return jsonResponse({ ok: false, reason: "invalid_url" }, 400);
+      }
+      const contents = await readOpenWorkConnectSkillContents(config, body.urls, { use: body.use === true });
+      return jsonResponse({ ok: true, contents: Object.fromEntries(contents) });
+    }
+    if (!validUrl(body.url)) {
+      return jsonResponse({ ok: false, reason: "invalid_url" }, 400);
+    }
+    const content = await readOpenWorkConnectSkillContent(config, body.url);
+    if (content === null) return jsonResponse({ ok: false, reason: "unavailable" }, 404);
+    return jsonResponse({ ok: true, content });
+  });
+
+  addRoute(routes, "POST", "/experimental/connect/skills/folder", "client", async (ctx) => {
+    const body = await readJsonBody(ctx.request);
+    if (typeof body.url !== "string" || !body.url.startsWith("skill://") || !body.url.endsWith("/SKILL.md") || body.url.length > 2_048) {
+      return jsonResponse({ ok: false, reason: "invalid_url" }, 400);
+    }
+    const url = body.url;
+    const skill = (await readOpenWorkConnectSkillIndex(config)).skills.find((entry) => entry.url === url);
+    if (!skill?.digest || skill.setup || !skill.files?.length) return jsonResponse({ ok: false, reason: "unavailable" }, 404);
+    const path = await ensureCloudSkillFolder({
+      root: cloudSkillFoldersRoot(config),
+      spec: { name: skill.name, digest: skill.digest, files: skill.files },
+      read: () => readOpenWorkConnectSkillSource(config, url),
+    }).catch(() => null);
+    if (!path) return jsonResponse({ ok: false, reason: "unavailable" }, 404);
+    return jsonResponse({ ok: true, path });
+  });
+
+  const hostExecutionAllowed = () => managedDesktopPolicy(config).assertHostExecution().then(() => true, () => false);
+
+  addRoute(routes, "GET", "/experimental/mcp-skills", "client", async (_ctx) => {
+    return jsonResponse({ ok: true, ...(await readMcpServerSkillCatalog(config, { hostAllowed: hostExecutionAllowed })) });
+  });
+
+  addRoute(routes, "POST", "/experimental/mcp-skills/read", "client", async (ctx) => {
+    const body = await readJsonBody(ctx.request);
+    if (typeof body.id !== "string" || !body.id.startsWith(MCP_SERVER_SKILL_ID_PREFIX) || body.id.length > 256) {
+      return jsonResponse({ ok: false, reason: "invalid_id" }, 400);
+    }
+    const content = await readMcpServerSkillContent(config, body.id, { hostAllowed: hostExecutionAllowed });
+    return jsonResponse(content === null ? { ok: false, reason: "unavailable" } : { ok: true, content });
+  });
+
+  addRoute(routes, "GET", "/experimental/connect/automations", "client", async (_ctx) => {
+    const index = await readOpenWorkAutomationCatalog(config);
+    return jsonResponse({
+      ok: true,
+      schemaVersion: 1,
+      index,
+      instruction: renderOpenWorkAutomationInstruction(index),
     });
   });
 
@@ -352,11 +383,10 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
 
   addRoute(routes, "GET", "/experimental/extensions/actions", "client", async (ctx) => {
     const extensionId = ctx.url.searchParams.get("extensionId") ?? "";
-    const connectSnapshot = await getConnectSnapshot(config, { ...connectSnapshotBaseOptions, ...connectSnapshotOptionsFromQuery(ctx.url) });
     return jsonResponse({
       ok: true,
       schemaVersion: 1,
-      actions: listExperimentalExtensionActions(extensionId, connectSnapshot),
+      actions: listExperimentalExtensionActions(extensionId),
     });
   });
 
@@ -364,48 +394,26 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
     if (ctx.actor?.scope === "viewer") {
       throw new ApiError(403, "forbidden", "Viewer tokens cannot call extension actions");
     }
+    const approvedDriveFile = takeApprovedDriveUpload(ctx.request);
+    if (approvedDriveFile) ensureWritable(config);
+    const approvedInChat = takeFileSendApproved(ctx.request);
     const body = await readJsonBody(ctx.request);
-    return jsonResponse(await callExperimentalExtensionAction(config, env, body, await getConnectSnapshot(config, { ...connectSnapshotBaseOptions, ...connectSnapshotOptionsFromBody(body) })));
+    return jsonResponse(await callExperimentalExtensionAction(config, env, body, await getConnectSnapshot(config, { ...connectSnapshotBaseOptions, ...connectSnapshotOptionsFromBody(body) }), ctx.request.signal, approvedDriveFile, approvedInChat));
   });
 
-  addRoute(routes, "GET", "/experimental/google-workspace/status", "client", async (ctx) => {
-    const connectSnapshot = await getConnectSnapshot(config, { ...connectSnapshotBaseOptions, ...connectSnapshotOptionsFromQuery(ctx.url) });
-    return jsonResponse(await googleWorkspaceStatus(config, googleWorkspaceStatusConnectExtra(connectSnapshot)));
-  });
-
-  addRoute(routes, "POST", "/experimental/google-workspace/connect/start", "client", async (ctx) => {
-    if (ctx.actor?.scope === "viewer") throw new ApiError(403, "forbidden", "Viewer tokens cannot connect Google Workspace");
-    const body = await readOptionalJsonBody(ctx.request);
-    const featuresValue = body.features;
-    const features = Array.isArray(featuresValue) ? featuresValue.filter((item): item is string => typeof item === "string") : [];
-    return jsonResponse(await googleWorkspaceConnectFlows.start({ gmailRead: body.gmailRead === true, features }), 201);
-  });
-
-  addRoute(routes, "GET", "/experimental/google-workspace/connect/status/:flowId", "client", async (ctx) => {
-    return jsonResponse(await googleWorkspaceConnectFlows.status(ctx.params.flowId));
-  });
-
-  addRoute(routes, "POST", "/experimental/google-workspace/disconnect", "client", async (ctx) => {
-    if (ctx.actor?.scope === "viewer") throw new ApiError(403, "forbidden", "Viewer tokens cannot disconnect Google Workspace");
-    const body = await readOptionalJsonBody(ctx.request);
-    const accountId = typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : null;
-    return jsonResponse(await googleWorkspaceDisconnect(config, accountId));
-  });
-
-  addRoute(routes, "POST", "/experimental/google-workspace/active-account", "client", async (ctx) => {
-    if (ctx.actor?.scope === "viewer") throw new ApiError(403, "forbidden", "Viewer tokens cannot update Google Workspace settings");
+  addRoute(routes, "POST", "/experimental/drive-files/call", "client", async (ctx) => {
+    if (ctx.actor?.scope === "viewer") {
+      throw new ApiError(403, "forbidden", "Viewer tokens cannot call Drive file actions");
+    }
     const body = await readJsonBody(ctx.request);
-    const accountId = typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : "";
-    if (!accountId) throw new ApiError(400, "invalid_payload", "accountId is required");
-    return jsonResponse(await googleWorkspaceSetActiveAccount(config, accountId));
-  });
-
-  addRoute(routes, "POST", "/experimental/google-workspace/test", "client", async () => {
-    return jsonResponse(await googleWorkspaceTestConnection(config));
-  });
-
-  addRoute(routes, "POST", "/experimental/google-workspace/smoke-test", "client", async () => {
-    return jsonResponse(await googleWorkspaceRunScopeSmokeTest(config));
+    const action = typeof body.action === "string" ? body.action : "";
+    const args = isRecord(body.args) ? body.args : {};
+    const context = isRecord(body.context) ? body.context : {};
+    if (action === "drive_push_file" || action === "drive_pull_file") ensureWritable(config);
+    const approvedInChat = takeFileSendApproved(ctx.request) && action === "drive_push_file";
+    const result = await callDriveFileAction(config, action, args, context, { signal: ctx.request.signal, ...(approvedInChat ? { approvedInChat } : {}) });
+    if (!result) throw new ApiError(404, "extension_action_not_found", "Drive file action not found");
+    return jsonResponse(result);
   });
 
   addRoute(routes, "GET", "/workspaces", "client", async () => {
@@ -452,11 +460,6 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
     throw error;
   }
 
-  // User-level env vars (see apps/app/pr/environment-variables.md). All routes
-  // require the desktop host token (not owner bearer tokens). List callers can
-  // request metadata-only results so renderer settings panes do not receive
-  // every raw secret value up front. Reload semantics are driven from the UI
-  // after a write; this surface is user-scoped, not workspace-scoped, so no audit.
   addRoute(routes, "GET", "/env", "host-token", async (ctx) => {
     const includeValues = parseOptionalBoolean(ctx.url.searchParams.get("includeValues"), "includeValues") ?? true;
     const items = await env.list().catch(rethrowEnvStoreReadError);
@@ -555,9 +558,10 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
       }
       throw error;
     }
-    // A stored credential is useless until the engine holds it: deliver it now
-    // rather than waiting for the next engine start.
-    await syncManagedProviderAuth({ config, env, logger: managedProviderAuthLogger }).catch(() => undefined);
+    const authResult = await syncManagedProviderAuth({ config, env, logger: managedProviderAuthLogger }).catch(() => undefined);
+    if (authResult && (authResult.delivered.length > 0 || authResult.removed.length > 0)) {
+      await onManagedProviderAuthChanged?.(authResult).catch(() => undefined);
+    }
     return jsonResponse({ ok: true, count: entries.length });
   });
 
@@ -574,8 +578,4 @@ export function registerCoreRoutes(options: RegisterCoreRoutesOptions): void {
     return jsonResponse({ ok: true });
   });
 
-  addRoute(routes, "POST", "/voice/realtime/session", "host", async (ctx) => {
-    const body = await readJsonBody(ctx.request);
-    return jsonResponse(await createOpenAiRealtimeVoiceSession(env, body));
-  });
 }

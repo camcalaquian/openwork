@@ -1,6 +1,5 @@
 /** @jsxImportSource react */
-import { useEffect } from "react";
-import { Dithering } from "@paper-design/shaders-react";
+import { useEffect, type Ref } from "react";
 
 import { t } from "../../../i18n";
 import { useBootState } from "../../shell/boot-state";
@@ -12,9 +11,9 @@ import {
 import { Button } from "@/components/ui/button";
 import { ScrollArea, ScrollAreaViewport } from "@/components/ui/scroll-area";
 import { useShellConfig } from "../../shell/shell-config";
-import { OrganizationServerAffordance } from "../settings/cloud/organization-server-affordance";
 
 type WelcomePageProps = {
+  ref?: Ref<HTMLDivElement>;
   onGetStarted: () => void;
   getStartedLabel?: string;
   busy?: boolean;
@@ -25,13 +24,10 @@ type WelcomePageProps = {
   showManualFolder?: boolean;
   onTeamSignIn?: () => void;
   onJoinOrganization: () => void;
-  organizationServerBusy: boolean;
-  organizationServerError: string | null;
-  organizationServerUrl: string;
-  onOrganizationServerSave: (url: string) => Promise<boolean>;
 };
 
 export function WelcomePage({
+  ref,
   onGetStarted,
   getStartedLabel,
   busy,
@@ -42,46 +38,22 @@ export function WelcomePage({
   showManualFolder,
   onTeamSignIn,
   onJoinOrganization,
-  organizationServerBusy,
-  organizationServerError,
-  organizationServerUrl,
-  onOrganizationServerSave,
 }: WelcomePageProps) {
   const { config: shellConfig } = useShellConfig();
   const appName = shellConfig.appName;
   const { markRouteReady } = useBootState();
 
-  // The boot splash overlay stays mounted (and swallows clicks) until the
-  // first route marks itself ready. Welcome is a terminal route, so mark it
-  // immediately.
   useEffect(() => {
     markRouteReady();
   }, [markRouteReady]);
 
   return (
-    <Page className="min-h-screen">
+    <Page ref={ref} className="min-h-dvh">
       <PageTitlebarRegion />
 
       <ScrollArea className="relative z-10">
         <ScrollAreaViewport>
-          <div className="relative flex min-h-screen items-center justify-center px-6 py-16">
-            {/* Paper first-load spec: subtle black pixel-dither mosaic over a
-                near-white ground. `dark:invert` flips the pixels to white so
-                the texture survives dark mode. */}
-            <div className="pointer-events-none absolute inset-0 overflow-hidden opacity-[0.1] dark:invert">
-              <Dithering
-                className="size-full"
-                speed={0.01}
-                shape="warp"
-                type="2x2"
-                size={20.3}
-                scale={1.19}
-                frame={264559.21}
-                colorBack="#00000000"
-                colorFront="#000000"
-              />
-            </div>
-
+          <div className="relative flex min-h-dvh items-center justify-center px-6 py-16">
             <div className="relative z-10 w-full max-w-[720px] rounded-3xl border border-border bg-background px-8 pb-12 pt-10 sm:px-16 sm:pb-16 sm:pt-14">
               <div className="flex items-center gap-2.5">
                 <img
@@ -149,13 +121,6 @@ export function WelcomePage({
                     </span>
                   </button>
                 </div>
-
-                <OrganizationServerAffordance
-                  busy={organizationServerBusy}
-                  error={organizationServerError}
-                  onSave={onOrganizationServerSave}
-                  url={organizationServerUrl}
-                />
 
                 {error ? (
                   <p className="text-center text-xs text-destructive">{error}</p>

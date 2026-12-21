@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto"
-import { and, asc, desc, eq, inArray, isNull } from "@openwork-ee/den-db/drizzle"
+import { and, desc, eq, inArray } from "@openwork-ee/den-db/drizzle"
 import {
-  AuditEventTable,
-  AuthUserTable,
+  CloudRuntimeInstanceTable,
   DaytonaSandboxTable,
   MemberTable,
   WorkerBundleTable,
@@ -11,34 +10,36 @@ import {
   WorkerTokenTable,
 } from "@openwork-ee/den-db/schema"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
+import type { ComputerSize } from "@openwork/types/den/computer-sizes"
 import { z } from "zod"
-import { requireCloudWorkerAccess } from "../../billing/polar.js"
 import { db } from "../../db.js"
 import { env } from "../../env.js"
+import { keysetCursorQuerySchema } from "../../list-pagination.js"
 import type { UserOrganizationsContext } from "../../middleware/index.js"
 import { denTypeIdSchema } from "../../openapi.js"
 import { appLogger } from "../../observability/logger.js"
 import type { AuthContextVariables } from "../../session.js"
 import { materializeCloudWorkerProviders } from "../../llm/cloud-provider-materialization.js"
-import { deprovisionWorker, provisionWorker } from "../../workers/provisioner.js"
-import { customDomainForWorker } from "../../workers/vanity-domain.js"
+import { cloudComputerPlacement, logCloudComputerPlacement } from "../../sandbox-link/cloud-computers.js"
+import { deprovisionWorker, type provisionWorker } from "../../workers/provisioner.js"
+import { withProvisionDeadline } from "../../workers/provision-deadline.js"
+import { touchProvisioningWorker, withProvisioningHeartbeat } from "../../workers/provisioning-heartbeat.js"
+import {
+  cloudStartupFailureUpdate,
+  createCloudStartupFailure,
+  type CloudStartupFailure,
+} from "../../workers/cloud-failure.js"
+import { cloudComputerSizeMachine, endpointKindForProvider, isCloudRuntimeProviderId } from "../../workers/cloud-runtime.js"
+import {
+  getOpenWorkWebRuntimeAccess,
+  requireOpenWorkWebRuntimeAccess,
+  type OpenWorkWebRuntimeAccessResolver,
+} from "../../openwork-web-runtime-access.js"
 
 const logger = appLogger.child({ component: "worker_routes" })
 
-export const createWorkerSchema = z.object({
-  name: z.string().min(1),
-  description: z.string().optional(),
-  destination: z.enum(["local", "cloud"]),
-  workspacePath: z.string().optional(),
-  sandboxBackend: z.string().optional(),
-  imageVersion: z.string().optional(),
-})
-
-export const updateWorkerSchema = z.object({
-  name: z.string().trim().min(1).max(255),
-})
-
 export const listWorkersQuerySchema = z.object({
+  cursor: keysetCursorQuerySchema.optional(),
   limit: z.coerce.number().int().min(1).max(50).default(20),
 })
 
@@ -60,7 +61,6 @@ type WorkerInstanceRow = typeof WorkerInstanceTable.$inferSelect
 type WorkerStatus = WorkerRow["status"]
 export type WorkerId = WorkerRow["id"]
 type OrgId = typeof MemberTable.$inferSelect.organizationId
-type UserId = typeof AuthUserTable.$inferSelect.id
 type ProvisionWorker = typeof provisionWorker
 type ProvisionedWorker = Awaited<ReturnType<ProvisionWorker>>
 type CloudProvisioningStore = {
@@ -68,15 +68,20 @@ type CloudProvisioningStore = {
     workerId: WorkerId
     status: WorkerStatus
     imageVersion?: string | null
+    failure?: CloudStartupFailure | null
     onlyWhenStatus?: WorkerStatus
     onlyWhenStatusIn?: WorkerStatus[]
   }) => Promise<void>
   insertWorkerInstance: (input: { workerId: WorkerId; provisioned: ProvisionedWorker }) => Promise<void>
+  touchProvisioningWorker: (workerId: WorkerId) => Promise<void>
 }
 type ContinueCloudProvisioningOptions = {
+  getOpenWorkWebAccess?: OpenWorkWebRuntimeAccessResolver
   provisionWorker?: ProvisionWorker
   store?: CloudProvisioningStore
   materializeProviders?: typeof materializeCloudWorkerProviders
+  deadlineMs?: number
+  heartbeatIntervalMs?: number
 }
 
 export const token = () => randomBytes(32).toString("hex")
@@ -91,9 +96,11 @@ const databaseCloudProvisioningStore: CloudProvisioningStore = {
         ? eq(WorkerTable.status, input.onlyWhenStatus)
         : undefined
 
-    const update = input.imageVersion === undefined
-      ? { status: input.status }
-      : { status: input.status, image_version: input.imageVersion }
+    const update = {
+      status: input.status,
+      ...(input.imageVersion === undefined ? {} : { image_version: input.imageVersion }),
+      ...(input.failure === undefined ? {} : cloudStartupFailureUpdate(input.failure)),
+    }
 
     await db
       .update(WorkerTable)
@@ -108,101 +115,22 @@ const databaseCloudProvisioningStore: CloudProvisioningStore = {
       worker_id: input.workerId,
       provider: input.provisioned.provider,
       region: input.provisioned.region,
-      url: input.provisioned.url,
+      url: persistedWorkerInstanceUrl(input.provisioned),
       status: input.provisioned.status,
     })
   },
+  touchProvisioningWorker,
+}
+
+export function persistedWorkerInstanceUrl(provisioned: Pick<ProvisionedWorker, "provider" | "url">) {
+  const lifecycleBaseUrl = env.apiPublicUrl ?? env.betterAuthUrl
+  return isCloudRuntimeProviderId(provisioned.provider)
+    ? `${lifecycleBaseUrl.replace(/\/+$/, "")}/v1/cloud/instance`
+    : provisioned.url
 }
 
 export function parseWorkerIdParam(value: string): WorkerId {
   return normalizeDenTypeId("worker", value)
-}
-
-export function parseUserId(value: string): UserId {
-  return normalizeDenTypeId("user", value)
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null
-}
-
-function normalizeUrl(value: string): string {
-  return value.trim().replace(/\/+$/, "")
-}
-
-function parseWorkspaceSelection(payload: unknown): { workspaceId: string; openworkUrl: string } | null {
-  if (!isRecord(payload) || !Array.isArray(payload.items)) {
-    return null
-  }
-
-  const activeId = typeof payload.activeId === "string" ? payload.activeId : null
-  let workspaceId = activeId
-
-  if (!workspaceId) {
-    for (const item of payload.items) {
-      if (isRecord(item) && typeof item.id === "string" && item.id.trim()) {
-        workspaceId = item.id
-        break
-      }
-    }
-  }
-
-  const baseUrl = typeof payload.baseUrl === "string" ? normalizeUrl(payload.baseUrl) : ""
-  if (!workspaceId || !baseUrl) {
-    return null
-  }
-
-  return {
-    workspaceId,
-    openworkUrl: `${baseUrl}/w/${encodeURIComponent(workspaceId)}`,
-  }
-}
-
-async function resolveConnectUrlFromWorker(instanceUrl: string, clientToken: string) {
-  const baseUrl = normalizeUrl(instanceUrl)
-  if (!baseUrl || !clientToken.trim()) {
-    return null
-  }
-
-  try {
-    const response = await fetch(`${baseUrl}/workspaces`, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${clientToken.trim()}`,
-      },
-    })
-
-    if (!response.ok) {
-      return null
-    }
-
-    const payload = (await response.json()) as unknown
-    const selected = parseWorkspaceSelection({
-      ...(isRecord(payload) ? payload : {}),
-      baseUrl,
-    })
-    return selected
-  } catch {
-    return null
-  }
-}
-
-function getConnectUrlCandidates(workerId: WorkerId, instanceUrl: string | null) {
-  const candidates: string[] = []
-  const vanityHostname = customDomainForWorker(workerId, env.render.workerPublicDomainSuffix)
-  if (vanityHostname) {
-    candidates.push(`https://${vanityHostname}`)
-  }
-
-  if (instanceUrl) {
-    const normalized = normalizeUrl(instanceUrl)
-    if (normalized && !candidates.includes(normalized)) {
-      candidates.push(normalized)
-    }
-  }
-
-  return candidates
 }
 
 export function readBearerToken(value: string | undefined) {
@@ -235,99 +163,6 @@ export function newerDate(current: Date | null | undefined, candidate: Date | nu
   return candidate.getTime() > current.getTime() ? candidate : current
 }
 
-async function resolveConnectUrlFromCandidates(workerId: WorkerId, instanceUrl: string | null, clientToken: string) {
-  const candidates = getConnectUrlCandidates(workerId, instanceUrl)
-  for (const candidate of candidates) {
-    const resolved = await resolveConnectUrlFromWorker(candidate, clientToken)
-    if (resolved) {
-      return resolved
-    }
-  }
-  return null
-}
-
-async function getWorkerRuntimeAccess(workerId: WorkerId) {
-  const instance = await getLatestWorkerInstance(workerId)
-  const tokenRows = await db
-    .select()
-    .from(WorkerTokenTable)
-    .where(and(eq(WorkerTokenTable.worker_id, workerId), isNull(WorkerTokenTable.revoked_at)))
-    .orderBy(asc(WorkerTokenTable.created_at))
-
-  const hostToken = tokenRows.find((entry) => entry.scope === "host")?.token ?? null
-  if (!instance?.url || !hostToken) {
-    return null
-  }
-
-  return {
-    instance,
-    hostToken,
-    candidates: getConnectUrlCandidates(workerId, instance.url),
-  }
-}
-
-export async function fetchWorkerRuntimeJson(input: {
-  workerId: WorkerId
-  path: string
-  method?: "GET" | "POST"
-  body?: unknown
-}) {
-  const access = await getWorkerRuntimeAccess(input.workerId)
-  if (!access) {
-    return {
-      ok: false as const,
-      status: 409,
-      payload: {
-        error: "worker_runtime_unavailable",
-        message: "Worker runtime access is not ready yet. Wait for provisioning to finish and try again.",
-      },
-    }
-  }
-
-  let lastPayload: unknown = null
-  let lastStatus = 502
-
-  for (const candidate of access.candidates) {
-    try {
-      const response = await fetch(`${normalizeUrl(candidate)}${input.path}`, {
-        method: input.method ?? "GET",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-OpenWork-Host-Token": access.hostToken,
-        },
-        body: input.body === undefined ? undefined : JSON.stringify(input.body),
-      })
-
-      const text = await response.text()
-      lastStatus = response.status
-      try {
-        lastPayload = text ? JSON.parse(text) : null
-      } catch {
-        lastPayload = text ? { message: text } : null
-      }
-
-      if (response.ok) {
-        return { ok: true as const, status: response.status, payload: lastPayload }
-      }
-    } catch (error) {
-      lastPayload = { message: error instanceof Error ? error.message : "worker_request_failed" }
-    }
-  }
-
-  return { ok: false as const, status: lastStatus, payload: lastPayload }
-}
-
-export async function countUserCloudWorkers(userId: UserId) {
-  const rows = await db
-    .select({ id: WorkerTable.id })
-    .from(WorkerTable)
-    .where(and(eq(WorkerTable.created_by_user_id, userId), eq(WorkerTable.destination, "cloud")))
-    .limit(2)
-
-  return rows.length
-}
-
 export async function getLatestWorkerInstance(workerId: WorkerId) {
   const rows = await db
     .select()
@@ -347,11 +182,20 @@ export function toInstanceResponse(instance: WorkerInstanceRow | null) {
   return {
     provider: instance.provider,
     region: instance.region,
-    url: instance.url,
+    url: isCloudRuntimeProviderId(instance.provider) ? null : instance.url,
+    endpointKind: endpointKindForProvider(instance.provider),
     status: instance.status,
     createdAt: instance.created_at,
     updatedAt: instance.updated_at,
   }
+}
+
+export function canControlWorker(worker: Pick<WorkerRow, "destination" | "created_by_user_id">, userId: string | undefined) {
+  return worker.destination === "local" || Boolean(userId && worker.created_by_user_id === userId)
+}
+
+export function workerControlForbiddenPayload() {
+  return { error: "forbidden", message: "Only the worker owner can access or control this cloud worker." }
 }
 
 export function toWorkerResponse(row: WorkerRow, userId: string) {
@@ -381,50 +225,84 @@ async function runCloudProvisioning(input: {
   hostToken: string
   clientToken: string
   activityToken: string
+  size?: ComputerSize | null
 }, options: ContinueCloudProvisioningOptions) {
-  const provision = options.provisionWorker ?? provisionWorker
   const store = options.store ?? databaseCloudProvisioningStore
   const materializeProviders = options.materializeProviders ?? materializeCloudWorkerProviders
+  const deadlineMs = options.deadlineMs ?? env.cloudProvisionDeadlineMs
 
   try {
-    const provisioned = await provision({
+    if (!input.orgId) throw new Error("cloud_worker_organization_required")
+    await requireOpenWorkWebRuntimeAccess(
+      input.orgId,
+      options.getOpenWorkWebAccess ?? getOpenWorkWebRuntimeAccess,
+    )
+    const machine = cloudComputerSizeMachine(input.size)
+    const { provision, decision } = await cloudComputerPlacement(input.orgId, options.provisionWorker)
+    logCloudComputerPlacement(logger, input.workerId, decision)
+    await withProvisioningHeartbeat({
       workerId: input.workerId,
-      name: input.name,
-      hostToken: input.hostToken,
-      clientToken: input.clientToken,
-      activityToken: input.activityToken,
-    })
+      touch: store.touchProvisioningWorker,
+      intervalMs: options.heartbeatIntervalMs,
+      run: async () => {
+        const provisioned = await withProvisionDeadline({
+          promise: provision({
+            workerId: input.workerId,
+            name: input.name,
+            hostToken: input.hostToken,
+            clientToken: input.clientToken,
+            activityToken: input.activityToken,
+            ...(machine ? { machine } : {}),
+          }),
+          deadlineMs,
+          label: `cloud provisioning for ${input.workerId}`,
+        })
 
-    if (provisioned.status === "healthy" && input.orgId) {
-      try {
-        await materializeProviders({
-          organizationId: input.orgId,
+        if (provisioned.status === "healthy" && input.orgId) {
+          try {
+            await materializeProviders({
+              organizationId: input.orgId,
+              workerId: input.workerId,
+              instanceUrl: provisioned.url,
+              hostToken: input.hostToken,
+              clientToken: input.clientToken,
+              force: true,
+            })
+          } catch (error) {
+            logger.warn("worker provisioning provider materialization warning", {
+              worker_id: input.workerId,
+              message: error instanceof Error ? error.message : "provider_materialization_failed",
+            })
+          }
+        }
+
+        await store.updateWorkerStatus({
           workerId: input.workerId,
-          instanceUrl: provisioned.url,
-          hostToken: input.hostToken,
-          clientToken: input.clientToken,
-          force: true,
+          status: provisioned.status,
+          imageVersion: provisioned.imageVersion,
+          failure: null,
+          onlyWhenStatusIn: provisioningSuccessWritableStatuses,
         })
-      } catch (error) {
-        logger.warn("worker provisioning provider materialization warning", {
-          worker_id: input.workerId,
-          message: error instanceof Error ? error.message : "provider_materialization_failed",
-        })
-      }
-    }
 
+        await store.insertWorkerInstance({ workerId: input.workerId, provisioned })
+      },
+    })
+  } catch (error) {
+    const failure = createCloudStartupFailure({ stage: "provisioning", error })
     await store.updateWorkerStatus({
       workerId: input.workerId,
-      status: provisioned.status,
-      imageVersion: provisioned.imageVersion,
-      onlyWhenStatusIn: provisioningSuccessWritableStatuses,
+      status: "failed",
+      failure,
+      onlyWhenStatus: "provisioning",
     })
 
-    await store.insertWorkerInstance({ workerId: input.workerId, provisioned })
-  } catch (error) {
-    await store.updateWorkerStatus({ workerId: input.workerId, status: "failed", onlyWhenStatus: "provisioning" })
-
-    logger.error("worker provisioning failed", { worker_id: input.workerId, error })
+    logger.error("worker provisioning failed", {
+      worker_id: input.workerId,
+      failure_code: failure.code,
+      failure_stage: failure.stage,
+      failure_reference: failure.reference,
+      error,
+    })
   }
 }
 
@@ -435,14 +313,13 @@ export async function continueCloudProvisioning(input: {
   hostToken: string
   clientToken: string
   activityToken: string
+  size?: ComputerSize | null
 }, options: ContinueCloudProvisioningOptions = {}) {
   const existing = cloudProvisioningInFlight.get(input.workerId)
   if (existing) {
     return existing
   }
 
-  // Conditional updates are the multi-replica safety; this in-process map is
-  // single-replica efficiency shared by routes, reconcilers, and self-heals.
   const promise = runCloudProvisioning(input, options)
     .finally(() => {
       if (cloudProvisioningInFlight.get(input.workerId) === promise) {
@@ -452,49 +329,6 @@ export async function continueCloudProvisioning(input: {
   cloudProvisioningInFlight.set(input.workerId, promise)
 
   return promise
-}
-
-export async function requireCloudAccessOrPayment(input: {
-  userId: UserId
-  email: string
-  name: string
-}) {
-  return requireCloudWorkerAccess(input)
-}
-
-export async function getWorkerTokensAndConnect(worker: WorkerRow) {
-  const tokenRows = await db
-    .select()
-    .from(WorkerTokenTable)
-    .where(and(eq(WorkerTokenTable.worker_id, worker.id), isNull(WorkerTokenTable.revoked_at)))
-    .orderBy(asc(WorkerTokenTable.created_at))
-
-  const hostToken = tokenRows.find((entry) => entry.scope === "host")?.token ?? null
-  const clientToken = tokenRows.find((entry) => entry.scope === "client")?.token ?? null
-
-  if (!hostToken || !clientToken) {
-    return {
-      error: {
-        status: 409,
-        body: {
-          error: "worker_tokens_unavailable",
-          message: "Worker tokens are missing for this worker. Launch a new worker and try again.",
-        },
-      },
-    }
-  }
-
-  const instance = await getLatestWorkerInstance(worker.id)
-  const connect = await resolveConnectUrlFromCandidates(worker.id, instance?.url ?? null, clientToken)
-
-  return {
-    tokens: {
-      owner: hostToken,
-      host: hostToken,
-      client: clientToken,
-    },
-    connect: connect ?? (instance?.url ? { openworkUrl: instance.url, workspaceId: null } : null),
-  }
 }
 
 export async function deleteWorkerCascade(worker: WorkerRow) {
@@ -513,10 +347,10 @@ export async function deleteWorkerCascade(worker: WorkerRow) {
 
   await db.transaction(async (tx) => {
     await tx.delete(WorkerTokenTable).where(eq(WorkerTokenTable.worker_id, worker.id))
+    await tx.delete(CloudRuntimeInstanceTable).where(eq(CloudRuntimeInstanceTable.worker_id, worker.id))
     await tx.delete(DaytonaSandboxTable).where(eq(DaytonaSandboxTable.worker_id, worker.id))
     await tx.delete(WorkerInstanceTable).where(eq(WorkerInstanceTable.worker_id, worker.id))
     await tx.delete(WorkerBundleTable).where(eq(WorkerBundleTable.worker_id, worker.id))
-    await tx.delete(AuditEventTable).where(eq(AuditEventTable.worker_id, worker.id))
     await tx.delete(WorkerTable).where(eq(WorkerTable.id, worker.id))
   })
 }

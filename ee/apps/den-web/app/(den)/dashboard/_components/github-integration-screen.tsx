@@ -1,5 +1,6 @@
 "use client";
 
+import { openDashboardUrl } from "../../_lib/dashboard-host";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -17,18 +18,20 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  TriangleAlert,
 } from "lucide-react";
 import { StaticSeededGradient } from "@openwork/ui/react";
 import {
   getGithubIntegrationAccountRoute,
   getGithubIntegrationRoute,
   getGithubIntegrationSetupRoute,
-  getIntegrationsRoute,
+  getPluginSourcesRoute,
 } from "../../_lib/den-org";
 import { buttonVariants, DenButton } from "../../_components/ui/button";
 import { DashboardPageTemplate } from "../../_components/ui/dashboard-page-template";
 import { DenInput } from "../../_components/ui/input";
 import {
+  type GithubSkippedSkill,
   type IntegrationRepo,
   useApplyGithubDiscovery,
   useConnectorInstanceConfiguration,
@@ -39,8 +42,11 @@ import {
   useIntegrations,
   useRemoveConnectorInstance,
   useSetConnectorInstanceAutoImport,
+  useSyncConnectorInstanceNow,
 } from "./integration-data";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
+import { ItemSection } from "./item-list";
+import { githubDiscoveryResult } from "./github-discovery-result";
 
 function parseInstallationId(value: string | null) {
   if (!value) return null;
@@ -63,7 +69,7 @@ export function GithubIntegrationScreen() {
       <GithubConnectorInstanceRouter
         connectorInstanceId={connectorInstanceId}
         mode={mode}
-        onBack={() => router.push(getIntegrationsRoute(orgSlug))}
+        onBack={() => router.push(getPluginSourcesRoute(orgSlug))}
       />
     );
   }
@@ -79,10 +85,8 @@ export function GithubIntegrationScreen() {
   return (
     <DashboardPageTemplate
       icon={Github}
-      badgeLabel="GitHub"
       title="Connect GitHub"
       description="Choose a connected account from the Integrations page to continue."
-      colors={["#E2E8F0", "#0F172A", "#111827", "#94A3B8"]}
     >
       <StatePanel
         title="Nothing to do here"
@@ -109,16 +113,14 @@ function GithubInstallCompletionRedirect({ installationId, state }: { installati
     }
 
     const nextUrl = getGithubIntegrationAccountRoute(orgSlug, completionQuery.data.connectorAccount.id);
-    window.location.replace(nextUrl);
+    openDashboardUrl(nextUrl, true);
   }, [completionQuery.data, orgSlug, queryClient]);
 
   return (
     <DashboardPageTemplate
       icon={Github}
-      badgeLabel="GitHub"
       title="Finishing GitHub connection"
       description="OpenWork is finalizing the GitHub App installation for this organization."
-      colors={["#E2E8F0", "#0F172A", "#111827", "#94A3B8"]}
     >
       {completionQuery.error ? (
         <StatePanel
@@ -191,12 +193,10 @@ function ConfigurationLoadingState() {
   return (
     <DashboardPageTemplate
       icon={Puzzle}
-      badgeLabel="Repository"
       title="Loading…"
       description="OpenWork is loading this repository's connector configuration."
-      colors={["#DBEAFE", "#0F172A", "#1D4ED8", "#BFDBFE"]}
     >
-      <div className="rounded-[28px] border border-gray-200 bg-white px-6 py-10 text-center shadow-sm">
+      <div className="rounded-[28px] border border-gray-200 bg-white px-6 py-10 text-center shadow-xs">
         <LoaderCircle className="mx-auto h-6 w-6 animate-spin text-gray-400" />
         <p className="mt-3 text-[14px] text-gray-500">Loading connector configuration…</p>
       </div>
@@ -231,6 +231,7 @@ function GithubConnectorInstanceManagePhase({
   const { orgSlug } = useOrgDashboard();
   const removeMutation = useRemoveConnectorInstance();
   const autoImportMutation = useSetConnectorInstanceAutoImport();
+  const syncNowMutation = useSyncConnectorInstanceNow();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [autoImportChecked, setAutoImportChecked] = useState(configuration.autoImportNewPlugins);
 
@@ -264,13 +265,16 @@ function GithubConnectorInstanceManagePhase({
     }
   }
 
+  async function handleSyncNow() {
+    syncNowMutation.reset();
+    await syncNowMutation.mutateAsync(configuration.connectorInstanceId);
+  }
+
   return (
     <DashboardPageTemplate
       icon={Puzzle}
-      badgeLabel="Repository"
       title={repoName}
       description="Manage which plugins OpenWork imports from this repository."
-      colors={["#DBEAFE", "#0F172A", "#1D4ED8", "#BFDBFE"]}
     >
       <div className="mb-6 flex items-center justify-between gap-3">
         <button
@@ -281,10 +285,32 @@ function GithubConnectorInstanceManagePhase({
           <ArrowLeft className="h-4 w-4" />
           Back
         </button>
-        <DenButton variant="secondary" size="sm" icon={RefreshCw} onClick={handleRediscover}>
-          Re-run discovery
-        </DenButton>
+        <div className="flex items-center gap-2">
+          <DenButton
+            variant="secondary"
+            size="sm"
+            icon={RefreshCw}
+            disabled={syncNowMutation.isPending}
+            loading={syncNowMutation.isPending}
+            onClick={() => void handleSyncNow()}
+          >
+            Sync now
+          </DenButton>
+          <DenButton variant="secondary" size="sm" icon={RefreshCw} onClick={handleRediscover}>
+            Re-run discovery
+          </DenButton>
+        </div>
       </div>
+
+      {syncNowMutation.isSuccess ? (
+        <div className="mb-4 rounded-2xl border border-emerald-100 bg-emerald-50 px-4 py-3 text-[12.5px] text-emerald-800">
+          Sync queued for {syncNowMutation.data} target{syncNowMutation.data === 1 ? "" : "s"}.
+        </div>
+      ) : syncNowMutation.error ? (
+        <div className="mb-4 rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-[12.5px] text-red-700">
+          {syncNowMutation.error instanceof Error ? syncNowMutation.error.message : "Failed to sync this repository."}
+        </div>
+      ) : null}
 
       <div className="space-y-8">
         <section>
@@ -495,7 +521,7 @@ function Toggle({
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-6 w-[42px] shrink-0 items-center rounded-full transition-colors ${
         checked ? "bg-[#0f172a]" : "bg-gray-200"
-      } ${busy ? "opacity-60" : ""} focus:outline-none focus:ring-2 focus:ring-[#0f172a]/20 focus:ring-offset-2`}
+      } ${busy ? "opacity-60" : ""} focus:outline-hidden focus:ring-2 focus:ring-[#0f172a]/20 focus:ring-offset-2`}
     >
       <span
         className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-[0_2px_6px_-1px_rgba(15,23,42,0.3)] transition-transform ${
@@ -563,7 +589,7 @@ function RemoveRepositoryConfirmDialog({
               </li>
               <li className="flex gap-2">
                 <span className="text-gray-400">•</span>
-                <span>Any marketplace that was created solely from this repository and is now empty</span>
+                <span>Any collection that was created solely from this repository and is now empty</span>
               </li>
             </ul>
             <p className="mt-3 text-[12px] leading-5 text-gray-500">
@@ -641,7 +667,7 @@ function GithubConnectedAccountSelectionPhase({ connectorAccountId }: { connecto
       repositoryFullName: selectedRepo.fullName,
       repositoryId,
     });
-    window.location.assign(getGithubIntegrationSetupRoute(orgSlug, result.connectorInstanceId));
+    openDashboardUrl(getGithubIntegrationSetupRoute(orgSlug, result.connectorInstanceId));
   }
 
   const accessLabel = connection?.account.repositorySelection === "selected"
@@ -653,16 +679,14 @@ function GithubConnectedAccountSelectionPhase({ connectorAccountId }: { connecto
   return (
     <DashboardPageTemplate
       icon={Github}
-      badgeLabel="GitHub"
       title="Add a repository"
       description={ownerLogin
         ? `Pick one of the repositories the @${ownerLogin} installation can already read.`
         : "Pick one of the repositories this GitHub installation can already read."}
-      colors={["#E2E8F0", "#0F172A", "#111827", "#94A3B8"]}
     >
       <div className="mb-6 flex items-center justify-between gap-3">
         <Link
-          href={getIntegrationsRoute(orgSlug)}
+          href={getPluginSourcesRoute(orgSlug)}
           className="inline-flex items-center gap-1.5 text-[13px] text-gray-400 transition hover:text-gray-700"
         >
           <ArrowLeft className="h-4 w-4" />
@@ -821,7 +845,10 @@ function GithubConnectedAccountSelectionPhase({ connectorAccountId }: { connecto
   );
 }
 
-function manifestLabel(kind: "marketplace" | "plugin" | null, marketplacePluginCount: number | null): string | null {
+function manifestLabel(kind: "agent-plugin" | "marketplace" | "plugin" | null, marketplacePluginCount: number | null): string | null {
+  if (kind === "agent-plugin") {
+    return "Agent Plugin Detected";
+  }
   if (kind === "marketplace") {
     if (marketplacePluginCount && marketplacePluginCount > 1) {
       return `Claude Marketplace · ${marketplacePluginCount} plugins`;
@@ -846,7 +873,7 @@ function RepositoryCard({
 }: {
   fullName: string;
   defaultBranch: string | null;
-  manifestKind: "marketplace" | "plugin" | null;
+  manifestKind: "agent-plugin" | "marketplace" | "plugin" | null;
   marketplacePluginCount: number | null;
   configuredInstanceId: string | null;
   configuredHref: string | null;
@@ -915,8 +942,8 @@ function RepositoryCard({
 
   const baseClass = `group block w-full overflow-hidden rounded-2xl border text-left transition ${
     selected
-      ? "border-[#0f172a] bg-white shadow-[0_8px_24px_-12px_rgba(15,23,42,0.2)]"
-      : "border-gray-100 bg-white hover:-translate-y-0.5 hover:border-gray-200 hover:shadow-[0_8px_24px_-12px_rgba(15,23,42,0.12)]"
+      ? "border-[var(--dls-border)] bg-[var(--dls-active)]"
+      : "border-gray-100 bg-white hover:border-gray-200 hover:bg-[var(--dls-hover)]"
   }`;
 
   if (isConfigured && configuredHref) {
@@ -950,8 +977,6 @@ function GithubDiscoveryPhase({ connectorInstanceId, onBack }: { connectorInstan
         .filter((plugin) => plugin.supported && plugin.selectedByDefault)
         .map((plugin) => plugin.key),
     );
-    // Discovery is a fresh-intent operation: default the toggle ON each time
-    // the user enters the flow, regardless of the previously saved value.
     setAutoImportNewPlugins(true);
   }, [discoveryQuery.data]);
 
@@ -978,10 +1003,8 @@ function GithubDiscoveryPhase({ connectorInstanceId, onBack }: { connectorInstan
   return (
     <DashboardPageTemplate
       icon={Sparkles}
-      badgeLabel="Discovery"
       title={repoName ?? "Discover repository"}
-      description="Pick which plugins OpenWork should import from this repository."
-      colors={["#DBEAFE", "#0F172A", "#1D4ED8", "#BFDBFE"]}
+      description={applyMutation.data?.skippedSkills.length ? null : "Pick which plugins OpenWork should import from this repository."}
     >
       <div className="mb-6 flex items-center justify-between gap-3">
         <button
@@ -1012,17 +1035,19 @@ function GithubDiscoveryPhase({ connectorInstanceId, onBack }: { connectorInstan
           createdPluginNames={applyMutation.data.createdPluginNames}
           createdMappingCount={applyMutation.data.createdMappingCount}
           materializedConfigObjectCount={applyMutation.data.materializedConfigObjectCount}
+          syncedItemCount={applyMutation.data.syncedItemCount}
+          skippedSkills={applyMutation.data.skippedSkills}
           onDone={onBack}
         />
       ) : discoveryQuery.data ? (
         <div className="space-y-5">
           {discoveryQuery.data.warnings.length > 0 ? (
-            <div className="rounded-2xl border border-amber-100 bg-amber-50 px-4 py-3 text-[12.5px] text-amber-800">
+            <div className="rounded-2xl border border-[var(--dls-border)] bg-[var(--dls-hover)] px-4 py-3 text-[12.5px] text-[var(--dls-text-primary)]">
               {discoveryQuery.data.warnings[0]}
             </div>
           ) : null}
           {discoveryQuery.data.treeSummary.truncated ? (
-            <div className="rounded-2xl border border-amber-100 bg-amber-50 px-4 py-3 text-[12.5px] text-amber-800">
+            <div className="rounded-2xl border border-[var(--dls-border)] bg-[var(--dls-hover)] px-4 py-3 text-[12.5px] text-[var(--dls-text-primary)]">
               GitHub truncated the tree response. Discovery is based on the paths GitHub returned so far.
             </div>
           ) : null}
@@ -1072,7 +1097,7 @@ function GithubDiscoveryPhase({ connectorInstanceId, onBack }: { connectorInstan
                   No Claude-compatible plugins detected
                 </p>
                 <p className="mx-auto mt-2 max-w-[440px] text-[13px] leading-6 text-gray-500">
-                  OpenWork currently only supports Claude-compatible plugins and marketplaces. Add <code className="rounded bg-gray-100 px-1 py-0.5 text-[11px]">.claude-plugin/marketplace.json</code> or <code className="rounded bg-gray-100 px-1 py-0.5 text-[11px]">.claude-plugin/plugin.json</code> to this repository.
+                  OpenWork currently only supports Claude-compatible plugins and marketplaces. Add <code className="rounded-sm bg-gray-100 px-1 py-0.5 text-[11px]">.claude-plugin/marketplace.json</code> or <code className="rounded-sm bg-gray-100 px-1 py-0.5 text-[11px]">.claude-plugin/plugin.json</code> to this repository.
                 </p>
               </div>
             )}
@@ -1129,7 +1154,7 @@ function DiscoveredPluginCard({
   const baseClass = `group block w-full overflow-hidden rounded-2xl border text-left transition ${
     !plugin.supported
       ? "cursor-not-allowed border-gray-100 bg-white opacity-70"
-      : "border-gray-100 bg-white hover:-translate-y-0.5 hover:border-gray-200 hover:shadow-[0_8px_24px_-12px_rgba(15,23,42,0.12)]"
+      : "border-gray-100 bg-white hover:border-gray-200 hover:bg-[var(--dls-hover)]"
   }`;
 
   return (
@@ -1219,30 +1244,44 @@ function DiscoveryAppliedState({
   createdPluginNames,
   createdMappingCount,
   materializedConfigObjectCount,
+  syncedItemCount,
+  skippedSkills,
   onDone,
 }: {
   createdPluginNames: string[];
   createdMappingCount: number;
   materializedConfigObjectCount: number;
+  syncedItemCount: number;
+  skippedSkills: GithubSkippedSkill[];
   onDone: () => void;
 }) {
+  const result = githubDiscoveryResult(skippedSkills.length, syncedItemCount);
+  const partial = result.kind === "partial";
   return (
-    <div className="overflow-hidden rounded-2xl border border-emerald-100 bg-white">
+    <div className={partial ? "overflow-hidden rounded-2xl border border-[var(--den-list-line)] bg-white" : "overflow-hidden rounded-2xl border border-emerald-100 bg-white"}>
       <div className="flex items-start gap-4 px-6 py-5">
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
-          <CheckCircle2 className="h-5 w-5" />
-        </div>
+        {partial ? (
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-[var(--ow-warning)]" strokeWidth={1.5} aria-hidden />
+        ) : (
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
+            <CheckCircle2 className="h-5 w-5" />
+          </div>
+        )}
         <div className="min-w-0 flex-1">
           <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-gray-950">
-            Discovery applied
+            {result.title}
           </h2>
           <p className="mt-1 text-[12.5px] leading-[1.6] text-gray-500">
-            OpenWork created <span className="font-semibold text-gray-900">{createdPluginNames.length}</span> plugin{createdPluginNames.length === 1 ? "" : "s"},{" "}
-            <span className="font-semibold text-gray-900">{createdMappingCount}</span> mapping{createdMappingCount === 1 ? "" : "s"}, and{" "}
-            <span className="font-semibold text-gray-900">{materializedConfigObjectCount}</span> imported config object{materializedConfigObjectCount === 1 ? "" : "s"}.
+            {partial ? result.successSummary : (
+              <>
+                OpenWork created <span className="font-semibold text-gray-900">{createdPluginNames.length}</span> plugin{createdPluginNames.length === 1 ? "" : "s"},{" "}
+                <span className="font-semibold text-gray-900">{createdMappingCount}</span> mapping{createdMappingCount === 1 ? "" : "s"}, and{" "}
+                <span className="font-semibold text-gray-900">{materializedConfigObjectCount}</span> imported config object{materializedConfigObjectCount === 1 ? "" : "s"}.
+              </>
+            )}
           </p>
 
-          {createdPluginNames.length > 0 ? (
+          {!partial && createdPluginNames.length > 0 ? (
             <div className="mt-3 flex flex-wrap gap-1.5">
               {createdPluginNames.map((name) => (
                 <span
@@ -1252,6 +1291,20 @@ function DiscoveryAppliedState({
                   {name}
                 </span>
               ))}
+            </div>
+          ) : null}
+
+          {result.skippedHeading ? (
+            <div className="mt-4">
+              <ItemSection variant="rule" heading="h3" title={result.skippedHeading}>
+                <ul className="mt-2 space-y-1 text-[13px] leading-5 text-[var(--dls-text-secondary)]">
+                  {skippedSkills.map((skill) => (
+                    <li key={skill.path}>
+                      <code className="font-mono text-xs text-[var(--dls-text-primary)] [overflow-wrap:anywhere]">{skill.file ?? skill.path}</code>: {skill.problem}
+                    </li>
+                  ))}
+                </ul>
+              </ItemSection>
             </div>
           ) : null}
         </div>

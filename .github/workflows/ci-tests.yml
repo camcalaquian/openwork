@@ -1,25 +1,204 @@
-name: OpenWork Tests
+name: Nightly regression
 
+# Nightly and manual runs only. Nothing here gates a merge, a deploy or a
+# release: the checks that do are the quick check (quick-check.yml), which
+# runs on every PR and every dev push.
 on:
-  pull_request:
-    branches:
-      - dev
-  push:
-    branches:
-      - dev
+  schedule:
+    - cron: "37 7 * * *"
+  workflow_dispatch:
+
+env:
+  OPENCODE_GITHUB_REPO: ${{ vars.OPENCODE_GITHUB_REPO || 'anomalyco/opencode' }}
 
 permissions:
   contents: read
 
 jobs:
-  openwork-tests:
+  # Broad journeys, source-layout guards and test-framework checks. No retries
+  # or ignored failures.
+  openwork-tests-extended:
     runs-on: ${{ matrix.os }}
-
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-4vcpu-ubuntu-2204, macos-14]
+        os: [blacksmith-16vcpu-ubuntu-2204, blacksmith-12vcpu-macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup tests
+        id: setup
+        uses: ./.github/actions/setup-tests
+      # The test framework and its PR lane run on Linux only: some specs boot a
+      # local Den, which needs MySQL in Docker, and the desktop's bundled
+      # OpenCode binary. macOS keeps the platform builds below.
+      - name: Run test-framework checks
+        if: (success() || failure()) && steps.setup.outcome == 'success' && runner.os == 'Linux'
+        run: |
+          git fetch --no-tags --depth=1 origin +refs/heads/dev:refs/remotes/origin/dev
+          pnpm evals:check
+      - name: Start MySQL and prepare the bundled OpenCode binary
+        id: lane
+        if: (success() || failure()) && steps.setup.outcome == 'success' && runner.os == 'Linux'
+        run: |
+          pnpm --filter @openwork/types build
+          pnpm --filter @openwork-ee/den-db build
+          pnpm --filter @openwork/email build
+          pnpm ci:den:mysql
+          pnpm --filter @openwork/desktop prepare:sidecar
+      # One file at a time: every local Den boot resets den-web's shared .next/dev
+      # build directory, so parallel Den specs crash each other's Den web.
+      - name: Run all PR specs
+        if: (success() || failure()) && steps.lane.outcome == 'success'
+        run: pnpm --dir evals exec vitest run --config vitest.config.ts --project pr --no-file-parallelism
+      - name: Run engine smoke tests
+        if: (success() || failure()) && steps.setup.outcome == 'success'
+        run: pnpm test:e2e
+      - name: Install the browser for secret-handle regressions
+        if: (success() || failure()) && steps.setup.outcome == 'success' && runner.os == 'Linux'
+        uses: ./.github/actions/setup-browser
+      - name: Check concurrent browser tasks across conversations and tabs
+        if: (success() || failure()) && steps.setup.outcome == 'success'
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a pnpm --dir apps/desktop test:browser-concurrency
+          else
+            pnpm --filter @openwork/types build
+            pnpm --dir apps/desktop test:browser-concurrency
+          fi
+      - name: Exercise secret handles on real browser hosts
+        if: (success() || failure()) && steps.setup.outcome == 'success'
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a node --test apps/desktop/test/browser-secret-swap.test.mjs apps/desktop/test/browser-secret-pages.test.mjs apps/desktop/electron/browser-secret-hosts.review.test.mjs
+            node --conditions=development --test apps/desktop/electron/private-values.test.mjs apps/desktop/electron/private-value-standing.test.mjs apps/desktop/electron/private-value-layers.test.mjs
+            OPENWORK_TEST_CHROMIUM="$CHROME_BIN" node --test packages/computer-use/browser-secrets-cloud.test.mjs
+          else
+            node --test apps/desktop/test/browser-secret-swap.test.mjs apps/desktop/test/browser-secret-pages.test.mjs apps/desktop/electron/browser-secret-hosts.review.test.mjs
+            node --conditions=development --test apps/desktop/electron/private-values.test.mjs apps/desktop/electron/private-value-standing.test.mjs apps/desktop/electron/private-value-layers.test.mjs
+          fi
+      - name: Check Open With app icons
+        if: (success() || failure()) && steps.setup.outcome == 'success'
+        run: node --test apps/desktop/electron/open-with-app-icons.test.mjs
+      - name: Exercise desktop update policy
+        if: (success() || failure()) && steps.setup.outcome == 'success'
+        run: |
+          pnpm --dir apps/desktop test:updater
+          pnpm --dir apps/server exec tsx --conditions=development --test test/desktop-update-mode-cache.test.ts
+          pnpm --dir apps/app exec bun test --isolate tests/electron-updater-managed.test.tsx
+      - name: Build server plugins
+        if: (success() || failure()) && steps.setup.outcome == 'success'
+        run: pnpm --filter openwork-server build
+      - name: Typecheck Electron
+        if: (success() || failure()) && steps.setup.outcome == 'success'
+        run: pnpm --filter @openwork/desktop typecheck:electron
 
+  # The Linux packaged smoke boots an unpacked directory, which cannot install
+  # an update. This lane builds real signed enterprise .app bundles so
+  # packaged-update-install proves download -> install on quit -> relaunch.
+  packaged-desktop-macos:
+    name: Packaged desktop on macOS
+    runs-on: blacksmith-12vcpu-macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Cache Electron and pinned sidecars
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+            apps/desktop/resources/sidecars
+          key: ${{ runner.os }}-${{ runner.arch }}-desktop-smoke-${{ hashFiles('constants.json', 'pnpm-lock.yaml', 'apps/desktop/scripts/prepare-sidecar.mjs') }}
+      - name: Setup tests
+        uses: ./.github/actions/setup-tests
+      # Test source resolution differs from packaged Node plugin resolution.
+      - name: Bundle the server plugins the way packaged builds do
+        run: |
+          rm -rf packages/types/dist
+          pnpm --filter openwork-server build
+      - name: Package, sign, and run the macOS packaged update journey
+        timeout-minutes: 30
+        env:
+          OPENWORK_PACKAGED_SMOKE_DIR: ${{ runner.temp }}/openwork-packaged-smoke-macos
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: node apps/desktop/scripts/packaged-smoke-macos.mjs --server-built
+      - name: Upload macOS packaged evidence and timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaged-desktop-macos-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/openwork-packaged-smoke-macos/timing.json
+            ${{ runner.temp }}/openwork-packaged-smoke-macos/profiles/**/electron.log
+            evals/results/test-runs/**
+          include-hidden-files: true
+          retention-days: 7
+
+  den-resumable-migrations:
+    name: Den MySQL upgrade & migration recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      # This fixture must not share the default development database or port.
+      - name: Start disposable MySQL 8.4
+        run: |
+          docker run -d --name openwork-den-resumable-mysql \
+            --tmpfs /var/lib/mysql:rw \
+            -p 127.0.0.1:3307:3306 \
+            -e MYSQL_ROOT_PASSWORD=password \
+            mysql:8.4 \
+            --default-time-zone=+00:00 \
+            --innodb-flush-log-at-trx-commit=0 \
+            --innodb-doublewrite=OFF \
+            --innodb-flush-method=nosync \
+            --sync-binlog=0 --skip-log-bin
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-tests
+        with:
+          engine: "false"
+          evals: "false"
+      - name: Build Den DB and its workspace dependencies
+        run: |
+          pnpm --filter @openwork/types build
+          pnpm --filter @openwork-ee/den-db build
+      - name: Wait for MySQL 8.4 on the isolated port
+        timeout-minutes: 3
+        run: |
+          for attempt in {1..30}; do
+            if pnpm --filter @openwork-ee/den-db exec node --input-type=module -e '
+              import mysql from "mysql2/promise";
+              const connection = await mysql.createConnection({ host: "127.0.0.1", port: 3307, user: "root", password: "password", connectTimeout: 1000 });
+              try {
+                const [[server]] = await connection.query({ sql: "SELECT VERSION() AS version, @@session.time_zone AS tz", timeout: 1000 });
+                if (!server.version.startsWith("8.4.") || server.tz !== "+00:00") throw new Error("Expected MySQL 8.4 in UTC");
+              } finally { await connection.end(); }
+            '; then
+              exit 0
+            fi
+            echo "Waiting for MySQL (attempt $attempt/30)"
+            sleep 2
+          done
+          docker logs openwork-den-resumable-mysql
+          echo "::error::MySQL 8.4 did not become ready on 127.0.0.1:3307 in UTC"
+          exit 1
+      - name: Run the full MySQL upgrade and recovery suite
+        env:
+          OPENWORK_MIGRATION_TEST_MYSQL_URL: mysql://root:password@127.0.0.1:3307/exp_den_nightly
+        run: pnpm --filter @openwork-ee/den-db exec node --import tsx --test test/resumable-migrate.mysql.test.ts
+      - name: Remove disposable MySQL
+        if: always()
+        run: |
+          if docker container inspect openwork-den-resumable-mysql > /dev/null 2>&1; then
+            docker rm -fv openwork-den-resumable-mysql
+          fi
+
+  validate-models-snapshot:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -27,133 +206,88 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: 24.24.0
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11.4.0
-
-      - name: Install OpenCode CLI
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          OPENCODE_GITHUB_REPO: ${{ vars.OPENCODE_GITHUB_REPO || 'anomalyco/opencode' }}
+      - name: Validate models snapshot
         run: |
           set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises"
 
-          repo="${OPENCODE_GITHUB_REPO:-anomalyco/opencode}"
-          version="$(node -e "const fs=require('fs'); const parsed=JSON.parse(fs.readFileSync('constants.json','utf8')); process.stdout.write(String(parsed.opencodeVersion||'').trim().replace(/^v/,''));")"
-          version="$(echo "$version" | tr -d '\r\n' | sed 's/^v//')"
+          const path = "ee/apps/gateway/src/models/base.json"
+          const fail = (message) => { throw new Error(`${path}: ${message}`) }
+          const isRecord = (value) => Boolean(value)
+            && typeof value === "object"
+            && !Array.isArray(value)
+          const isStringArray = (value) => Array.isArray(value)
+            && value.length > 0
+            && value.every((item) => typeof item === "string")
 
-          if [ -z "$version" ]; then
-            echo "Unable to resolve OpenCode version from constants.json." >&2
-            exit 1
-          fi
+          const parsed = JSON.parse(await readFile(path, "utf8"))
+          if (!isRecord(parsed)) fail("expected a JSON object")
 
-          arch="$(uname -m)"
-          case "${RUNNER_OS}" in
-            Linux)
-              if [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; then
-                opencode_asset="opencode-linux-arm64.tar.gz"
-              else
-                opencode_asset="opencode-linux-x64-baseline.tar.gz"
-              fi
-              ;;
-            macOS)
-              if [ "$arch" = "arm64" ]; then
-                opencode_asset="opencode-darwin-arm64.zip"
-              else
-                opencode_asset="opencode-darwin-x64-baseline.zip"
-              fi
-              ;;
-            *)
-              echo "Unsupported OS: ${RUNNER_OS}" >&2
-              exit 1
-              ;;
-          esac
+          const providers = Object.entries(parsed)
+          if (providers.length === 0) fail("expected at least one provider")
 
-          url="https://github.com/${repo}/releases/download/v${version}/${opencode_asset}"
-          tmp_dir="$RUNNER_TEMP/opencode"
-          extract_dir="$tmp_dir/extracted"
-          rm -rf "$tmp_dir"
-          mkdir -p "$extract_dir"
+          for (const [providerId, provider] of providers) {
+            if (!isRecord(provider)) fail(`provider ${providerId} was not an object`)
+            if (provider.id !== providerId) fail(`provider ${providerId} was missing a matching id`)
+            if (typeof provider.name !== "string" || provider.name.length === 0) {
+              fail(`provider ${providerId} was missing a name`)
+            }
+            if (!isRecord(provider.models) || Object.keys(provider.models).length === 0) {
+              fail(`provider ${providerId} did not include models`)
+            }
 
-          curl_headers=()
-          if [ -n "${GITHUB_TOKEN:-}" ]; then
-            curl_headers+=( -H "Authorization: Bearer ${GITHUB_TOKEN}" )
-          fi
+            for (const [modelId, model] of Object.entries(provider.models)) {
+              if (!isRecord(model)) fail(`model ${providerId}.${modelId} was not an object`)
+              if (model.id !== modelId) fail(`model ${providerId}.${modelId} was missing a matching id`)
+              if (typeof model.name !== "string" || model.name.length === 0) {
+                fail(`model ${providerId}.${modelId} was missing a name`)
+              }
+              if (!isRecord(model.modalities)) {
+                fail(`model ${providerId}.${modelId} was missing modalities`)
+              }
+              if (!isStringArray(model.modalities.input)) {
+                fail(`model ${providerId}.${modelId} was missing input modalities`)
+              }
+              if (!isStringArray(model.modalities.output)) {
+                fail(`model ${providerId}.${modelId} was missing output modalities`)
+              }
+              if (!isRecord(model.limit)) fail(`model ${providerId}.${modelId} was missing limits`)
+            }
+          }
+          NODE
 
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "${curl_headers[@]}" -o "$tmp_dir/$opencode_asset" "$url"
+      # Builds both published catalogs (v1 /api.json and v2
+      # /experimental/v2.0/api.json) from the snapshots with plain Node: it
+      # checks base-v2.json and that the custom and OpenWork providers convert
+      # to valid v2 entries.
+      - name: Build v1 and v2 catalogs
+        run: node ee/apps/gateway/scripts/build-models.mjs
 
-          if [[ "$opencode_asset" == *.tar.gz ]]; then
-            tar -xzf "$tmp_dir/$opencode_asset" -C "$extract_dir"
-          else
-            unzip -q "$tmp_dir/$opencode_asset" -d "$extract_dir"
-          fi
-
-          if [ -f "$extract_dir/opencode" ]; then
-            bin_path="$extract_dir/opencode"
-          elif [ -f "$extract_dir/opencode.exe" ]; then
-            bin_path="$extract_dir/opencode.exe"
-          else
-            echo "OpenCode binary not found in archive" >&2
-            ls -la "$extract_dir"
-            exit 1
-          fi
-
-          install_dir="$HOME/.opencode/bin"
-          mkdir -p "$install_dir"
-          cp "$bin_path" "$install_dir/opencode"
-          chmod 755 "$install_dir/opencode"
-          echo "$install_dir" >> "$GITHUB_PATH"
-
-      - name: Verify OpenCode
-        run: opencode --version
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Get pnpm store path
-        id: pnpm-store
-        shell: bash
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache pnpm store
-        uses: actions/cache@v5
-        continue-on-error: true
+  # Validate docs independently of the desktop smoke: images are site-only,
+  # while MD/MDX and docs.json also feed the desktop's embedded agent docs.
+  validate-docs:
+    runs-on: ubuntu-latest
+    env:
+      # Uses native fetch instead of the old is-online/got cancellation probe.
+      MINT_VERSION: "4.2.1126"
+    defaults:
+      run:
+        working-directory: packages/docs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup Node
+        uses: actions/setup-node@v6
         with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml', 'evals/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile --prefer-offline
-
-      - name: Install eval workspace
-        run: pnpm --dir evals install --frozen-lockfile --prefer-offline
-
-      - name: Run eval spec lane
-        run: pnpm --dir evals run spec
-
-      - name: Run app unit tests
-        run: pnpm --filter @openwork/app test
-
-      - name: Run server unit tests
-        run: pnpm --filter openwork-server test
-
-      - name: Run desktop unit tests
-        run: pnpm --filter @openwork/desktop test
-
-      - name: Run eval runner unit tests
-        run: pnpm test:eval-runner
-
-      - name: Check outbound access manifest
-        run: pnpm check:outbound-access
-
-      - name: Typecheck Electron main against the IPC contract
-        run: pnpm --filter @openwork/desktop typecheck:electron
-
-      - name: Run e2e tests
-        run: pnpm --filter @openwork/app test:e2e
+          node-version: 24.24.0
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 11.4.0
+      - name: Validate the docs build
+        run: pnpm dlx "mint@$MINT_VERSION" validate
+      - name: Check for broken links and images
+        run: pnpm dlx "mint@$MINT_VERSION" broken-links

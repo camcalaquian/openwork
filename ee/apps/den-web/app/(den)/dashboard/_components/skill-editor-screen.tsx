@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { ArrowLeft, FileText } from "lucide-react";
 import { DenButton } from "../../_components/ui/button";
 import { DenInput } from "../../_components/ui/input";
@@ -10,11 +10,15 @@ import { DenTextarea } from "../../_components/ui/textarea";
 import { getPluginRoute, getPluginSkillRoute } from "../../_lib/den-org";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 import { useCreateSkill, useSkill, useUpdateSkill } from "./skill-data";
+import { SyncedSkillNotice } from "./synced-skill-notice";
+import { ItemHeader, ItemPage } from "./item-header";
+import { skillTitle } from "./skill-preview-model";
 
 const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 export function SkillEditorScreen({ pluginId, skillId }: { pluginId: string; skillId?: string }) {
   const router = useRouter();
+  const submittingRef = useRef(false);
   const { orgSlug } = useOrgDashboard();
   const skillQuery = useSkill(pluginId, skillId ?? "");
   const createSkill = useCreateSkill(pluginId);
@@ -38,6 +42,7 @@ export function SkillEditorScreen({ pluginId, skillId }: { pluginId: string; ski
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     const draft = { name: name.trim(), description: description.trim(), body: body.trim() };
     if (!SKILL_NAME_PATTERN.test(draft.name) || draft.name.length > 64) {
       setValidationError("Name must use lowercase letters, numbers, and single hyphens only.");
@@ -53,13 +58,15 @@ export function SkillEditorScreen({ pluginId, skillId }: { pluginId: string; ski
     }
 
     setValidationError(null);
+    submittingRef.current = true;
     try {
       const saved = skillId
         ? await updateSkill.mutateAsync({ skillId, draft })
         : await createSkill.mutateAsync(draft);
       router.push(getPluginSkillRoute(orgSlug, pluginId, saved.id));
     } catch {
-      // React Query exposes the request error in the form below.
+    } finally {
+      submittingRef.current = false;
     }
   }
 
@@ -72,6 +79,20 @@ export function SkillEditorScreen({ pluginId, skillId }: { pluginId: string; ski
       <EditorMessage error>
         {skillQuery.error instanceof Error ? skillQuery.error.message : "That skill could not be found."}
       </EditorMessage>
+    );
+  }
+
+  const skill = skillQuery.data;
+  if (skillId && skill?.syncedSource) {
+    return (
+      <ItemPage>
+        <ItemHeader
+          compact
+          back={{ href: getPluginSkillRoute(orgSlug, pluginId, skillId), label: "Back to skill" }}
+          title={skillTitle(skill.name)}
+        />
+        <SyncedSkillNotice source={skill.syncedSource} />
+      </ItemPage>
     );
   }
 

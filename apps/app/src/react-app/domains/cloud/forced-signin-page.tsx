@@ -1,18 +1,25 @@
 /** @jsxImportSource react */
 import { useCallback, useEffect, useState } from "react";
+import { useOnboardingStep } from "../../shell/use-onboarding-step";
+import { captureOnboardingEvent } from "../../../app/lib/analytics";
 
 import { t } from "../../../i18n";
 import {
   buildDenAuthUrl,
   clearDenSession,
-  createDenClient,
   DEFAULT_DEN_BASE_URL,
+  denOriginComparisonKey,
   normalizeDenBaseUrl,
   readDenBootstrapConfig,
   readDenSettings,
   resolveDenBaseUrls,
+  type DenBootstrapConfig,
 } from "../../../app/lib/den";
+import { markDesktopSignInInitiated } from "../../../app/lib/den-sign-in-intent";
+import { clearSignInReturnTarget } from "../../../app/lib/den-sign-in-return";
 import { exchangeHandoffAndSignIn } from "../../../app/lib/den-handoff";
+import { parseManualAuthInput } from "../../../app/lib/manual-auth-input";
+import { normalizeOrganizationServerInput } from "../../../app/lib/organization-server-input";
 import {
   denSessionUpdatedEvent,
   type DenSessionUpdatedDetail,
@@ -21,72 +28,44 @@ import { usePlatform } from "../../kernel/platform";
 import { useBootState } from "../../shell/boot-state";
 import { useDenAuth } from "./den-auth-provider";
 import { useDesktopConfig } from "./desktop-config-provider";
-import { applyBrandAppName } from "../../../app/lib/desktop";
+import { applyBrandAppName, readDesktopDistributionInfo } from "../../../app/lib/desktop";
 import { DenSignInSurface } from "./den-signin-surface";
 import { tryOpenBrowserAuthUrl } from "./open-browser-auth";
 import { saveControlPlaneUrl } from "../settings/cloud/control-plane-url";
 
 export type ForcedSigninPageProps = {
   developerMode: boolean;
+  updateNotice?: string | null;
 };
 
-/**
- * Parse a pasted manual-auth input. Accepts either a raw handoff grant
- * string (>= 12 chars) or an `openwork://den-auth?grant=…` deep link.
- * Matches the Solid ForcedSigninPage exactly so flows stay fungible.
- */
-export function parseManualAuthInput(value: string) {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
+function signinWebBaseUrl(baseUrl: string | null | undefined, activation: DenBootstrapConfig["enterpriseActivation"]) {
+  const savedBaseUrl = baseUrl || DEFAULT_DEN_BASE_URL;
+  const savedUrl = normalizeDenBaseUrl(savedBaseUrl);
+  const webUrl = normalizeDenBaseUrl(activation?.denBaseUrl);
+  if (!savedUrl || !webUrl) return savedBaseUrl;
 
-  try {
-    const url = new URL(trimmed);
-    const protocol = url.protocol.toLowerCase();
-    const routeHost = url.hostname.toLowerCase();
-    const routePath = url.pathname.replace(/^\/+/, "").toLowerCase();
-    const routeSegments = routePath.split("/").filter(Boolean);
-    const routeTail = routeSegments[routeSegments.length - 1] ?? "";
-    if (
-      (protocol === "openwork:" || protocol === "openwork-dev:") &&
-      (routeHost === "den-auth" ||
-        routePath === "den-auth" ||
-        routeTail === "den-auth")
-    ) {
-      const grant = url.searchParams.get("grant")?.trim() ?? "";
-      const nextBaseUrl =
-        normalizeDenBaseUrl(url.searchParams.get("denBaseUrl")?.trim() ?? "") ??
-        undefined;
-      return grant ? { grant, baseUrl: nextBaseUrl } : null;
-    }
-  } catch {
-    // Treat non-URL input as a raw handoff grant.
+  const saved = new URL(savedUrl);
+  const web = new URL(webUrl);
+  const apiUrl = activation && "denApiBaseUrl" in activation && typeof activation.denApiBaseUrl === "string"
+    ? normalizeDenBaseUrl(activation.denApiBaseUrl)
+    : null;
+  if (apiUrl && saved.origin === new URL(apiUrl).origin) return webUrl;
+  if (saved.hostname === `api.${web.hostname}` && saved.protocol === web.protocol && saved.port === web.port) {
+    return webUrl;
   }
-
-  return trimmed.length >= 12 ? { grant: trimmed } : null;
+  return savedBaseUrl;
 }
 
-/**
- * React port of the Solid `ForcedSigninPage`
- * (`apps/app/src/app/cloud/forced-signin-page.tsx` on dev).
- *
- * Full-screen sign-in gate rendered when the desktop bootstrap config has
- * `requireSignin: true` and the user is not yet signed in. Owns the local
- * draft state (base URL, manual auth input) and pipes it into the
- * shared `DenSignInSurface` presentation layer.
- */
-export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
+export function ForcedSigninPage({ developerMode, updateNotice }: ForcedSigninPageProps) {
+  const signinRef = useOnboardingStep("signin");
   const platform = usePlatform();
   const denAuth = useDenAuth();
   const desktopConfig = useDesktopConfig();
   const { markRouteReady } = useBootState();
 
-  const initial = readDenSettings();
   const bootstrap = readDenBootstrapConfig();
   const appName = bootstrap.brandAppName?.trim() || "OpenWork";
-  const initialBaseUrl =
-    bootstrap.enterpriseActivation?.denBaseUrl ||
-    initial.baseUrl ||
-    DEFAULT_DEN_BASE_URL;
+  const initialBaseUrl = signinWebBaseUrl(readDenSettings().baseUrl, bootstrap.enterpriseActivation);
 
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
   const [baseUrlDraft, setBaseUrlDraft] = useState(initialBaseUrl);
@@ -110,7 +89,10 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
 
   const openBrowserAuth = useCallback(
     (mode: "sign-in" | "sign-up") => {
+      captureOnboardingEvent("onboarding_signin_selected", { choice: mode === "sign-in" ? "sign_in" : "sign_up" });
       const url = buildDenAuthUrl(baseUrl, mode);
+      clearSignInReturnTarget();
+      markDesktopSignInInitiated();
       setSigninFallbackUrl(url);
       setStatusMessage(
         mode === "sign-up"
@@ -120,6 +102,7 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
       setAuthError(null);
       void tryOpenBrowserAuthUrl(url).then((opened) => {
         if (opened) return;
+        captureOnboardingEvent("onboarding_signin_failed", { reason: "browser_open_failed" });
         setStatusMessage(null);
         setManualAuthOpen(true);
       });
@@ -128,19 +111,27 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
   );
 
   const exchangeGrant = useCallback(async (grant: string, nextBaseUrl: string) => {
+    clearSignInReturnTarget();
     setAuthBusy(true);
     setAuthError(null);
     setStatusMessage(t("den.signing_in"));
 
     try {
-      const client = createDenClient({
-        baseUrl: nextBaseUrl,
-      });
-      // The helper exchanges, persists, and dispatches the success/error session events.
       const result = await exchangeHandoffAndSignIn(grant, {
         baseUrl: nextBaseUrl,
-        client,
+        desktopInitiated: true,
         fallbackErrorMessage: t("den.error_no_token"),
+        ...(readDesktopDistributionInfo().flavor === "enterprise"
+          ? {
+              bootstrap: {
+                requireSignin: true,
+                enterpriseActivation: {
+                  activatedAt: new Date().toISOString(),
+                  denBaseUrl: nextBaseUrl,
+                },
+              },
+            }
+          : {}),
       });
       if (!result.ok) {
         return false;
@@ -155,6 +146,11 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
       setManualAuthInput("");
       setManualAuthOpen(false);
       return true;
+    } catch (error) {
+      setAuthError(
+        error instanceof Error ? error.message : t("den.error_signin_failed"),
+      );
+      return false;
     } finally {
       setAuthBusy(false);
     }
@@ -166,6 +162,17 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
       if (!parsed) {
         setAuthError(t("den.error_paste_valid_code"));
       }
+      return;
+    }
+
+    if (parsed.baseUrl && denOriginComparisonKey(parsed.baseUrl) !== denOriginComparisonKey(baseUrl)) {
+      let pastedOrigin = parsed.baseUrl;
+      try {
+        pastedOrigin = new URL(parsed.baseUrl).origin;
+      } catch {
+      }
+      setBaseUrlDraft(parsed.baseUrl);
+      setAuthError(t("den.error_signin_link_other_server", { origin: pastedOrigin }));
       return;
     }
 
@@ -190,8 +197,12 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
     void exchangeGrant(grant, baseUrl);
   }, [authBusy, baseUrl, exchangeGrant]);
 
-  const applyBaseUrl = useCallback(async (value?: string) => {
-    const normalized = normalizeDenBaseUrl(value ?? baseUrlDraft);
+  const applyBaseUrl = useCallback(async (
+    value?: string,
+    savedMessage = t("den.status_base_url_updated"),
+  ) => {
+    const serverOrigin = normalizeOrganizationServerInput(value ?? baseUrlDraft);
+    const normalized = serverOrigin ? normalizeDenBaseUrl(serverOrigin) : null;
     if (!normalized) {
       setBaseUrlError(t("den.error_base_url"));
       return false;
@@ -207,12 +218,13 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
         return false;
       }
 
+      const signinBaseUrl = signinWebBaseUrl(persisted.baseUrl, persisted.enterpriseActivation);
       setBaseUrlError(null);
-      setBaseUrl(persisted.baseUrl);
-      setBaseUrlDraft(persisted.baseUrl);
+      setBaseUrl(signinBaseUrl);
+      setBaseUrlDraft(signinBaseUrl);
       clearDenSession({ includeBaseUrls: false });
       setAuthError(null);
-      setStatusMessage(t("den.status_base_url_updated"));
+      setStatusMessage(savedMessage);
       void desktopConfig.refresh();
       void denAuth.refresh();
       return true;
@@ -228,9 +240,6 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
     }
   }, [baseUrlDraft, denAuth, desktopConfig]);
 
-  // Listen for Den session events broadcast from the Tauri deep-link handler,
-  // a successful browser auth, or an org switch, and reflect the result in
-  // the sign-in surface's status/error banners.
   useEffect(() => {
     markRouteReady();
   }, [markRouteReady]);
@@ -240,11 +249,10 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
 
     const handler = (event: Event) => {
       const customEvent = event as CustomEvent<DenSessionUpdatedDetail>;
-      const nextSettings = readDenSettings();
-      const nextBaseUrl =
-        customEvent.detail?.baseUrl?.trim() ||
-        nextSettings.baseUrl ||
-        DEFAULT_DEN_BASE_URL;
+      const nextBaseUrl = signinWebBaseUrl(
+        customEvent.detail?.baseUrl?.trim() || readDenSettings().baseUrl,
+        readDenBootstrapConfig().enterpriseActivation,
+      );
       setBaseUrl(nextBaseUrl);
       setBaseUrlDraft(nextBaseUrl);
 
@@ -275,6 +283,7 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
 
   return (
     <DenSignInSurface
+      ref={signinRef}
       variant="fullscreen"
       appName={appName}
       logoUrl={bootstrap.brandLogoUrl ?? null}
@@ -282,7 +291,7 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
       baseUrl={baseUrl}
       baseUrlDraft={baseUrlDraft}
       baseUrlError={baseUrlError}
-      statusMessage={statusMessage}
+      statusMessage={statusMessage ?? updateNotice ?? null}
       signinFallbackUrl={signinFallbackUrl}
       authError={authError ?? denAuth.error}
       authBusy={authBusy}
@@ -294,7 +303,7 @@ export function ForcedSigninPage({ developerMode }: ForcedSigninPageProps) {
       organizationServerError={baseUrlError}
       organizationServerUrl={baseUrl}
       onBaseUrlDraftInput={setBaseUrlDraft}
-      onOrganizationServerSave={applyBaseUrl}
+      onOrganizationServerSave={(url) => applyBaseUrl(url, t("welcome.organization_server_saved"))}
       onResetBaseUrl={() => setBaseUrlDraft(baseUrl)}
       onApplyBaseUrl={() => {
         void applyBaseUrl();

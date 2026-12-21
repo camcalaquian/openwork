@@ -10,7 +10,8 @@ import {
   type ReactNode,
 } from "react";
 
-import { THINKING_PREF_KEY } from "../../app/constants";
+import { MODEL_PREF_KEY, THINKING_PREF_KEY } from "../../app/constants";
+import { syncAnalyticsPreference } from "../../app/lib/analytics";
 import { coerceReleaseChannel } from "../../app/lib/release-channels";
 import type { ModelRef, ReleaseChannel, SettingsTab, View } from "../../app/types";
 import {
@@ -18,7 +19,7 @@ import {
   isDesktopNotificationPreference,
   type DesktopNotificationPreference,
 } from "./desktop-notification-preferences";
-import { LOCAL_PREFERENCES_KEY } from "./local-preferences-storage";
+import { DEFAULT_SHOW_THINKING, isFollowUpDefault, isLinkOpenDestination, LOCAL_PREFERENCES_KEY, needsShowThinkingReset, type FollowUpDefault, type LinkOpenDestination } from "./local-preferences-storage";
 import {
   readStoredDefaultModel,
   storedDefaultModelChangedEvent,
@@ -32,45 +33,21 @@ export type LocalUIState = {
 
 export type LocalPreferences = {
   showThinking: boolean;
+  showThinkingResetToOff: boolean;
   modelVariant: string | null;
   defaultModel: ModelRef | null;
-  /**
-   * Name of the opencode agent used for new prompts (null = the server's
-   * default, usually "build"). Persisted so a reload does not silently
-   * fall back to the default agent (#2101).
-   */
   selectedAgent: string | null;
-  /**
-   * Release channel the desktop app is subscribed to. Defaults to
-   * "stable". Alpha is only honored on macOS; the updater helper falls
-   * back to stable elsewhere.
-   */
   releaseChannel: ReleaseChannel;
   featureFlags: {
-    microsandboxCreateSandbox: boolean;
-    /**
-     * Memory Bank preview. Client-only, per-device, never synced. Gates desktop
-     * UI surfacing (the management panel + copy-prompt affordance); the routes
-     * stay callable (owner-scoped + authz'd). Off by default — opt-in preview.
-     */
-    memory: boolean;
+    workspaceRunMode: boolean;
   };
-  /**
-   * Set to true after the user completes the welcome/onboarding flow
-   * (creates or connects their first workspace). When false and the
-   * workspace list is empty, the app redirects to /welcome.
-   */
   hasCompletedOnboarding: boolean;
-  /**
-   * Anonymous product analytics (PostHog). On by default with a visible
-   * opt-out in Settings -> Preferences. Never includes message content.
-   */
   analyticsEnabled: boolean;
-  /**
-   * Native OS notifications from the desktop app. Off by default so upgrading
-   * users are not surprised by system popups.
-   */
   desktopNotifications: DesktopNotificationPreference;
+  linkOpenDestination: LinkOpenDestination;
+  askBeforeOpeningLinks: boolean;
+  keepAwake: boolean;
+  followUpDefault: FollowUpDefault;
 };
 
 type LocalContextValue = {
@@ -84,20 +61,35 @@ type LocalContextValue = {
 const LocalContext = createContext<LocalContextValue | undefined>(undefined);
 
 const UI_STORAGE_KEY = "openwork.ui";
-export const DEFAULT_SHOW_THINKING = true;
+export { DEFAULT_SHOW_THINKING };
 
 const INITIAL_UI: LocalUIState = { view: "settings", tab: "general" };
 const INITIAL_PREFS: LocalPreferences = {
   showThinking: DEFAULT_SHOW_THINKING,
+  showThinkingResetToOff: true,
   modelVariant: null,
   defaultModel: null,
   selectedAgent: null,
   releaseChannel: "stable",
-  featureFlags: { microsandboxCreateSandbox: true, memory: false },
+  featureFlags: { workspaceRunMode: false },
   hasCompletedOnboarding: false,
   analyticsEnabled: true,
   desktopNotifications: DEFAULT_DESKTOP_NOTIFICATION_PREFERENCE,
+  linkOpenDestination: "openwork",
+  askBeforeOpeningLinks: true,
+  keepAwake: true,
+  followUpDefault: "queue",
 };
+
+function readStored(key: string): unknown {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
 
 function readPersisted<T>(key: string, fallback: T): T {
   if (typeof window === "undefined") return fallback;
@@ -119,7 +111,6 @@ function writePersisted(key: string, value: unknown) {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // ignore quota errors
   }
 }
 
@@ -133,17 +124,46 @@ export function LocalProvider({ children }: LocalProviderProps) {
   );
   const [prefs, setPrefsRaw] = useState<LocalPreferences>(() => {
     const persisted = readPersisted(LOCAL_PREFERENCES_KEY, INITIAL_PREFS);
+    if (needsShowThinkingReset(readStored(LOCAL_PREFERENCES_KEY))) persisted.showThinking = false;
+    persisted.showThinkingResetToOff = true;
+    persisted.askBeforeOpeningLinks = persisted.askBeforeOpeningLinks !== false;
+    persisted.linkOpenDestination = isLinkOpenDestination(persisted.linkOpenDestination)
+      ? persisted.linkOpenDestination
+      : "openwork";
+    persisted.followUpDefault = isFollowUpDefault(persisted.followUpDefault) ? persisted.followUpDefault : "queue";
     persisted.desktopNotifications = isDesktopNotificationPreference(persisted.desktopNotifications)
       ? persisted.desktopNotifications
       : DEFAULT_DESKTOP_NOTIFICATION_PREFERENCE;
-    if (persisted.defaultModel) {
-      return persisted;
+    try {
+      if (window.localStorage.getItem(MODEL_PREF_KEY) !== null) {
+        return { ...persisted, defaultModel: readStoredDefaultModel() };
+      }
+    } catch {
     }
+    if (persisted.defaultModel) return persisted;
     return {
       ...persisted,
       defaultModel: readStoredDefaultModel(),
     };
   });
+  const prefsRef = useRef(prefs);
+  const setPrefs = useCallback(
+    (updater: (previous: LocalPreferences) => LocalPreferences) => {
+      const previous = prefsRef.current;
+      const next = updater(previous);
+      prefsRef.current = next;
+      if (next.analyticsEnabled !== previous.analyticsEnabled) {
+        writePersisted(LOCAL_PREFERENCES_KEY, next);
+        syncAnalyticsPreference(next.analyticsEnabled);
+      }
+      setPrefsRaw(next);
+      if (next.defaultModel && (
+        next.defaultModel.providerID !== previous.defaultModel?.providerID ||
+        next.defaultModel.modelID !== previous.defaultModel?.modelID
+      )) writeStoredDefaultModel(next.defaultModel);
+    },
+    [],
+  );
   const ready = true;
   const migratedThinkingRef = useRef(false);
 
@@ -153,13 +173,12 @@ export function LocalProvider({ children }: LocalProviderProps) {
 
   useEffect(() => {
     writePersisted(LOCAL_PREFERENCES_KEY, prefs);
-    if (prefs.defaultModel) writeStoredDefaultModel(prefs.defaultModel);
   }, [prefs]);
 
   useEffect(() => {
     const updateDefaultModel = () => {
       const model = readStoredDefaultModel();
-      setPrefsRaw((previous) => {
+      setPrefs((previous) => {
         if (
           previous.defaultModel?.providerID === model.providerID &&
           previous.defaultModel.modelID === model.modelID
@@ -176,43 +195,30 @@ export function LocalProvider({ children }: LocalProviderProps) {
     };
 
     window.addEventListener(storedDefaultModelChangedEvent, updateDefaultModel);
+    try {
+      if (window.localStorage.getItem(MODEL_PREF_KEY) === null && prefsRef.current.defaultModel) {
+        writeStoredDefaultModel(prefsRef.current.defaultModel);
+      }
+    } catch {
+    }
+    updateDefaultModel();
     return () => window.removeEventListener(storedDefaultModelChangedEvent, updateDefaultModel);
-  }, []);
+  }, [setPrefs]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (migratedThinkingRef.current) return;
     migratedThinkingRef.current = true;
 
-    const raw = window.localStorage.getItem(THINKING_PREF_KEY);
-    if (raw == null) return;
-
-    try {
-      const parsed = JSON.parse(raw);
-      if (typeof parsed === "boolean") {
-        setPrefsRaw((previous) => ({ ...previous, showThinking: parsed }));
-      }
-    } catch {
-      // ignore invalid legacy values
-    }
-
     try {
       window.localStorage.removeItem(THINKING_PREF_KEY);
     } catch {
-      // ignore
     }
   }, []);
 
   const setUi = useCallback(
     (updater: (previous: LocalUIState) => LocalUIState) => {
       setUiRaw(updater);
-    },
-    [],
-  );
-
-  const setPrefs = useCallback(
-    (updater: (previous: LocalPreferences) => LocalPreferences) => {
-      setPrefsRaw(updater);
     },
     [],
   );

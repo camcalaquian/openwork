@@ -2,11 +2,14 @@
 
 import { ShieldCheck, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import { DenButton, buttonVariants } from "./ui/button";
 import { DenInput } from "./ui/input";
 import { DenNotice } from "./ui/notice";
 import { type AuthUser, getErrorMessage, getUser, requestJson, type SocialAuthProvider, WORKSPACE_REAUTH_SECURITY_MESSAGE } from "../_lib/den-flow";
-import { type DenOrgContext, getRequireSsoFromMetadata } from "../_lib/den-org";
+import { readOrganizationSsoPolicy } from "@openwork-ee/den-sso";
+import type { DenOrgContext } from "../_lib/den-org";
+import { type MemberSsoSignIn, type ResolvedDomainSso, parseMemberSsoSignIns, parseResolvedDomainSso, resolveReauthSsoTarget } from "../_lib/reauth-sso";
 
 function getSocialLabel(provider: SocialAuthProvider) {
   return provider === "google" ? "Google" : "GitHub";
@@ -56,21 +59,31 @@ export function ReauthDialog({
   open,
   user,
   orgContext,
+  organizationId,
+  ssoSlug,
   onCancel,
   onVerified,
+  title = "Confirm your identity to change workspace settings",
+  description = "Your change will finish automatically after you confirm.",
 }: {
   open: boolean;
   user: AuthUser | null;
   orgContext: DenOrgContext | null;
+  organizationId?: string | null;
+  ssoSlug?: string | null;
   onCancel: () => void;
   onVerified: () => Promise<void>;
+  title?: string;
+  description?: string;
 }) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [waitingForPopup, setWaitingForPopup] = useState(false);
   const [loadingMethods, setLoadingMethods] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<string[]>([]);
-  const [ssoUrl, setSsoUrl] = useState<string | null>(null);
+  const [resolvedDomainSso, setResolvedDomainSso] = useState<ResolvedDomainSso | null>(null);
+  const [memberSsoSignIns, setMemberSsoSignIns] = useState<MemberSsoSignIn[] | null>(null);
   const [nonce, setNonce] = useState("");
   const wasOpenRef = useRef(false);
   const onVerifiedRef = useRef(onVerified);
@@ -83,9 +96,25 @@ export function ReauthDialog({
     () => REAUTH_SOCIAL_PROVIDERS.filter((provider) => effectiveProviders.includes(provider)),
     [effectiveProviders],
   );
+  const ssoPolicy = readOrganizationSsoPolicy(orgContext?.organization.metadata ?? null);
+  const ssoTarget = resolveReauthSsoTarget({
+    resolvedDomainSso,
+    organizationId: orgContext?.organization.id ?? organizationId ?? null,
+    memberSsoSignIns,
+    organization: orgContext
+      ? {
+          slug: orgContext.organization.slug,
+          hasSso: orgContext.authMethods.sso,
+          requireSso: ssoPolicy.requireSso,
+          restrictDomainToSso: ssoPolicy.restrictDomainToSso,
+        }
+      : null,
+  });
+  const ssoUrl = ssoSlug && ssoSlug !== "." && ssoSlug !== ".." ? "/sso/" + encodeURIComponent(ssoSlug) : ssoTarget?.signInUrl ?? null;
+  const ssoOnly = Boolean(ssoSlug || ssoTarget?.ssoOnly);
   const hasManagedOrgSignIn = Boolean(
     ssoUrl ||
-      getRequireSsoFromMetadata(orgContext?.organization.metadata ?? null) ||
+      ssoPolicy.requireSso ||
       orgContext?.authMethods.sso ||
       orgContext?.authMethods.scim ||
       effectiveProviders.includes("sso") ||
@@ -98,11 +127,13 @@ export function ReauthDialog({
       popupClosedIntervalRef.current = null;
     }
     popupRef.current = null;
+    setWaitingForPopup(false);
   }
 
   function startPopupWatcher(popup: Window) {
     stopPopupWatcher();
     popupRef.current = popup;
+    setWaitingForPopup(true);
     popupClosedIntervalRef.current = window.setInterval(() => {
       if (!popup.closed) {
         return;
@@ -113,6 +144,12 @@ export function ReauthDialog({
     }, 500);
   }
 
+  function cancelSignIn() {
+    popupRef.current?.close();
+    stopPopupWatcher();
+    onCancel();
+  }
+
   useEffect(() => {
     onVerifiedRef.current = onVerified;
   }, [onVerified]);
@@ -120,6 +157,7 @@ export function ReauthDialog({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      popupRef.current?.close();
       stopPopupWatcher();
       setPassword("");
       setError(null);
@@ -140,21 +178,26 @@ export function ReauthDialog({
       try {
         const meResult = await requestJson("/v1/me", { method: "GET" }, 12000);
         const refreshedUser = getUser(meResult.payload);
-        if (!cancelled && refreshedUser) {
+        if (!cancelled && refreshedUser && refreshedUser.id === user?.id) {
           setProviders(refreshedUser.authProviders);
+          try {
+            const ssoSignInResult = await requestJson("/v1/me/sso-sign-in", { method: "GET" }, 12000);
+            if (!cancelled && ssoSignInResult.response.ok) {
+              setMemberSsoSignIns(parseMemberSsoSignIns(ssoSignInResult.payload));
+            }
+          } catch {
+          }
         }
 
-        const email = refreshedUser?.email ?? user?.email ?? "";
+        const email = user?.email ?? "";
         if (email) {
           const ssoResult = await requestJson(`/v1/orgs/sso/resolve?email=${encodeURIComponent(email)}`, { method: "GET" }, 12000);
           if (!cancelled && ssoResult.response.ok) {
-            const payload = ssoResult.payload;
-            const nextUrl = payload && typeof payload === "object" && "signInUrl" in payload && typeof payload.signInUrl === "string"
-              ? payload.signInUrl
-              : null;
-            setSsoUrl(nextUrl);
+            setResolvedDomainSso(parseResolvedDomainSso(ssoResult.payload));
           }
         }
+      } catch (nextError) {
+        if (!cancelled) setError(nextError instanceof Error ? nextError.message : "Could not load sign-in methods. Try again.");
       } finally {
         if (!cancelled) {
           setLoadingMethods(false);
@@ -165,7 +208,7 @@ export function ReauthDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, user?.email]);
+  }, [open, user?.email, user?.id]);
 
   useEffect(() => {
     if (!open || !nonce) {
@@ -179,6 +222,7 @@ export function ReauthDialog({
       }
 
       const popup = popupRef.current;
+      if (!popup || event.source !== popup) return;
       stopPopupWatcher();
       popup?.close();
 
@@ -188,12 +232,15 @@ export function ReauthDialog({
         return;
       }
 
-      // This message only says "try again now"; the retried request still hits
-      // the server-side freshness check, so a forged message cannot bypass reauth.
       setBusy(true);
       setError(null);
       void (async () => {
         try {
+          const result = await requestJson("/api/auth/get-session", { method: "GET" });
+          const verifiedUser = getUser(result.payload);
+          if (!result.response.ok || !verifiedUser || verifiedUser.id !== user?.id) {
+            throw new Error(`Sign in as ${user?.email} to confirm this change.`);
+          }
           await onVerifiedRef.current();
         } catch (nextError) {
           setError(nextError instanceof Error ? nextError.message : "Re-authentication failed.");
@@ -205,9 +252,10 @@ export function ReauthDialog({
     window.addEventListener("message", handleMessage);
     return () => {
       window.removeEventListener("message", handleMessage);
+      popupRef.current?.close();
       stopPopupWatcher();
     };
-  }, [open, nonce]);
+  }, [open, nonce, user?.id, user?.email]);
 
   async function submitPassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -247,6 +295,7 @@ export function ReauthDialog({
 
     setBusy(true);
     setError(null);
+    startPopupWatcher(popup);
     try {
       const callbackURL = getReauthCompleteUrl(nonce);
       const errorCallbackURL = getReauthCompleteUrl(nonce, true);
@@ -254,8 +303,12 @@ export function ReauthDialog({
         method: "POST",
         body: JSON.stringify({ provider, callbackURL, errorCallbackURL }),
       });
+      if (popupRef.current !== popup) {
+        return;
+      }
       if (!response.ok) {
-        popup?.close();
+        stopPopupWatcher();
+        popup.close();
         setError(getErrorMessage(payload, `${getSocialLabel(provider)} sign-in failed (${response.status}).`));
         setBusy(false);
         return;
@@ -263,16 +316,18 @@ export function ReauthDialog({
 
       const redirectUrl = getRedirectUrl(response, payload);
       if (!redirectUrl) {
-        popup?.close();
+        stopPopupWatcher();
+        popup.close();
         setError(`${getSocialLabel(provider)} sign-in did not return a redirect URL.`);
         setBusy(false);
         return;
       }
 
       popup.location.href = redirectUrl;
-      startPopupWatcher(popup);
     } catch (nextError) {
-      popup?.close();
+      if (popupRef.current !== popup) return;
+      stopPopupWatcher();
+      popup.close();
       setError(nextError instanceof Error ? nextError.message : `${getSocialLabel(provider)} sign-in failed.`);
       setBusy(false);
     }
@@ -295,6 +350,7 @@ export function ReauthDialog({
     try {
       const nextUrl = new URL(ssoUrl, window.location.origin);
       nextUrl.searchParams.set("callbackURL", getReauthCompleteUrl(nonce));
+      nextUrl.searchParams.set("errorCallbackURL", getReauthCompleteUrl(nonce, true));
       nextUrl.searchParams.set("loginHint", user.email);
 
       popup.location.href = nextUrl.toString();
@@ -306,17 +362,16 @@ export function ReauthDialog({
     }
   }
 
-  if (!open) {
+  if (!open || typeof document === "undefined") {
     return null;
   }
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 px-4 py-6 backdrop-blur-[2px]">
+  const backdrop = (
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/35 px-4 py-6 backdrop-blur-[2px]">
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="reauth-dialog-title"
-        // Test seam: the reauth popup eval matches the completion message to this nonce.
         data-reauth-nonce={nonce}
         className="w-full max-w-[440px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-[0_28px_80px_-36px_rgba(15,23,42,0.6)]"
       >
@@ -325,21 +380,23 @@ export function ReauthDialog({
             type="button"
             aria-label="Close security check"
             className="absolute right-4 top-4 flex size-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white hover:text-slate-700"
-            disabled={busy}
-            onClick={onCancel}
+            disabled={busy && !waitingForPopup}
+            onClick={cancelSignIn}
           >
             <X size={17} aria-hidden="true" />
           </button>
-          <div className="mb-4 flex size-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 shadow-sm">
+          <div className="mb-4 flex size-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 shadow-xs">
             <ShieldCheck size={20} strokeWidth={1.8} aria-hidden="true" />
           </div>
           <div className="grid gap-2 pr-8">
             <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">Security check</p>
             <h2 id="reauth-dialog-title" className="text-[22px] font-semibold tracking-[-0.03em] text-slate-950">
-              {WORKSPACE_REAUTH_SECURITY_MESSAGE}
+              {waitingForPopup ? "Complete sign-in in the other window" : title}
             </h2>
             <p className="text-[14px] leading-6 text-slate-600">
-              OpenWork retries the pending action automatically after you confirm.
+              {waitingForPopup
+                ? "Return here after signing in. Your change will finish automatically."
+                : description}
             </p>
           </div>
         </div>
@@ -361,59 +418,68 @@ export function ReauthDialog({
             <DenNotice message={error} tone="error" className="mb-5" />
           ) : null}
 
-          <div className="grid gap-4">
-            {loadingMethods ? (
-              <div className="rounded-[18px] border border-gray-200 bg-gray-50 px-4 py-3 text-[14px] text-gray-500">
-                Checking available sign-in methods...
-              </div>
-            ) : null}
-
-            {hasManagedOrgSignIn ? (
-              <DenButton className="w-full" onClick={continueSso} loading={busy || loadingMethods} disabled={!ssoUrl || busy || loadingMethods}>
-                Continue with organization SSO
+          {waitingForPopup ? (
+            <div className="grid gap-4" role="status">
+              <p className="text-sm text-slate-600">Waiting for confirmation…</p>
+              <DenButton className="w-full" onClick={() => popupRef.current?.focus()}>
+                Reopen sign-in
               </DenButton>
-            ) : null}
+            </div>
+          ) : (
+            <div className="grid gap-4">
+              {loadingMethods ? (
+                <div className="rounded-[18px] border border-gray-200 bg-gray-50 px-4 py-3 text-[14px] text-gray-500">
+                  Checking available sign-in methods...
+                </div>
+              ) : null}
 
-            {socialProviders.map((provider) => {
-              const primarySocial = !hasManagedOrgSignIn && (provider === "google" || socialProviders.length === 1);
-              return (
-                <button
-                  key={provider}
-                  type="button"
-                  className={buttonVariants({ variant: primarySocial ? "primary" : "secondary", className: "w-full" })}
-                  disabled={busy}
-                  onClick={() => void continueSocial(provider)}
-                >
-                  Continue with {getSocialLabel(provider)}
-                </button>
-              );
-            })}
-
-            {hasPassword ? (
-              <form className="grid gap-3" onSubmit={submitPassword}>
-                <label className="grid gap-2">
-                  <span className="text-[13px] font-medium text-gray-700">Password</span>
-                  <DenInput
-                    type="password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    autoComplete="current-password"
-                    disabled={busy}
-                    required
-                  />
-                </label>
-                <DenButton className="w-full" type="submit" loading={busy} disabled={!password.trim()}>
-                  Verify password
+              {hasManagedOrgSignIn ? (
+                <DenButton className="w-full" onClick={continueSso} loading={busy || loadingMethods} disabled={!ssoUrl || busy || loadingMethods}>
+                  Continue with SSO
                 </DenButton>
-              </form>
-            ) : null}
-          </div>
+              ) : null}
+
+              {!ssoOnly && socialProviders.map((provider) => {
+                const primarySocial = !hasManagedOrgSignIn && (provider === "google" || socialProviders.length === 1);
+                return (
+                  <button
+                    key={provider}
+                    type="button"
+                    className={buttonVariants({ variant: primarySocial ? "primary" : "secondary", className: "w-full" })}
+                    disabled={busy}
+                    onClick={() => void continueSocial(provider)}
+                  >
+                    Continue with {getSocialLabel(provider)}
+                  </button>
+                );
+              })}
+
+              {hasPassword && !ssoOnly ? (
+                <form className="grid gap-3" onSubmit={submitPassword}>
+                  <label className="grid gap-2">
+                    <span className="text-[13px] font-medium text-gray-700">Password</span>
+                    <DenInput
+                      type="password"
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                      autoComplete="current-password"
+                      disabled={busy}
+                      required
+                    />
+                  </label>
+                  <DenButton className="w-full" type="submit" loading={busy} disabled={!password.trim()}>
+                    Verify password
+                  </DenButton>
+                </form>
+              ) : null}
+            </div>
+          )}
 
           <button
             type="button"
             className="mt-5 w-full rounded-lg py-2 text-[13px] font-medium text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-800 disabled:opacity-60"
-            onClick={onCancel}
-            disabled={busy}
+            onClick={cancelSignIn}
+            disabled={busy && !waitingForPopup}
           >
             Cancel
           </button>
@@ -421,4 +487,5 @@ export function ReauthDialog({
       </div>
     </div>
   );
+  return createPortal(<div data-den-portal="" className="contents">{backdrop}</div>, document.body);
 }

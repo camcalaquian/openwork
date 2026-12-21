@@ -1,6 +1,12 @@
-import type { DesktopPolicyKey } from "@openwork/types/den/desktop-policies";
+import {
+  desktopPolicyUserNotices,
+  isLocalModelProviderId,
+  isModelAccessPolicyKey,
+  localModelsAllowed,
+  type DesktopPolicyKey,
+} from "@openwork/types/den/desktop-policies";
 import type { DenDesktopConfig } from "../lib/den";
-import type { ModelRef } from "../types";
+import type { ModelRef, SettingsTab } from "../types";
 
 export type DesktopAppRestrictionKey = DesktopPolicyKey;
 
@@ -14,7 +20,37 @@ export function checkDesktopAppRestriction(input: {
   config: DenDesktopConfig | null | undefined;
   restriction: DesktopAppRestrictionKey;
 }) {
-  return input.config?.[input.restriction] === false;
+  if (input.restriction === "allowZenModel") {
+    return true;
+  }
+  if (input.restriction === "allowLocalModels") {
+    return Boolean(input.config) && !localModelsAllowed(input.config);
+  }
+  return isModelAccessPolicyKey(input.restriction) && input.config?.[input.restriction] === false;
+}
+
+const RETIRED_OPENCODE_ZEN_TERMS = "opencode zen big pickle free";
+
+export function showsRetiredOpencodeZen(input: { providerIds: readonly string[]; query: string }) {
+  if (input.providerIds.some((id) => id.trim().toLowerCase() === DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID)) return false;
+  const query = input.query.trim().toLowerCase();
+  return !query || RETIRED_OPENCODE_ZEN_TERMS.includes(query);
+}
+
+export function desktopRestrictionNotice(restriction: DesktopAppRestrictionKey) {
+  return desktopPolicyUserNotices[restriction];
+}
+
+const SETTINGS_TABS_WITHOUT_CONTROL = new Set<SettingsTab>(["cloud-account", "usage", "devices"]);
+
+export const SETTINGS_TAB_WITHOUT_CONTROL: SettingsTab = "cloud-account";
+
+export function isSettingsTabAllowed(input: {
+  tab: SettingsTab;
+  checkRestriction: DesktopAppRestrictionChecker;
+}) {
+  if (!input.checkRestriction({ restriction: "allowControlSettings" })) return true;
+  return SETTINGS_TABS_WITHOUT_CONTROL.has(input.tab);
 }
 
 export function isDesktopProviderBlocked(input: {
@@ -26,6 +62,9 @@ export function isDesktopProviderBlocked(input: {
 
   if (providerId === DESKTOP_RESTRICTION_OPENCODE_PROVIDER_ID) {
     return input.checkRestriction({ restriction: "allowZenModel" });
+  }
+  if (isLocalModelProviderId(providerId)) {
+    return input.checkRestriction({ restriction: "allowLocalModels" });
   }
 
   return false;

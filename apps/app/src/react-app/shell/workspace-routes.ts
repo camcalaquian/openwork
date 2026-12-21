@@ -15,6 +15,36 @@ export function workspaceSettingsRoute(
   return `/workspace/${encodeURIComponent(workspaceId.trim())}/settings/${tab}`;
 }
 
+export function settingsReturnRoute(
+  selectedWorkspaceId: string,
+  navigationWorkspaceId: string | null,
+  navigationSessionId: string | null,
+) {
+  if (!selectedWorkspaceId) return "/session";
+  const returnSessionId = navigationWorkspaceId === selectedWorkspaceId
+    ? navigationSessionId
+    : null;
+  return workspaceSessionRoute(selectedWorkspaceId, returnSessionId);
+}
+
+export function settingsNavigationFromPathname(pathname: string, tab: SettingsTab | string) {
+  const match = /^\/workspace\/([^/]+)(?:\/session\/([^/]+))?/.exec(pathname);
+  const workspaceId = match?.[1] ? decodeURIComponent(match[1]) : "";
+  const sessionId = match?.[2] ? decodeURIComponent(match[2]) : null;
+  return {
+    to: workspaceId ? workspaceSettingsRoute(workspaceId, tab) : `/settings/${tab}`,
+    state: { workspaceId, sessionId },
+  };
+}
+
+export function automationsRoute() {
+  return "/automations";
+}
+
+export function dashboardRoute() {
+  return "/dashboard";
+}
+
 export function globalSettingsRoute(tab: SettingsTab) {
   return `/settings/${tab}`;
 }

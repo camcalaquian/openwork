@@ -10,7 +10,9 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { desktopPolicyKeys } from "@openwork/types/den/desktop-policies";
+import { MCP_QUICK_CONNECT } from "../../../app/constants";
+import { isOpenWorkExtensionEnabled, OPENWORK_EXTENSION_STATE_CHANGED } from "../settings/extension-state";
+import { desktopCapabilityConfig, desktopPolicyKeys } from "@openwork/types/den/desktop-policies";
 
 import {
   checkDesktopAppRestriction,
@@ -20,13 +22,16 @@ import {
   createDenClient,
   DenApiError,
   ensureDenActiveOrganization,
+  getDenDesktopConfigCacheKey,
   normalizeDenDesktopConfig,
+  readCachedDenDesktopConfig,
   readDenBootstrapConfig,
   readDenSettings,
   setDenBootstrapConfig,
+  writeCachedDenDesktopConfig,
   type DenDesktopConfig,
 } from "../../../app/lib/den";
-import { applyBrandAppName, applyBrandIcon } from "../../../app/lib/desktop";
+import { applyBrandAppName, applyBrandIcon, getBrandIconState } from "../../../app/lib/desktop";
 import { createOpenworkServerClient } from "../../../app/lib/openwork-server";
 import {
   denSessionUpdatedEvent,
@@ -34,23 +39,27 @@ import {
 } from "../../../app/lib/den-session-events";
 import { isDesktopRuntime } from "../../../app/lib/runtime-env";
 import { resolveOpenworkConnection } from "../../shell/openwork-connection";
+import {
+  createConnectPolicyReconciler,
+  type ConnectPolicyReconciler,
+  type ConnectPolicySyncState,
+  type ConnectPolicyTarget,
+} from "./connect-policy-reconciler";
 import { useDenAuth } from "./den-auth-provider";
 import {
   bootstrapBrandingFromDesktopConfig,
   bootstrapBrandingNeedsSync,
+  brandIconReconcileAction,
 } from "./workspace-branding-restart";
 
 export type DesktopConfigStore = {
   config: DenDesktopConfig;
   loading: boolean;
+  freshConfigStatus: "pending" | "ready" | "failed";
   refresh: () => Promise<void>;
   refreshFresh: () => Promise<DenDesktopConfig>;
-  /**
-   * Stable checker function that matches the `DesktopAppRestrictionChecker`
-   * shape Solid passes to its stores. Useful when wiring restriction gates
-   * from non-hook code paths.
-   */
   checkRestriction: DesktopAppRestrictionChecker;
+  connectPolicySync: ConnectPolicySyncState;
 };
 
 const DesktopConfigContext = createContext<DesktopConfigStore | undefined>(
@@ -58,19 +67,69 @@ const DesktopConfigContext = createContext<DesktopConfigStore | undefined>(
 );
 
 const DEFAULT_DESKTOP_CONFIG: DenDesktopConfig = {};
-const DESKTOP_CONFIG_REFRESH_MS = 60 * 60 * 1000;
-const DESKTOP_CONFIG_CACHE_PREFIX = "openwork.den.desktopConfig:";
+const DESKTOP_CONFIG_REFRESH_MS = 5 * 60 * 1000;
 const DESKTOP_CONFIG_ITEMS = [
   ...desktopPolicyKeys,
   "allowedDesktopVersions",
+  "desktopUpdatePolicy",
   "brandAppName",
   "brandLogoUrl",
   "brandIconUrl",
   "brandAccentColor",
+  "automationsEnabled",
+  "desktopAutomationsEnabled",
+  "cloudAutomationsEnabled",
+  "dashboardEnabled",
   "connectEnabled",
   "onboardingPrompts",
   "onboardingPromptDescriptions",
+  "agentPermissions",
+  "defaultModel",
 ] as const satisfies readonly (keyof DenDesktopConfig)[];
+
+const CACHED_CONFIG_MEMBER_PREFIX = "openwork.den.desktopConfigMember:";
+
+function cachedConfigFor(cacheKey: string, userId: string): boolean {
+  try {
+    return userId !== "" && window.localStorage.getItem(`${CACHED_CONFIG_MEMBER_PREFIX}${cacheKey}`) === userId;
+  } catch {
+    return false;
+  }
+}
+
+function rememberCachedConfigMember(cacheKey: string, userId: string): void {
+  try {
+    if (userId) window.localStorage.setItem(`${CACHED_CONFIG_MEMBER_PREFIX}${cacheKey}`, userId);
+  } catch {
+  }
+}
+
+function denRefusedDesktopConfig(error: unknown): boolean {
+  return error instanceof DenApiError
+    && error.status >= 400 && error.status < 500
+    && error.status !== 408 && error.status !== 429;
+}
+
+export function resolveConnectStateToPush(config: DenDesktopConfig): boolean | null {
+  return typeof config.connectEnabled === "boolean" ? config.connectEnabled : null;
+}
+
+export async function resolveConnectPolicyTarget(): Promise<ConnectPolicyTarget | null> {
+  const connection = await resolveOpenworkConnection();
+  if (!connection.normalizedBaseUrl || !connection.resolvedHostToken) return null;
+  const { normalizedBaseUrl, resolvedToken, resolvedHostToken } = connection;
+  const generation = connection.hostInfo?.generation ?? null;
+  return {
+    key: `${normalizedBaseUrl}\u0000${resolvedHostToken}\u0000${generation ?? ""}`,
+    apply: async (connectEnabled) => {
+      await createOpenworkServerClient({
+        baseUrl: normalizedBaseUrl,
+        token: resolvedToken,
+        hostToken: resolvedHostToken,
+      }).setConnectState(connectEnabled);
+    },
+  };
+}
 
 type DesktopConfigItem = (typeof DESKTOP_CONFIG_ITEMS)[number];
 type DesktopConfigAction = {
@@ -83,38 +142,6 @@ function isBootstrapBrandingActionItem(item: DesktopConfigItem): boolean {
   return item === "brandAppName" || item === "brandLogoUrl" || item === "brandIconUrl";
 }
 
-function getDesktopConfigCacheKey(): string {
-  const settings = readDenSettings();
-  const baseUrl = settings.baseUrl.trim();
-  const activeOrgId = settings.activeOrgId?.trim() ?? "";
-  if (!baseUrl) return "";
-  return `${DESKTOP_CONFIG_CACHE_PREFIX}${baseUrl}::${activeOrgId}`;
-}
-
-function readCachedDesktopConfig(key: string): DenDesktopConfig | null {
-  if (typeof window === "undefined" || !key) return null;
-
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return null;
-    return normalizeDenDesktopConfig(JSON.parse(raw));
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedDesktopConfig(key: string, config: DenDesktopConfig) {
-  if (typeof window === "undefined" || !key) return;
-  try {
-    window.localStorage.setItem(
-      key,
-      JSON.stringify(normalizeDenDesktopConfig(config)),
-    );
-  } catch {
-    // Quota / private-browsing failures are non-fatal — we just miss the cache next boot.
-  }
-}
-
 function desktopConfigItemMatches(
   previousValue: DenDesktopConfig[DesktopConfigItem],
   nextValue: DenDesktopConfig[DesktopConfigItem],
@@ -124,8 +151,21 @@ function desktopConfigItemMatches(
     if (previousValue.length !== nextValue.length) return false;
     return previousValue.every((value, index) => value === nextValue[index]);
   }
+  if (typeof previousValue === "object" || typeof nextValue === "object") {
+    return JSON.stringify(previousValue ?? null) === JSON.stringify(nextValue ?? null);
+  }
 
   return previousValue === nextValue;
+}
+
+async function refreshServerManagedPolicy(): Promise<void> {
+  const connection = await resolveOpenworkConnection();
+  if (!connection.normalizedBaseUrl || !connection.resolvedHostToken) return;
+  await createOpenworkServerClient({
+    baseUrl: connection.normalizedBaseUrl,
+    token: connection.resolvedToken,
+    hostToken: connection.resolvedHostToken,
+  }).refreshManagedPolicy();
 }
 
 function getDesktopConfigActions(input: {
@@ -146,41 +186,85 @@ type DesktopConfigProviderProps = {
   children: ReactNode;
 };
 
+function syncBootstrapBranding(normalizedConfig: DenDesktopConfig): void {
+  if (!isDesktopRuntime()) return;
+  const bootstrap = readDenBootstrapConfig();
+  if (!bootstrapBrandingNeedsSync(bootstrap, normalizedConfig)) return;
+  const branding = bootstrapBrandingFromDesktopConfig(normalizedConfig);
+  void setDenBootstrapConfig(
+    {
+      ...bootstrap,
+      brandAppName: branding.brandAppName,
+      brandLogoUrl: branding.brandLogoUrl,
+      brandIconUrl: branding.brandIconUrl,
+    },
+    { dispatchSettingsChanged: false },
+  ).catch(() => undefined);
+}
+
+async function reconcileShellBranding(latestConfig: DenDesktopConfig): Promise<void> {
+  if (!isDesktopRuntime()) return;
+  const normalizedConfig = normalizeDenDesktopConfig(latestConfig);
+  syncBootstrapBranding(normalizedConfig);
+  const action = brandIconReconcileAction(normalizedConfig, await getBrandIconState());
+  if (!action) return;
+  const result = await applyBrandIcon(action.apply);
+  if (!result.ok) {
+    console.warn(`[brand-icon] Desktop icon reconcile was not applied: ${result.reason ?? "unknown failure"}`);
+  }
+}
+
 type DesktopConfigState = {
   config: DenDesktopConfig;
   loading: boolean;
+  freshConfigStatus: "pending" | "ready" | "failed";
+  known: boolean;
 };
 
-/**
- * React port of the Solid `DesktopConfigProvider`
- * (`apps/app/src/app/cloud/desktop-config-provider.tsx` on dev).
- *
- * Fetches the org-scoped desktop policy config
- * (`packages/types/den/desktop-policies.ts` shape) and caches it in
- * localStorage so gates like `allowZenModel` can apply immediately on the
- * next boot without waiting for the HTTP round-trip. Re-fetches on Den
- * session / settings events and on a one-hour interval.
- */
 export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) {
   const denAuth = useDenAuth();
   const [desktopConfigState, setDesktopConfigState] = useState<DesktopConfigState>({
     config: DEFAULT_DESKTOP_CONFIG,
     loading: true,
+    freshConfigStatus: "pending",
+    known: false,
   });
-  const { config, loading } = desktopConfigState;
-  // Bumped whenever the browser tells us the Den session or settings changed.
+  const { config, freshConfigStatus, known, loading } = desktopConfigState;
   const [settingsVersion, bumpSettingsVersion] = useReducer((value: number) => value + 1, 0);
-  // Monotonic run id — same guard-against-stale-resolution pattern as DenAuthProvider.
   const refreshRunRef = useRef(0);
-  const lastPushedConnectEnabledRef = useRef<boolean | null>(null);
-  // Safe in-memory copy of the last config we actually applied. State drives
-  // rendering, while this ref lets the handler compare without stale closures.
+  const connectPolicyReconcilerRef = useRef<ConnectPolicyReconciler | null>(null);
+  const [connectPolicySync, setConnectPolicySync] = useState<ConnectPolicySyncState>({ state: "idle" });
   const currentDesktopConfigRef = useRef<DenDesktopConfig>(DEFAULT_DESKTOP_CONFIG);
   const devRefreshDesktopConfigRef = useRef<DenDesktopConfig | null>(null);
+  const answeredSignInRef = useRef<string | null>(null);
   const isSignedIn = denAuth.isSignedIn;
+  const userId = denAuth.user?.id?.trim() ?? "";
+
+  useEffect(() => {
+    const syncBrowserControl = () => {
+      const browser = MCP_QUICK_CONNECT.find((item) => item.id === "openwork-browser");
+      const enabled = !!browser && isOpenWorkExtensionEnabled(browser) && config.allowBuiltInExtensions !== false;
+      void window.__OPENWORK_ELECTRON__?.browser?.setControlEnabled?.(enabled);
+    };
+    syncBrowserControl();
+    window.addEventListener(OPENWORK_EXTENSION_STATE_CHANGED, syncBrowserControl);
+    return () => window.removeEventListener(OPENWORK_EXTENSION_STATE_CHANGED, syncBrowserControl);
+  }, [config.allowBuiltInExtensions]);
+
+  const denUnreachable = freshConfigStatus === "failed";
+  const websiteRules = useMemo(() => {
+    if (!isSignedIn && denAuth.status !== "checking") return [];
+    if (known) return (config.agentPermissions?.rules ?? []).filter((rule) => rule.action === "webfetch");
+    if (denUnreachable) return [];
+    const cached = readCachedDenDesktopConfig(getDenDesktopConfigCacheKey());
+    return cached && cached.agentPermissions === undefined ? [] : null;
+  }, [config.agentPermissions, denAuth.status, denUnreachable, isSignedIn, known]);
+  useEffect(() => {
+    void window.__OPENWORK_ELECTRON__?.browser?.setAgentPermissionRules?.(websiteRules);
+  }, [websiteRules]);
 
   const applyDesktopConfigActions = useCallback((latestConfig: DenDesktopConfig) => {
-    const normalizedConfig = normalizeDenDesktopConfig(latestConfig);
+    const normalizedConfig = desktopCapabilityConfig(normalizeDenDesktopConfig(latestConfig));
     const actions = getDesktopConfigActions({
       currentConfig: currentDesktopConfigRef.current,
       latestConfig: normalizedConfig,
@@ -201,6 +285,10 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
       });
     }
 
+    if (actions.some((action) => action.item === "agentPermissions")) {
+      void refreshServerManagedPolicy().catch(() => undefined);
+    }
+
     const brandAppNameAction = actions.find((action) => action.item === "brandAppName");
     if (brandAppNameAction) {
       const appName = typeof brandAppNameAction.nextValue === "string" ? brandAppNameAction.nextValue : null;
@@ -208,25 +296,11 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
       void applyBrandAppName(appName).catch(() => null);
     }
 
-    // Keep desktop-bootstrap.json aligned so a cleared wordmark/icon cannot
-    // resurrect from the install/connect snapshot on the next relaunch.
     const shouldSyncBootstrapBranding = actions.some((action) =>
       isBootstrapBrandingActionItem(action.item),
     );
-    if (shouldSyncBootstrapBranding && isDesktopRuntime()) {
-      const bootstrap = readDenBootstrapConfig();
-      if (bootstrapBrandingNeedsSync(bootstrap, normalizedConfig)) {
-        const branding = bootstrapBrandingFromDesktopConfig(normalizedConfig);
-        void setDenBootstrapConfig(
-          {
-            ...bootstrap,
-            brandAppName: branding.brandAppName,
-            brandLogoUrl: branding.brandLogoUrl,
-            brandIconUrl: branding.brandIconUrl,
-          },
-          { dispatchSettingsChanged: false },
-        ).catch(() => undefined);
-      }
+    if (shouldSyncBootstrapBranding) {
+      syncBootstrapBranding(normalizedConfig);
     }
 
     currentDesktopConfigRef.current = normalizedConfig;
@@ -239,8 +313,10 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
 
   const desktopConfigHandler = useCallback(async (requireFresh = false): Promise<DenDesktopConfig> => {
     if (import.meta.env.DEV && requireFresh && devRefreshDesktopConfigRef.current) {
-      const nextConfig = devRefreshDesktopConfigRef.current;
+      const nextConfig = desktopCapabilityConfig(devRefreshDesktopConfigRef.current);
       applyDesktopConfigActions(nextConfig);
+      setDesktopConfigState((current) => ({ ...current, freshConfigStatus: "ready", known: true }));
+      void reconcileShellBranding(nextConfig).catch(() => undefined);
       return nextConfig;
     }
 
@@ -248,17 +324,26 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
     const settings = readDenSettings();
     const token = settings.authToken?.trim() ?? "";
     const activeOrgId = settings.activeOrgId?.trim() ?? "";
-    const cacheKey = getDesktopConfigCacheKey();
+    const cacheKey = getDenDesktopConfigCacheKey();
 
     if (!isSignedIn || !token || !activeOrgId) {
+      answeredSignInRef.current = null;
       applyDesktopConfigActions(DEFAULT_DESKTOP_CONFIG);
-      setDesktopConfigState((current) => ({ ...current, loading: false }));
+      setDesktopConfigState((current) => ({
+        ...current,
+        freshConfigStatus: "failed",
+        loading: false,
+        known: true,
+      }));
       return DEFAULT_DESKTOP_CONFIG;
     }
 
-    const cached = readCachedDesktopConfig(cacheKey);
+    const signIn = `${cacheKey}\u0000${userId}`;
+    const cached = readCachedDenDesktopConfig(cacheKey);
+    const cachedKnown = Boolean(cached) && cachedConfigFor(cacheKey, userId);
     if (cached) {
       applyDesktopConfigActions(cached);
+      setDesktopConfigState((current) => ({ ...current, known: cachedKnown }));
     }
 
     if (!cached) {
@@ -273,8 +358,12 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
 
       if (currentRun !== refreshRunRef.current) return nextConfig;
 
-      writeCachedDesktopConfig(cacheKey, nextConfig);
+      writeCachedDenDesktopConfig(cacheKey, nextConfig);
+      rememberCachedConfigMember(cacheKey, userId);
+      answeredSignInRef.current = signIn;
       applyDesktopConfigActions(nextConfig);
+      setDesktopConfigState((current) => ({ ...current, freshConfigStatus: "ready", known: true }));
+      void reconcileShellBranding(nextConfig).catch(() => undefined);
       return nextConfig;
     } catch (error) {
       if (currentRun !== refreshRunRef.current) {
@@ -282,8 +371,6 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
         return cached ?? DEFAULT_DESKTOP_CONFIG;
       }
 
-      // If the server says the active org doesn't exist, re-sync Better Auth
-      // so the next refresh hits a valid org. Same recovery path as Solid.
       if (
         error instanceof DenApiError &&
         error.status === 404 &&
@@ -296,6 +383,13 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
 
       const fallbackConfig = cached ?? DEFAULT_DESKTOP_CONFIG;
       applyDesktopConfigActions(fallbackConfig);
+      if (denRefusedDesktopConfig(error)) answeredSignInRef.current = null;
+      const answered = answeredSignInRef.current === signIn;
+      setDesktopConfigState((current) => ({
+        ...current,
+        freshConfigStatus: answered ? "ready" : "failed",
+        known: cachedKnown,
+      }));
       if (requireFresh) throw error;
       return fallbackConfig;
     } finally {
@@ -303,7 +397,7 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
         setDesktopConfigState((current) => ({ ...current, loading: false }));
       }
     }
-  }, [applyDesktopConfigActions, isSignedIn]);
+  }, [applyDesktopConfigActions, isSignedIn, userId]);
 
   const refresh = useCallback(
     async () => {
@@ -312,29 +406,49 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
     [desktopConfigHandler],
   );
   const refreshFresh = useCallback(
-    () => desktopConfigHandler(true),
+    () => desktopConfigHandler(true)
+      .catch(() => currentDesktopConfigRef.current)
+      .then(desktopCapabilityConfig),
     [desktopConfigHandler],
   );
 
-  // Re-run whenever auth flips or Den settings change. Read the cache
-  // synchronously so gated UI never flickers through "unrestricted" just
-  // because we haven't finished the HTTP call yet.
   useEffect(() => {
-    // settingsVersion is read to tie this effect to settings-change events.
     void settingsVersion;
 
-    if (!isSignedIn) {
-      applyDesktopConfigActions(DEFAULT_DESKTOP_CONFIG);
-      setDesktopConfigState((current) => ({ ...current, loading: false }));
+    if (denAuth.status === "checking") {
+      setDesktopConfigState((current) => ({
+        ...current,
+        freshConfigStatus: "pending",
+        loading: true,
+        known: false,
+      }));
       return;
     }
 
-    const cacheKey = getDesktopConfigCacheKey();
-    const cached = readCachedDesktopConfig(cacheKey);
+    if (!isSignedIn) {
+      answeredSignInRef.current = null;
+      applyDesktopConfigActions(DEFAULT_DESKTOP_CONFIG);
+      setDesktopConfigState((current) => ({
+        ...current,
+        freshConfigStatus: "failed",
+        loading: false,
+        known: true,
+      }));
+      return;
+    }
+
+    const cacheKey = getDenDesktopConfigCacheKey();
+    const cached = readCachedDenDesktopConfig(cacheKey);
+    const answered = Boolean(cached) && answeredSignInRef.current === `${cacheKey}\u0000${userId}`;
     applyDesktopConfigActions(cached ?? DEFAULT_DESKTOP_CONFIG);
-    setDesktopConfigState((current) => ({ ...current, loading: !cached }));
+    setDesktopConfigState((current) => ({
+      ...current,
+      freshConfigStatus: answered ? "ready" : "pending",
+      loading: !cached,
+      known: Boolean(cached) && cachedConfigFor(cacheKey, userId),
+    }));
     void desktopConfigHandler();
-  }, [applyDesktopConfigActions, desktopConfigHandler, isSignedIn, settingsVersion]);
+  }, [applyDesktopConfigActions, denAuth.status, desktopConfigHandler, isSignedIn, settingsVersion, userId]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -343,46 +457,68 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
       bumpSettingsVersion();
     };
 
+    const handleAppResume = () => {
+      if (isSignedIn) void desktopConfigHandler();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") handleAppResume();
+    };
+
     window.addEventListener(denSessionUpdatedEvent, handleSettingsChanged);
     window.addEventListener(denSettingsChangedEvent, handleSettingsChanged);
+    window.addEventListener("focus", handleAppResume);
+    window.addEventListener("online", handleAppResume);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     const interval = window.setInterval(() => {
       if (!isSignedIn) return;
       void desktopConfigHandler();
+      connectPolicyReconcilerRef.current?.notifyTargetChanged();
     }, DESKTOP_CONFIG_REFRESH_MS);
 
     return () => {
       window.removeEventListener(denSessionUpdatedEvent, handleSettingsChanged);
       window.removeEventListener(denSettingsChangedEvent, handleSettingsChanged);
+      window.removeEventListener("focus", handleAppResume);
+      window.removeEventListener("online", handleAppResume);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.clearInterval(interval);
     };
   }, [desktopConfigHandler, isSignedIn]);
 
-  const connectEnabled = config.connectEnabled === true;
+  const connectEnabled = resolveConnectStateToPush(config);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const reconciler = createConnectPolicyReconciler({
+      resolveTarget: resolveConnectPolicyTarget,
+      wait: (delayMs) => new Promise((resolveWait) => window.setTimeout(resolveWait, delayMs)),
+      onStateChange: setConnectPolicySync,
+    });
+    connectPolicyReconcilerRef.current = reconciler;
+    const handleRuntimeChanged = () => reconciler.notifyTargetChanged();
+    window.addEventListener("openwork-server-settings-changed", handleRuntimeChanged);
+    return () => {
+      window.removeEventListener("openwork-server-settings-changed", handleRuntimeChanged);
+      reconciler.dispose();
+      if (connectPolicyReconcilerRef.current === reconciler) {
+        connectPolicyReconcilerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (loading) return;
-    if (lastPushedConnectEnabledRef.current === connectEnabled) return;
-    let cancelled = false;
+    const reconciler = connectPolicyReconcilerRef.current;
+    if (!reconciler) return;
+    if (connectEnabled === null) {
+      reconciler.setDesired(null);
+      return;
+    }
+    const activeOrgId = readDenSettings().activeOrgId?.trim() ?? "";
+    reconciler.setDesired({ connectEnabled, revision: activeOrgId });
+  }, [connectEnabled, loading, settingsVersion]);
 
-    void (async () => {
-      const connection = await resolveOpenworkConnection();
-      if (cancelled || !connection.normalizedBaseUrl || !connection.resolvedHostToken) return;
-      lastPushedConnectEnabledRef.current = connectEnabled;
-      await createOpenworkServerClient({
-        baseUrl: connection.normalizedBaseUrl,
-        token: connection.resolvedToken,
-        hostToken: connection.resolvedHostToken,
-      }).setConnectState(connectEnabled);
-    })().catch(() => null);
-
-    return () => {
-      cancelled = true;
-    };
-  }, [connectEnabled, loading]);
-
-  // Dev-only: expose a bridge so evals can inject config directly without
-  // requiring a cloud sign-in. This simply applies the config to React state.
   useEffect(() => {
     if (!import.meta.env.DEV || typeof window === "undefined") return;
     const bridge = (configPayload: unknown) => {
@@ -404,13 +540,23 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
     };
   }, [applyDesktopConfigActions]);
 
+  const configRef = useRef(config);
+  configRef.current = config;
+  const checkRestriction = useCallback<DesktopAppRestrictionChecker>(
+    ({ restriction }) => checkDesktopAppRestriction({ config: configRef.current, restriction }),
+    [],
+  );
   const value = useMemo<DesktopConfigStore>(() => {
-    // Bind the checker to the latest `config` so callers see the most
-    // recent org restrictions without having to recompute every render.
-    const checkRestriction: DesktopAppRestrictionChecker = ({ restriction }) =>
-      checkDesktopAppRestriction({ config, restriction });
-    return { config, loading, refresh, refreshFresh, checkRestriction };
-  }, [config, loading, refresh, refreshFresh]);
+    return {
+      config,
+      freshConfigStatus,
+      loading,
+      refresh,
+      refreshFresh,
+      checkRestriction,
+      connectPolicySync,
+    };
+  }, [checkRestriction, config, freshConfigStatus, loading, refresh, refreshFresh, connectPolicySync]);
 
   return (
     <DesktopConfigContext.Provider value={value}>
@@ -427,33 +573,14 @@ export function useDesktopConfig(): DesktopConfigStore {
   return context;
 }
 
-/**
- * Convenience hook that returns the raw desktop policy flags
- * (e.g. `{ allowZenModel: true }`). Callers usually just want the flags,
- * not the loading state — feature gates should read through this.
- */
 export function useOrgRestrictions(): DenDesktopConfig {
   return useDesktopConfig().config;
 }
 
-export function useConnectEnabled(): boolean | undefined {
-  return useDesktopConfig().config.connectEnabled;
-}
-
-/**
- * Hook variant that returns the stable `checkRestriction` function so
- * feature sites that already receive a "checker" (e.g. helpers ported
- * from Solid stores) can call it directly without reshaping.
- */
 export function useCheckDesktopRestriction(): DesktopAppRestrictionChecker {
   return useDesktopConfig().checkRestriction;
 }
 
-/**
- * Single-restriction hook — returns true/false for a specific key.
- * Use this at feature sites that only care about one flag
- * (e.g. `useDesktopRestriction("allowMultipleWorkspaces")`).
- */
 export function useDesktopRestriction(
   restriction: Parameters<DesktopAppRestrictionChecker>[0]["restriction"],
 ): boolean {

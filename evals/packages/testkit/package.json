@@ -8,15 +8,18 @@
       "types": "./src/index.ts",
       "development": "./src/index.ts",
       "default": "./src/index.ts"
-    }
+    },
+    "./stack": "./src/stack.ts"
   },
   "dependencies": {
     "@openwork/behaviors": "workspace:*",
     "@openwork/cdp": "workspace:*",
-    "@openwork/fraimz": "workspace:*",
+    "@openwork/env": "workspace:*",
+    "@openwork/test-evidence": "workspace:*",
+    "@openwork/test-artifacts": "workspace:*",
     "@openwork/hosts": "workspace:*",
     "@openwork/labs": "workspace:*",
     "mysql2": "^3.11.3",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   }
 }

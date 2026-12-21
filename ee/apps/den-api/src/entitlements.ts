@@ -1,10 +1,20 @@
+import type { AuditEntitlement } from "@openwork/types/den/audit"
+import {
+  BILLING_PLAN_SOURCES,
+  BILLING_PLAN_TIERS,
+  isBillingPlanTier,
+  lowestPlanWith,
+  planIncludes,
+  type BillingPlanSource,
+  type BillingPlanTier,
+} from "@openwork/types/den/billing-plans"
 import { env } from "./env.js"
 
-export const PLAN_TIERS = ["free", "team", "enterprise"] as const
-export type PlanTier = (typeof PLAN_TIERS)[number]
+export const PLAN_TIERS = BILLING_PLAN_TIERS
+export type PlanTier = BillingPlanTier
 
-export const PLAN_SOURCES = ["default", "stripe", "manual", "grandfathered"] as const
-export type PlanSource = (typeof PLAN_SOURCES)[number]
+export const PLAN_SOURCES = BILLING_PLAN_SOURCES
+export type PlanSource = BillingPlanSource
 
 export type OrganizationPlan = {
   tier: PlanTier
@@ -12,7 +22,7 @@ export type OrganizationPlan = {
   grandfatheredAt?: string
 }
 
-export const ENTITLEMENT_KEYS = ["sso", "desktopPolicies", "orgControls", "analytics"] as const
+export const ENTITLEMENT_KEYS = ["sso", "desktopPolicies", "orgControls", "analytics", "auditLogs", "scim"] as const
 export type EntitlementKey = (typeof ENTITLEMENT_KEYS)[number]
 
 export type OrganizationEntitlements = Record<EntitlementKey, boolean>
@@ -20,6 +30,7 @@ export type OrganizationEntitlements = Record<EntitlementKey, boolean>
 export type EnterprisePlanRequiredError = {
   error: "enterprise_plan_required"
   feature: EntitlementKey
+  plan: BillingPlanTier
   message: string
 }
 
@@ -28,12 +39,19 @@ const ENTITLEMENT_FEATURE_LABELS: Record<EntitlementKey, string> = {
   desktopPolicies: "Desktop policies",
   orgControls: "Enforced SSO and desktop version controls",
   analytics: "Usage analytics",
+  auditLogs: "Audit logs",
+  scim: "SCIM provisioning",
 }
 
 type MetadataInput = Record<string, unknown> | string | null | undefined
 
+export function enterpriseSoldByCard(): boolean {
+  return Boolean(env.stripe.secretKey && env.stripe.enterprisePriceId)
+}
+
 type EntitlementOptions = {
   gatingEnabled?: boolean
+  enterpriseSoldByCard?: boolean
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -57,12 +75,8 @@ function parseMetadata(input: MetadataInput): Record<string, unknown> {
   return isRecord(input) ? input : {}
 }
 
-function isPlanTier(value: unknown): value is PlanTier {
-  return typeof value === "string" && (PLAN_TIERS as readonly string[]).includes(value)
-}
-
 function isPlanSource(value: unknown): value is PlanSource {
-  return typeof value === "string" && (PLAN_SOURCES as readonly string[]).includes(value)
+  return typeof value === "string" && PLAN_SOURCES.some((source) => source === value)
 }
 
 export function parseOrganizationPlan(metadata: MetadataInput): OrganizationPlan {
@@ -70,10 +84,36 @@ export function parseOrganizationPlan(metadata: MetadataInput): OrganizationPlan
   const plan = isRecord(parsed.plan) ? parsed.plan : {}
 
   return {
-    tier: isPlanTier(plan.tier) ? plan.tier : "free",
+    tier: isBillingPlanTier(plan.tier) ? plan.tier : "free",
     source: isPlanSource(plan.source) ? plan.source : "default",
     ...(typeof plan.grandfatheredAt === "string" ? { grandfatheredAt: plan.grandfatheredAt } : {}),
   }
+}
+
+export function isSandboxGrantedEnterprisePlan(metadata: MetadataInput): boolean {
+  const parsed = parseMetadata(metadata)
+  const plan = isRecord(parsed.plan) ? parsed.plan : {}
+  const sandboxPlanEndsAt = typeof parsed.sandboxPlanEndsAt === "string" ? parsed.sandboxPlanEndsAt : null
+  return (
+    plan.tier === "enterprise"
+    && plan.source === "manual"
+    && sandboxPlanEndsAt !== null
+    && plan.endsAt === sandboxPlanEndsAt
+  )
+}
+
+export function getAuditEntitlement(
+  metadata: MetadataInput,
+  selfHostedEnabled = env.auditSelfHostedEnabled,
+  deployment = env.features.deployment,
+): AuditEntitlement {
+  if (selfHostedEnabled) return { enabled: true, source: "self_hosted" }
+  const plan = parseOrganizationPlan(metadata)
+  const excludedGrant = plan.source === "grandfathered" && deployment !== "self_hosted"
+  if (planIncludes(plan.tier, "auditLogs") && !excludedGrant && !isSandboxGrantedEnterprisePlan(metadata)) {
+    return { enabled: true, source: "enterprise_plan" }
+  }
+  return { enabled: false, source: "none" }
 }
 
 export function getOrganizationEntitlements(
@@ -81,14 +121,22 @@ export function getOrganizationEntitlements(
   options: EntitlementOptions = {},
 ): OrganizationEntitlements {
   const gatingEnabled = options.gatingEnabled ?? env.planGatingEnabled
-  const entitled = !gatingEnabled || parseOrganizationPlan(metadata).tier === "enterprise"
+  const tier = parseOrganizationPlan(metadata).tier
+  const entitled = (key: EntitlementKey) => !gatingEnabled || planIncludes(tier, key)
 
   return {
-    sso: entitled,
-    desktopPolicies: entitled,
-    orgControls: entitled,
-    analytics: entitled,
+    sso: entitled("sso"),
+    desktopPolicies: entitled("desktopPolicies"),
+    orgControls: entitled("orgControls"),
+    analytics: entitled("analytics"),
+    auditLogs: getAuditEntitlement(metadata).enabled,
+    scim: entitled("scim"),
   }
+}
+
+export function planIncludesHeadlessAutomations(metadata: MetadataInput, options: EntitlementOptions = {}): boolean {
+  const gatingEnabled = options.gatingEnabled ?? env.planGatingEnabled
+  return !gatingEnabled || planIncludes(parseOrganizationPlan(metadata).tier, "headlessAutomations")
 }
 
 export function checkEntitlement(
@@ -100,13 +148,22 @@ export function checkEntitlement(
     return { ok: true }
   }
 
+  const plan = lowestPlanWith(key) ?? "enterprise"
+  const soldByCard = options.enterpriseSoldByCard ?? enterpriseSoldByCard()
+  const label = ENTITLEMENT_FEATURE_LABELS[key]
   return {
     ok: false,
     status: 402,
     response: {
       error: "enterprise_plan_required",
       feature: key,
-      message: `${ENTITLEMENT_FEATURE_LABELS[key]} requires an Enterprise plan. Talk to us at openworklabs.com/enterprise.`,
+      plan,
+      message:
+        plan === "team"
+          ? `${label} requires a Team or Enterprise plan. Upgrade at openworklabs.com/pricing.`
+          : soldByCard
+            ? `${label} requires an Enterprise plan. Upgrade at openworklabs.com/pricing.`
+            : `${label} requires an Enterprise plan. Talk to us at openworklabs.com/enterprise.`,
     },
   }
 }

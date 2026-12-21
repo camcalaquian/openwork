@@ -1,20 +1,24 @@
 import { relations, sql } from "drizzle-orm"
 import {
   boolean,
+  char,
   index,
+  int,
   json,
   mysqlEnum,
   mysqlTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
   varchar,
 } from "drizzle-orm/mysql-core"
-import { denTypeIdColumn, encryptedColumn, encryptedMediumTextColumn } from "../../columns"
+import { denTypeIdColumn, encryptedColumn, encryptedMediumBlobColumn, encryptedMediumTextColumn } from "../../columns"
+import { supplementaryTextColumn } from "../../supplementary-text"
 import { MemberTable, OrganizationTable } from "../org"
 import { TeamTable } from "../teams"
 
-export const configObjectTypeValues = ["skill", "agent", "command", "tool", "mcp", "hook", "context", "custom"] as const
+export const configObjectTypeValues = ["skill", "agent", "command", "tool", "mcp", "hook", "context", "custom", "script", "workflow", "app"] as const
 export const configObjectSourceModeValues = ["cloud", "import", "connector"] as const
 export const configObjectStatusValues = ["active", "inactive", "deleted", "archived", "ingestion_error"] as const
 export const configObjectCreatedViaValues = ["cloud", "import", "connector", "system"] as const
@@ -43,11 +47,12 @@ export const ConfigObjectTable = mysqlTable(
   {
     id: denTypeIdColumn("configObject", "id").notNull().primaryKey(),
     organizationId: denTypeIdColumn("organization", "organization_id").notNull(),
+    externalKey: varchar("external_key", { length: 128 }),
     objectType: mysqlEnum("object_type", configObjectTypeValues).notNull(),
     sourceMode: mysqlEnum("source_mode", configObjectSourceModeValues).notNull(),
-    title: varchar("title", { length: 255 }).notNull(),
-    description: text("description"),
-    searchText: text("search_text"),
+    title: supplementaryTextColumn("title", { length: 255 }).notNull(),
+    description: supplementaryTextColumn("description"),
+    searchText: supplementaryTextColumn("search_text"),
     currentFileName: varchar("current_file_name", { length: 255 }),
     currentFileExtension: varchar("current_file_extension", { length: 64 }),
     currentRelativePath: varchar("current_relative_path", { length: 255 }),
@@ -60,6 +65,7 @@ export const ConfigObjectTable = mysqlTable(
   },
   (table) => [
     index("config_object_organization_id").on(table.organizationId),
+    uniqueIndex("config_object_org_external_key").on(table.organizationId, table.externalKey),
     index("config_object_type").on(table.objectType),
     index("config_object_source_mode").on(table.sourceMode),
     index("config_object_status").on(table.status),
@@ -94,14 +100,36 @@ export const ConfigObjectVersionTable = mysqlTable(
   ],
 )
 
+/**
+ * The contents of skills' supporting files, stored once per organization and
+ * keyed by their sha256. A skill version lists its files as { path, sha256,
+ * size } in normalizedPayloadJson.files, so a new version that keeps a file
+ * reuses its row, and reading a version's file list never loads contents.
+ * Rows are written before the version that names them and never changed.
+ */
+export const SkillFileBlobTable = mysqlTable(
+  "skill_file_blob",
+  {
+    organizationId: denTypeIdColumn("organization", "organization_id").notNull(),
+    sha256: char("sha256", { length: 64 }).notNull(),
+    size: int("size").notNull(),
+    bytes: encryptedMediumBlobColumn("bytes").notNull(),
+    createdAt: timestamp("created_at", { fsp: 3 }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ name: "skill_file_blob_pk", columns: [table.organizationId, table.sha256] })],
+)
+
 export const PluginTable = mysqlTable(
   "plugin",
   {
     id: denTypeIdColumn("plugin", "id").notNull().primaryKey(),
     organizationId: denTypeIdColumn("organization", "organization_id").notNull(),
-    name: varchar("name", { length: 255 }).notNull(),
-    description: text("description"),
+    externalKey: varchar("external_key", { length: 128 }),
+    name: supplementaryTextColumn("name", { length: 255 }).notNull(),
+    description: supplementaryTextColumn("description"),
     sourceRepositoryUrl: varchar("source_repository_url", { length: 1024 }),
+    sourceFormat: varchar("source_format", { length: 64 }),
+    sourceSchemaVersion: varchar("source_schema_version", { length: 100 }),
     status: mysqlEnum("status", pluginStatusValues).notNull().default("active"),
     createdByOrgMembershipId: denTypeIdColumn("member", "created_by_org_membership_id").notNull(),
     createdAt: timestamp("created_at", { fsp: 3 }).notNull().defaultNow(),
@@ -110,19 +138,23 @@ export const PluginTable = mysqlTable(
   },
   (table) => [
     index("plugin_organization_id").on(table.organizationId),
+    uniqueIndex("plugin_org_external_key").on(table.organizationId, table.externalKey),
     index("plugin_created_by_org_membership_id").on(table.createdByOrgMembershipId),
     index("plugin_status").on(table.status),
+    index("plugin_status_created_at").on(table.status, table.createdAt),
     index("plugin_name").on(table.name),
+    index("plugin_directory_page").on(table.organizationId, table.status, table.updatedAt, table.id),
   ],
 )
 
 export const MarketplaceTable = mysqlTable(
   "marketplace",
   {
+    externalKey: varchar("external_key", { length: 128 }),
     id: denTypeIdColumn("marketplace", "id").notNull().primaryKey(),
     organizationId: denTypeIdColumn("organization", "organization_id").notNull(),
-    name: varchar("name", { length: 255 }).notNull(),
-    description: text("description"),
+    name: supplementaryTextColumn("name", { length: 255 }).notNull(),
+    description: supplementaryTextColumn("description"),
     logoUrl: varchar("logo_url", { length: 1024 }),
     status: mysqlEnum("status", marketplaceStatusValues).notNull().default("active"),
     createdByOrgMembershipId: denTypeIdColumn("member", "created_by_org_membership_id").notNull(),
@@ -131,9 +163,11 @@ export const MarketplaceTable = mysqlTable(
     deletedAt: timestamp("deleted_at", { fsp: 3 }),
   },
   (table) => [
+    uniqueIndex("marketplace_org_external_key").on(table.organizationId, table.externalKey),
     index("marketplace_organization_id").on(table.organizationId),
     index("marketplace_created_by_org_membership_id").on(table.createdByOrgMembershipId),
     index("marketplace_status").on(table.status),
+    index("marketplace_status_created_at").on(table.status, table.createdAt, table.name),
     index("marketplace_name").on(table.name),
   ],
 )
@@ -342,6 +376,7 @@ export const ConnectorTargetTable = mysqlTable(
   (table) => [
     index("connector_target_organization_id").on(table.organizationId),
     index("connector_target_connector_type").on(table.connectorType),
+    index("connector_target_type_created_id").on(table.connectorType, table.createdAt, table.id),
     index("connector_target_target_kind").on(table.targetKind),
     uniqueIndex("connector_target_instance_remote_id").on(table.connectorInstanceId, table.remoteId),
   ],
@@ -387,6 +422,8 @@ export const ConnectorSyncEventTable = mysqlTable(
     externalEventRef: varchar("external_event_ref", { length: 255 }),
     sourceRevisionRef: varchar("source_revision_ref", { length: 255 }),
     status: mysqlEnum("status", connectorSyncStatusValues).notNull().default("pending"),
+    attemptCount: int("attempt_count").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { fsp: 3 }),
     summaryJson: json("summary_json").$type<Record<string, unknown> | null>(),
     startedAt: timestamp("started_at", { fsp: 3 }).notNull().defaultNow(),
     completedAt: timestamp("completed_at", { fsp: 3 }),
@@ -395,10 +432,44 @@ export const ConnectorSyncEventTable = mysqlTable(
     index("connector_sync_event_organization_id").on(table.organizationId),
     index("connector_sync_event_connector_instance_id").on(table.connectorInstanceId),
     index("connector_sync_event_connector_target_id").on(table.connectorTargetId),
+    index("connector_sync_event_target_status").on(table.connectorTargetId, table.status),
     index("connector_sync_event_event_type").on(table.eventType),
     index("connector_sync_event_status").on(table.status),
+    index("connector_sync_event_status_next_attempt_at").on(table.status, table.nextAttemptAt),
     index("connector_sync_event_source_revision_ref").on(table.sourceRevisionRef),
     index("connector_sync_event_external_event_ref").on(table.externalEventRef),
+  ],
+)
+
+export const connectorTargetReconcileStatusValues = ["ok", "retrying", "paused"] as const
+
+/**
+ * When the scheduled reconcile next checks a connector target against its
+ * source (for GitHub, the branch head). One small row per target, so a run
+ * reads due targets from an index in pages instead of loading every target
+ * with its config. A run claims a row by moving next_probe_at a few minutes
+ * ahead, so a run that stops mid-probe is retried once that passes. Paused rows
+ * have no next_probe_at: they wait until the target, its instance or its
+ * account changes after paused_revision_at.
+ */
+export const ConnectorTargetReconcileTable = mysqlTable(
+  "connector_target_reconcile",
+  {
+    connectorTargetId: denTypeIdColumn("connectorTarget", "connector_target_id").notNull().primaryKey(),
+    organizationId: denTypeIdColumn("organization", "organization_id").notNull(),
+    connectorType: mysqlEnum("connector_type", connectorTypeValues).notNull(),
+    status: mysqlEnum("status", connectorTargetReconcileStatusValues).notNull().default("ok"),
+    nextProbeAt: timestamp("next_probe_at", { fsp: 3 }),
+    lastProbedAt: timestamp("last_probed_at", { fsp: 3 }),
+    failureCount: int("failure_count").notNull().default(0),
+    error: varchar("error", { length: 1024 }),
+    pausedRevisionAt: timestamp("paused_revision_at", { fsp: 3 }),
+    createdAt: timestamp("created_at", { fsp: 3 }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("connector_target_reconcile_type_next_probe").on(table.connectorType, table.nextProbeAt, table.connectorTargetId),
+    index("connector_target_reconcile_type_status").on(table.connectorType, table.status),
+    index("connector_target_reconcile_organization_id").on(table.organizationId),
   ],
 )
 

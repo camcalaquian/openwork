@@ -3,7 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import type { CapabilityMatch } from "./search.js"
 import { scoreText, tokenize } from "./search.js"
-import { DEN_ADMIN_MCP_VERSION, registerAdminMcpTools } from "./admin-tools.js"
+import { DEN_ADMIN_MCP_VERSION, registerAdminMcpTools, type AdminToolCaller } from "./admin-tools.js"
 import { normalizeToolRecord } from "./invoke.js"
 
 export const ADMIN_CAPABILITY_PREFIX = "admin:"
@@ -15,9 +15,9 @@ type AdminToolResult = {
   content: { type: "text"; text: string }[]
 }
 
-async function withAdminClient<T>(run: (client: Client) => Promise<T>): Promise<T> {
+async function withAdminClient<T>(admin: AdminToolCaller | null, run: (client: Client) => Promise<T>): Promise<T> {
   const server = new McpServer({ name: "den-admin-agent-bridge", version: DEN_ADMIN_MCP_VERSION })
-  registerAdminMcpTools(server)
+  registerAdminMcpTools(server, admin)
   const client = new Client({ name: "openwork-agent", version: "1.0.0" })
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
 
@@ -37,10 +37,9 @@ export function parseAdminCapabilityName(name: string): string | null {
   return toolName.length > 0 ? toolName : null
 }
 
-export async function searchAdminCapabilities(query: string, limit = 5): Promise<CapabilityMatch[]> {
-  const queryTokens = tokenize(query)
-  const boundedLimit = Math.max(1, Math.min(20, Math.trunc(limit) || 5))
-  const { tools } = await withAdminClient((client) => client.listTools())
+async function listAdminCapabilityMatches(query?: string): Promise<CapabilityMatch[]> {
+  const queryTokens = query === undefined ? undefined : tokenize(query)
+  const { tools } = await withAdminClient(null, (client) => client.listTools())
 
   return tools
     .map((tool) => {
@@ -49,21 +48,33 @@ export async function searchAdminCapabilities(query: string, limit = 5): Promise
         name: `${ADMIN_CAPABILITY_PREFIX}${tool.name}`,
         method: "MCP",
         path: "/mcp/admin",
-        score: scoreText(
-          tokenize(tool.name),
-          tokenize(tool.description ?? ""),
-          queryTokens,
-          ["admin", "platform"],
-        ),
+        score: queryTokens
+          ? scoreText(
+            tokenize(tool.name),
+            tokenize(tool.description ?? ""),
+            queryTokens,
+            ["admin", "platform"],
+          )
+          : 1,
         summary: `[OpenWork Admin] ${tool.description ?? tool.name}`,
         pathParams: [],
         queryParams: [],
         hasBody,
+        ...(tool.annotations?.readOnlyHint !== undefined ? { readOnly: tool.annotations.readOnlyHint } : {}),
         ...(hasBody ? { argumentsSchema: tool.inputSchema, invocation: ADMIN_ARGUMENT_INVOCATION } : {}),
       }
     })
-    .filter((match) => match.score > 0)
+    .filter((match) => queryTokens === undefined || match.score > 0)
     .sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name))
+}
+
+export async function listAvailableAdminCapabilities(platformAdmin: boolean): Promise<CapabilityMatch[]> {
+  return platformAdmin ? listAdminCapabilityMatches() : []
+}
+
+export async function searchAdminCapabilities(query: string, limit = 5): Promise<CapabilityMatch[]> {
+  const boundedLimit = Math.max(1, Math.min(20, Math.trunc(limit) || 5))
+  return (await listAdminCapabilityMatches(query))
     .slice(0, boundedLimit)
 }
 
@@ -95,11 +106,11 @@ function resultIsError(result: unknown): boolean {
   return typeof result === "object" && result !== null && "isError" in result && result.isError === true
 }
 
-export async function executeAdminCapability(name: string, body: unknown): Promise<AdminToolResult | null> {
+export async function executeAdminCapability(name: string, body: unknown, admin: AdminToolCaller): Promise<AdminToolResult | null> {
   const toolName = parseAdminCapabilityName(name)
   if (!toolName) return null
 
-  return withAdminClient(async (client) => {
+  return withAdminClient(admin, async (client) => {
     const result = await client.callTool({ name: toolName, arguments: normalizeToolRecord(body) ?? {} })
     const content = resultTextContent(result)
     return {
@@ -113,6 +124,7 @@ export async function executeAvailableAdminCapability(
   platformAdmin: boolean,
   name: string,
   body: unknown,
+  admin: AdminToolCaller,
 ): Promise<AdminToolResult | null> {
   if (!parseAdminCapabilityName(name)) return null
   if (!platformAdmin) {
@@ -127,5 +139,5 @@ export async function executeAvailableAdminCapability(
       }],
     }
   }
-  return executeAdminCapability(name, body)
+  return executeAdminCapability(name, body, admin)
 }
