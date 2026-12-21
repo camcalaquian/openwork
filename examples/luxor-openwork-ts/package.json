@@ -1,15 +1,18 @@
 {
-  "name": "tenki-openwork-example",
+  "name": "luxor-openwork-example",
   "version": "0.0.0",
   "private": true,
-  "description": "Boot the OpenWork server inside a Tenki Cloud sandbox and verify it end to end",
+  "description": "Boot the OpenWork server inside a Luxor sandbox and verify it end to end",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "tsx src/main.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@tenkicloud/sandbox": "^0.5.4"
+    "@luxorai/sandbox": "^1.13.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

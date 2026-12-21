@@ -2,18 +2,12 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import {
-  TenkiSandbox,
-  WaitReadyFailedError,
-  type ProcessRunHandle,
-  type Session,
-} from "@tenkicloud/sandbox";
+import { LuxorSandbox, WaitReadyFailedError, type ProcessRunHandle, type Session } from "@luxorai/sandbox";
 
-// Guest layout. Tenki sandboxes run as the `tenki` user with this home directory.
-const GUEST_HOME = "/home/tenki";
-const GUEST_DIR = `${GUEST_HOME}/openwork`;
+const GUEST_DIR = `/tmp/openwork-${randomUUID()}`;
+const NODE_BIN = `${GUEST_DIR}/node_modules/.bin/node`;
 const SERVER_BIN = `${GUEST_DIR}/node_modules/.bin/openwork-server`;
-const OPENCODE_BIN = `${GUEST_DIR}/bin/opencode`;
+const OPENCODE_BIN = `${GUEST_DIR}/node_modules/opencode-linux-x64-baseline/bin/opencode`;
 const WORKSPACE_DIR = `${GUEST_DIR}/workspace`;
 
 const PROVISION_TIMEOUT_MS = 10 * 60 * 1000;
@@ -21,12 +15,11 @@ const HEALTH_DEADLINE_MS = 4 * 60 * 1000;
 const SMOKE_DEADLINE_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 30 * 1000;
 
-// Provider keys forwarded into the server environment when set, so the managed
-// OpenCode engine can actually run prompts. Never printed or persisted.
 const FORWARDED_PROVIDER_KEYS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 
 interface Config {
   serverVersion: string;
+  nodeVersion: string;
   opencodeVersion: string;
   port: number;
   clientToken: string;
@@ -38,12 +31,13 @@ interface Config {
 async function resolveConfig(): Promise<Config> {
   return {
     serverVersion: process.env.OPENWORK_SERVER_VERSION?.trim() || "latest",
+    nodeVersion: (await readFile(new URL("../../../.nvmrc", import.meta.url), "utf8")).trim(),
     opencodeVersion: process.env.OPENCODE_VERSION?.trim() || (await repoOpencodeVersion()),
     port: resolvePort(),
     clientToken: process.env.OPENWORK_TOKEN?.trim() || randomUUID(),
     hostToken: process.env.OPENWORK_HOST_TOKEN?.trim() || randomUUID(),
-    keepAlive: process.env.OPENWORK_TENKI_KEEP_ALIVE === "1",
-    previewSlug: process.env.TENKI_PREVIEW_SLUG?.trim() || undefined,
+    keepAlive: (process.env.OPENWORK_LUXOR_KEEP_ALIVE ?? process.env.OPENWORK_TENKI_KEEP_ALIVE) === "1",
+    previewSlug: (process.env.LUXOR_PREVIEW_SLUG ?? process.env.TENKI_PREVIEW_SLUG)?.trim() || undefined,
   };
 }
 
@@ -88,49 +82,14 @@ function request(url: string, init?: RequestInit): Promise<Response> {
   return fetch(url, { ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 }
 
-/**
- * Local deadline for guest commands: @tenkicloud/sandbox 0.5.4 declares
- * ExecOptions.timeoutMs but does not apply it, so we enforce one here. On
- * timeout the guest process may keep running, which is fine because the
- * sandbox is terminated right after.
- */
-async function withDeadline<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
-  });
-  try {
-    return await Promise.race([work, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function provisionScript(config: Config): string {
-  return `
+const PROVISION_SCRIPT = `
 set -eu
-mkdir -p '${GUEST_DIR}/bin' '${WORKSPACE_DIR}'
-arch="$(uname -m)"
-if [ "$arch" != "x86_64" ]; then
-  # The published openwork-server npm package ships a single x86_64 binary.
-  echo "unsupported architecture: $arch" >&2
-  exit 1
-fi
-npm install --prefix '${GUEST_DIR}' --no-fund --no-audit 'openwork-server@${config.serverVersion}'
-tmpdir="$(mktemp -d)"
-asset="opencode-linux-x64-baseline.tar.gz"
-curl -fsSL "https://github.com/anomalyco/opencode/releases/download/${config.opencodeVersion}/$asset" -o "$tmpdir/$asset"
-tar -xzf "$tmpdir/$asset" -C "$tmpdir"
-binary="$(find "$tmpdir" -type f -name opencode | head -n 1)"
-test -n "$binary"
-install -m 0755 "$binary" '${OPENCODE_BIN}'
-rm -rf "$tmpdir"
-# The published npm package ships the compiled binary without the executable bit.
-chmod +x '${GUEST_DIR}/node_modules/openwork-server/dist/bin/openwork-server'
-'${SERVER_BIN}' --version
+mkdir -p '${WORKSPACE_DIR}'
+npm install --prefix '${GUEST_DIR}' --no-fund --no-audit --ignore-scripts \
+  "node-linux-x64@$1" "openwork-server@$2" "opencode-linux-x64-baseline@$3"
+'${NODE_BIN}' '${SERVER_BIN}' --version
 '${OPENCODE_BIN}' --version
 `;
-}
 
 function serverEnv(config: Config): Record<string, string> {
   const env: Record<string, string> = {
@@ -144,37 +103,12 @@ function serverEnv(config: Config): Record<string, string> {
     OPENWORK_MANAGE_OPENCODE: "1",
     OPENWORK_OPENCODE_BIN: OPENCODE_BIN,
   };
+  if (process.env.OPENWORK_LUXOR_FORWARD_PROVIDER_KEYS !== "1") return env;
   for (const key of FORWARDED_PROVIDER_KEYS) {
     const value = process.env[key];
     if (value) env[key] = value;
   }
   return env;
-}
-
-function streamLogs(handle: ProcessRunHandle): void {
-  const pump = async (stream: ReadableStream<Uint8Array>, sink: NodeJS.WriteStream): Promise<void> => {
-    const decoder = new TextDecoder();
-    const reader = stream.getReader();
-    let pending = "";
-    const emit = (line: string): void => {
-      if (line.trim().length > 0) sink.write(`[openwork] ${line}\n`);
-    };
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        pending += decoder.decode(value, { stream: true });
-        const lines = pending.split("\n");
-        pending = lines.pop() ?? "";
-        for (const line of lines) emit(line);
-      }
-      emit(pending + decoder.decode());
-    } finally {
-      reader.releaseLock();
-    }
-  };
-  void pump(handle.stdout, process.stdout).catch(() => undefined);
-  void pump(handle.stderr, process.stderr).catch(() => undefined);
 }
 
 async function waitForHealth(baseUrl: string): Promise<void> {
@@ -203,7 +137,9 @@ async function runSmokeChecks(baseUrl: string, clientToken: string): Promise<voi
     throw new Error(`expected authenticated /workspaces to succeed, got ${workspacesResponse.status}`);
   }
   const workspaces: unknown = await workspacesResponse.json();
-  const workspaceId = getString(firstListItem(workspaces, "items"), "id");
+  const workspace = firstListItem(workspaces, "items");
+  const workspaceId = getString(workspace, "id");
+  const sessionsUrl = `${baseUrl}/workspace/${workspaceId}/opencode2/api/session`;
   console.log(`Workspace registered: ${workspaceId}`);
 
   // The managed OpenCode engine can finish booting slightly after /health goes
@@ -211,27 +147,30 @@ async function runSmokeChecks(baseUrl: string, clientToken: string): Promise<voi
   const deadline = Date.now() + SMOKE_DEADLINE_MS;
   let sessionId = "";
   for (;;) {
-    const created = await request(`${baseUrl}/w/${workspaceId}/opencode/session`, {
+    const created = await request(sessionsUrl, {
       method: "POST",
       headers: { ...auth, "Content-Type": "application/json" },
-      body: JSON.stringify({ title: "Tenki sandbox smoke test" }),
+      body: JSON.stringify({
+        title: "Luxor sandbox smoke test",
+        location: { directory: getString(workspace, "path") },
+      }),
     });
     if (created.ok) {
       const payload: unknown = await created.json();
-      sessionId = getString(payload, "id");
+      sessionId = getString(getProperty(payload, "data"), "id");
       break;
     }
-    if (Date.now() > deadline) {
+    if (![502, 503, 504].includes(created.status) || Date.now() > deadline) {
       throw new Error(`expected opencode session create to succeed, got ${created.status}`);
     }
     await sleep(3000);
   }
   console.log(`OpenCode session created: ${sessionId}`);
 
-  const fetched = await request(`${baseUrl}/w/${workspaceId}/opencode/session/${sessionId}`, { headers: auth });
+  const fetched = await request(`${sessionsUrl}/${sessionId}`, { headers: auth });
   if (!fetched.ok) throw new Error(`expected opencode session get to succeed, got ${fetched.status}`);
 
-  const messages = await request(`${baseUrl}/w/${workspaceId}/opencode/session/${sessionId}/message?limit=10`, {
+  const messages = await request(`${sessionsUrl}/${sessionId}/message?limit=10`, {
     headers: auth,
   });
   if (!messages.ok) throw new Error(`expected opencode session messages to succeed, got ${messages.status}`);
@@ -239,7 +178,7 @@ async function runSmokeChecks(baseUrl: string, clientToken: string): Promise<voi
 
 async function main(): Promise<void> {
   const config = await resolveConfig();
-  const sandbox = new TenkiSandbox(); // reads TENKI_API_KEY / TENKI_AUTH_TOKEN
+  const sandbox = new LuxorSandbox();
 
   let pendingCreate: Promise<Session> | undefined;
   let session: Session | undefined;
@@ -252,15 +191,17 @@ async function main(): Promise<void> {
     shutdownPromise ??= (async () => {
       shuttingDown = true;
       if (serverHandle) await serverHandle.kill().catch(() => undefined);
-      const active = session ?? (await pendingCreate?.then(
-        (created) => created,
-        () => undefined,
-      ));
+      const active =
+        session ??
+        (await pendingCreate?.then(
+          (created) => created,
+          (error: unknown) => (error instanceof WaitReadyFailedError ? error.session : undefined),
+        ));
       if (active) {
         await active.closeIfOpen();
         console.log(`Sandbox ${active.id} terminated.`);
       }
-    })();
+    })().finally(() => sandbox.close());
     return shutdownPromise;
   };
 
@@ -275,7 +216,7 @@ async function main(): Promise<void> {
 
   try {
     const startedAt = Date.now();
-    console.log("Creating Tenki sandbox...");
+    console.log("Creating Luxor sandbox...");
     pendingCreate = sandbox.create({
       name: "openwork-example",
       cpuCores: 2,
@@ -284,47 +225,49 @@ async function main(): Promise<void> {
       allowInbound: true,
       allowOutbound: true,
       maxDurationMs: (config.keepAlive ? 120 : 30) * 60 * 1000,
-      idleTimeoutMinutes: config.keepAlive ? 60 : 15,
+      disableStorageDefaults: true,
+      disableTailnet: true,
       tags: ["openwork-example"],
     });
-    try {
-      session = await pendingCreate;
-    } catch (error) {
-      // A readiness-wait failure still carries a live session; terminate it.
-      if (error instanceof WaitReadyFailedError && error.session) {
-        await error.session.closeIfOpen().catch(() => undefined);
-      }
-      throw error;
-    }
+    session = await pendingCreate;
+    if (shuttingDown) return;
     const sandboxReadyMs = Date.now() - startedAt;
     console.log(`Sandbox ${session.id} running (${sandboxReadyMs} ms).`);
 
     console.log(`Installing openwork-server@${config.serverVersion} and OpenCode ${config.opencodeVersion}...`);
     const provisionStartedAt = Date.now();
-    const provision = await withDeadline(
-      session.exec("bash", {
-        args: ["-c", provisionScript(config)],
-        onOutput: (output) => {
-          (output.isStderr ? process.stderr : process.stdout).write(output.data);
-        },
-      }),
-      PROVISION_TIMEOUT_MS,
-      "provisioning",
-    );
-    if (provision.exitCode !== 0) {
+    const provision = await session.exec("bash", {
+      args: [
+        "-c",
+        PROVISION_SCRIPT,
+        "provision",
+        config.nodeVersion,
+        config.serverVersion,
+        config.opencodeVersion.replace(/^v/, ""),
+      ],
+      timeoutMs: PROVISION_TIMEOUT_MS,
+      signal: AbortSignal.timeout(PROVISION_TIMEOUT_MS + 5000),
+      onOutput: (output) => {
+        (output.isStderr ? process.stderr : process.stdout).write(output.data);
+      },
+    });
+    if (provision.status === "TIMED_OUT") throw new Error("provisioning timed out");
+    if (provision.status !== "SUCCEEDED" || provision.exitCode !== 0) {
       throw new Error(`provisioning failed with exit code ${provision.exitCode}`);
     }
     const provisionMs = Date.now() - provisionStartedAt;
 
     console.log("Starting OpenWork server...");
     const serverStartedAt = Date.now();
-    serverHandle = session.run([SERVER_BIN, "--verbose"], { env: serverEnv(config) });
-    streamLogs(serverHandle);
+    serverHandle = session.run([NODE_BIN, SERVER_BIN, "--verbose"], { env: serverEnv(config), streamOnly: true });
+    // Discard server logs, which may contain credentials.
+    await Promise.all([serverHandle.stdout.cancel(), serverHandle.stderr.cancel()]);
 
     // Surfaces a crashed or terminated server instead of hanging on health
     // polls (or forever in keep-alive mode). Quiet once shutdown started.
     const serverExitMessage: Promise<string> = Promise.resolve(serverHandle).then(
-      (result) => `openwork-server exited early with code ${result.exitCode}${result.reason ? ` (${result.reason})` : ""}`,
+      (result) =>
+        `openwork-server exited early with code ${result.exitCode}${result.reason ? ` (${result.reason})` : ""}`,
       (error) => `openwork-server run stream failed: ${error instanceof Error ? error.message : String(error)}`,
     );
     const failOnServerExit = <T>(work: Promise<T>): Promise<T> => {
@@ -355,11 +298,9 @@ async function main(): Promise<void> {
     console.log(`- total:          ${totalMs} ms`);
     console.log("");
     console.log(`OpenWork URL:  ${baseUrl}`);
-    console.log(`Client token:  ${config.clientToken}`);
-    console.log(`Host token:    ${config.hostToken}`);
-    console.log("Connect the OpenWork desktop app via Add a worker -> Connect remote.");
-
     if (config.keepAlive) {
+      console.log(`Client token:  ${config.clientToken}`);
+      console.log("Connect the OpenWork desktop app via Add a worker -> Connect remote.");
       console.log("");
       console.log("Keep-alive mode: press Ctrl+C to terminate the sandbox.");
       await failOnServerExit(
